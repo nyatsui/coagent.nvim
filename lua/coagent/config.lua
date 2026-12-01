@@ -102,8 +102,10 @@ local defaults = {
       critical_globs = { '**/*loss*', '**/*metric*', '**/eval*', '**/*dataset*', '**/*split*', '**/*config*', '**/*config*/**' },
     },
   },
-  -- Switch to these models (in order) when the selected one is rate limited,
-  -- out of quota or not allowed. Empty = never switch automatically.
+  -- Switch to these models (in order) when the selected model itself is
+  -- unavailable or temporarily rate limited. Account-level limits, quota
+  -- exhaustion, billing or access restrictions always stop instead of falling
+  -- back. Empty = never switch automatically.
   fallback_models = {},
 
   -- Use CopilotChat.nvim only behind the scenes: never let agent activity open
@@ -177,15 +179,15 @@ local defaults = {
   root = nil,
 
   -- Long conversations: nothing the model saw is lost.
-  -- Prompt cache. keepalive: while a task waits (an approval, a worker
-  -- assignment, a long command), re-send the builder's (lead's) last request
-  -- every interval_ms with one short line asking for "OK", so its prefix stays
-  -- in the cache (a ping costs about a tenth of the conversation, a miss all
-  -- of it). Only when the request had min_input_tokens or more and the cache
-  -- was seen working; stops max_ms after the builder's last request, or when a
-  -- ping finds no cache hits. Pings count as role "keepalive".
+  -- Prompt cache. keepalive (opt-in, disabled by default to avoid automated
+  -- background pings): when enabled = true, while a task waits (an approval,
+  -- a worker assignment, a long command), re-send the builder's (lead's) last
+  -- request every interval_ms with one short line asking for "OK", so its
+  -- prefix stays in the cache. Only when the request had min_input_tokens or
+  -- more and the cache was seen working; stops max_ms after the builder's last
+  -- request, or when a ping finds no cache hits. Pings count as role "keepalive".
   cache = {
-    keepalive = { enabled = true, interval_ms = 4 * 60000, max_ms = 30 * 60000, min_input_tokens = 30000 },
+    keepalive = { enabled = false, interval_ms = 4 * 60000, max_ms = 30 * 60000, min_input_tokens = 30000 },
   },
 
   context = {

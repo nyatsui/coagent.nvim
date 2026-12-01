@@ -526,6 +526,12 @@ function M.run(ctrl, gen, args, item)
       last_input = tonumber(res.usage.input_tokens) or tonumber(res.usage.total_tokens) or last_input
     end
     if not res or res.cancelled then
+      if err and ctrl.backend.is_account_limit and ctrl.backend.is_account_limit(err) then
+        if ctrl.task then
+          ctrl.task.account_limit_err = tostring(err)
+        end
+        stopped = true
+      end
       ended = 'the worker request failed: ' .. tostring(err or 'cancelled')
       break
     end

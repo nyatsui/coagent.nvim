@@ -2219,6 +2219,12 @@ function Controller:_loop(gen)
       for k, tc in ipairs(tool_calls) do
         table.insert(self.session.messages, { role = 'tool', tool_call_id = tc.id, content = results[k] or '(no result)' })
       end
+      if self.task and self.task.account_limit_err then
+        local aerr = self.task.account_limit_err
+        self:notice('error', string.format('Stopped without model fallback or retry: account-level usage limit or restriction detected (%s).', util.clip(tostring(aerr), 160)))
+        self:save()
+        return self:_finish(gen, S.FAILED, { message = aerr })
+      end
       if stop_reason then
         self:save()
         return self:_finish(gen, S.CANCELLED, { reason = 'denied', message = stop_reason })
@@ -3257,8 +3263,15 @@ function Controller:_request(gen)
       item.interrupted = true
       self:_update(item)
     end
-    -- The model cannot be used right now (rate limit, quota, policy, unknown):
-    -- switch to the next configured fallback model for the rest of the task.
+    -- Account-level limits, quota exhaustion, billing, abuse or access
+    -- restrictions: stop immediately without model fallback or retry.
+    if self.backend.is_account_limit and self.backend.is_account_limit(err) then
+      self:notice('error', string.format('Stopped without model fallback or retry: account-level usage limit or restriction detected (%s).', util.clip(tostring(err), 160)))
+      return nil, err
+    end
+    -- The model cannot be used right now (model-specific rate limit, policy,
+    -- unknown): switch to the next configured fallback model for the rest of
+    -- the task.
     local unavailable = self.backend.is_model_unavailable and self.backend.is_model_unavailable(err)
     if unavailable then
       local chain = self.config.fallback_models or {}
@@ -3284,11 +3297,41 @@ function Controller:_request(gen)
       end
     end
     do
-      local wait = 1000 * (2 ^ (attempts - 1))
-      self:notice('warn', string.format('Request failed (%s). Retrying in %ds...', util.clip(tostring(err), 120), wait / 1000))
-      async.sleep(wait)
+      local base_ms = tonumber(self.config.limits.retry_base_ms) or 1000
+      local wait = base_ms * (2 ^ (attempts - 1))
+      local is_429 = tostring(err):find('429', 1, true) ~= nil or tostring(err):lower():find('rate limit', 1, true) ~= nil
+      if is_429 then
+        wait = math.max(wait, (tonumber(self.config.limits.rate_limit_backoff_ms) or 5000) * (2 ^ (attempts - 1)))
+      end
+      local retry_after = self.backend.retry_after_ms and self.backend.retry_after_ms(err)
+      if retry_after and retry_after > 0 then
+        local max_wait = math.max(0, tonumber(self.config.limits.max_retry_after_ms) or tonumber(self.config.limits.network_wait_ms) or (10 * 60 * 1000))
+        if max_wait > 0 and retry_after > max_wait then
+          local msg = string.format('%s (server requested Retry-After %s, which exceeds wait limit %s; stopped without retrying early)',
+            tostring(err), util.format_duration(retry_after), util.format_duration(max_wait))
+          self:notice('warn', msg)
+          return nil, msg
+        end
+        wait = math.max(wait, retry_after)
+        self:notice('warn', string.format('Rate limited (%s). Respecting Retry-After: retrying in %s...', util.clip(tostring(err), 120), util.format_duration(wait)))
+      else
+        self:notice('warn', string.format('Request failed (%s). Retrying in %s...', util.clip(tostring(err), 120), util.format_duration(wait)))
+      end
+      local fut = async.future()
+      local timer = vim.defer_fn(function()
+        fut.resolve(false)
+      end, wait)
+      self.cancel_fn = function()
+        fut.resolve(true)
+      end
+      local cancelled = fut.wait()
       async.main()
-      if self.gen ~= gen then
+      if timer and not timer:is_closing() then
+        timer:stop()
+        timer:close()
+      end
+      self.cancel_fn = nil
+      if cancelled or self.gen ~= gen then
         return { cancelled = true }
       end
     end

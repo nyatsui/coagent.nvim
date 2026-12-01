@@ -23,7 +23,7 @@ local function build(root, steps, ping, keepalive)
     return steps[bi] or { content = 'done' }
   end)
   local c = agent.build({
-    config = h.config(root, { cache = { keepalive = vim.tbl_extend('force', { interval_ms = 80, max_ms = 60000, min_input_tokens = 30000 }, keepalive or {}) } }),
+    config = h.config(root, { cache = { keepalive = vim.tbl_extend('force', { enabled = true, interval_ms = 80, max_ms = 60000, min_input_tokens = 30000 }, keepalive or {}) } }),
     backend = backend,
   })
   local r = { c = c, backend = backend }
@@ -48,6 +48,35 @@ describe('prompt-cache keepalive', function()
   local root
   before_each(function()
     root = h.workspace({ ['a.txt'] = 'hello\n' })
+  end)
+
+  it('is disabled by default', function()
+    assert.is_false(require('coagent.config').defaults().cache.keepalive.enabled)
+    assert.is_false(Keepalive.cfg({}).enabled)
+    local backend = Mock.new(function(_, _, req)
+      if req.role == 'keepalive' then
+        return { content = 'OK' }
+      end
+      return edit_step(BIG)
+    end)
+    local c = agent.build({
+      config = h.config(root, { cache = { keepalive = { interval_ms = 50, max_ms = 60000, min_input_tokens = 30000 } } }),
+      backend = backend,
+    })
+    local pending
+    c.events:on('approval_request', function(item)
+      pending = item
+    end)
+    c:submit('edit a.txt')
+    assert.is_true(h.wait(function()
+      return pending ~= nil
+    end))
+    vim.wait(250)
+    assert.is_nil(c.keepalive)
+    assert.are.equal(0, #vim.tbl_filter(function(q)
+      return q.role == 'keepalive'
+    end, backend.requests))
+    c:stop()
   end)
 
   it('re-sends the last request while an approval waits, and stops when the task goes on', function()

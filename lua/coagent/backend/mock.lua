@@ -72,13 +72,28 @@ function Mock:usage()
   return res
 end
 
+function Mock.is_account_limit(err)
+  return require('coagent.backend.copilotchat').is_account_limit(err)
+end
+
+function Mock.retry_after_ms(err, now)
+  return require('coagent.backend.copilotchat').retry_after_ms(err, now)
+end
+
 function Mock.is_model_unavailable(err)
+  if Mock.is_account_limit(err) then
+    return false
+  end
   err = tostring(err)
-  return err:find('429', 1, true) ~= nil or err:find('quota', 1, true) ~= nil
+  return err:find('429', 1, true) ~= nil
 end
 
 function Mock.is_retryable(err)
-  return tostring(err):find('retryable', 1, true) ~= nil
+  if Mock.is_account_limit(err) then
+    return false
+  end
+  err = tostring(err)
+  return err:find('retryable', 1, true) ~= nil or err:find('429', 1, true) ~= nil
 end
 
 local function next_step(self, messages, req)

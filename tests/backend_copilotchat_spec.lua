@@ -509,4 +509,89 @@ describe('CopilotChat used behind the scenes', function()
       assert.is_true(res.cancelled)
     end)
   end)
+
+  describe('Retry-After and account-level limit detection', function()
+    it('parses Retry-After headers (seconds, ms, HTTP-date, x-ratelimit-reset) and error strings', function()
+      assert.are.equal(30000, Backend.parse_retry_after_headers({ 'HTTP/2 429', 'Retry-After: 30', 'content-type: application/json' }))
+      assert.are.equal(1500, Backend.parse_retry_after_headers({ ['retry-after-ms'] = '1500', ['retry-after'] = '30' }))
+      local now = os.time({ year = 2026, month = 10, day = 21, hour = 7, min = 27, sec = 0, isdst = false })
+      -- Compute UTC epoch matching 2026-10-21 07:28:00 GMT minus 60s
+      local utc_ref = os.date('!*t', now)
+      local local_from_utc = os.time({ year = utc_ref.year, month = utc_ref.month, day = utc_ref.day, hour = utc_ref.hour, min = utc_ref.min, sec = utc_ref.sec, isdst = false })
+      local now_utc = now + (now - local_from_utc)
+      assert.are.equal(60000, Backend.parse_retry_after_headers({ 'Retry-After: Wed, 21 Oct 2026 07:28:00 GMT' }, now_utc))
+      assert.are.equal(45000, Backend.parse_retry_after_headers({ ['x-ratelimit-reset'] = tostring(now_utc + 45) }, now_utc))
+
+      assert.are.equal(45000, Backend.retry_after_ms('Failed to get response: 429 (Retry-After: 45s)'))
+      assert.are.equal(250, Backend.retry_after_ms('429 retry-after-ms: 250'))
+      assert.are.equal(12000, Backend.retry_after_ms('Rate limit reached. Please try again in 12 seconds.'))
+      assert.are.equal(120000, Backend.retry_after_ms('Too many requests, retry after 2 minutes'))
+      assert.are.equal(60000, Backend.retry_after_ms('429 Retry-After: Wed, 21 Oct 2026 07:28:00 GMT', now_utc))
+      assert.is_nil(Backend.retry_after_ms('Failed to get response: 500 internal error'))
+    end)
+
+    it('captures Retry-After from CopilotChat.utils.curl.post on 429 responses', function()
+      local orig_curl = package.loaded['CopilotChat.utils.curl']
+      local orig_client = package.loaded['CopilotChat.client']
+      local ok, err = pcall(function()
+        local fake_curl = {
+          post = function()
+            return { status = 429, headers = { 'HTTP/2 429', 'Retry-After: 17' }, body = 'rate limit exceeded' }, 'rate limit exceeded'
+          end,
+        }
+        package.loaded['CopilotChat.utils.curl'] = fake_curl
+        package.loaded['CopilotChat.client'] = {
+          ask = function()
+            local resp, perr = package.loaded['CopilotChat.utils.curl'].post('https://example.invalid', {})
+            error('Failed to get response: ' .. tostring(resp.status) .. '\n' .. tostring(perr))
+          end,
+          models = function()
+            return {}
+          end,
+          stop = function() end,
+        }
+        local backend = Backend.new()
+        backend.ensure_ready = function() end
+        local out = h.run_async(function()
+          local r, e = backend:ask({ model = 'gpt-4.1', system_prompt = 'S', messages = { { role = 'user', content = 'hi' } }, tools = {} })
+          return { r, e }
+        end, 5000)
+        assert.is_nil(out[1])
+        assert.is_truthy(out[2]:find('Retry-After: 17s', 1, true), out[2])
+        assert.are.equal(17000, Backend.retry_after_ms(out[2]))
+      end)
+      package.loaded['CopilotChat.utils.curl'] = orig_curl
+      package.loaded['CopilotChat.client'] = orig_client
+      if not ok then
+        error(err)
+      end
+    end)
+
+    it('distinguishes account-level limits from model-specific unavailability', function()
+      for _, e in ipairs({
+        'Failed to get response: 429 You have exceeded your monthly quota',
+        'Failed to get response: 429 secondary rate limit triggered',
+        'Failed to get response: 429 abuse detection mechanism triggered',
+        'Failed to get response: 429 free plan usage limit reached',
+        'Failed to get response: 403 Account suspended',
+        'Failed to get response: 403 Forbidden',
+        'Failed to get response: 403 copilot_access_denied',
+        'Failed to get response: 402 Payment Required',
+      }) do
+        assert.is_true(Backend.is_account_limit(e), e)
+        assert.is_false(Backend.is_model_unavailable(e), e)
+        assert.is_false(Backend.is_retryable(e), e)
+        assert.is_false(Backend.is_network(e), e)
+      end
+      for _, e in ipairs({
+        'Failed to get response: 403 model_not_supported',
+        'Failed to get response: 403 model is disabled by organization policy',
+        'Model not found: claude-x',
+        'Failed to get response: 429 rate limit exceeded',
+      }) do
+        assert.is_false(Backend.is_account_limit(e), e)
+        assert.is_true(Backend.is_model_unavailable(e), e)
+      end
+    end)
+  end)
 end)

@@ -1710,8 +1710,8 @@ require('coagent').setup({
     show_tokens = true, -- requests, tokens and prompt-cache hits of the running task in the winbar (`6req 48k c91%`)
     show_request_usage = true, -- per-response breakdown (in / cached / out) in the timeline
     rates = nil,        -- for the credit estimate (see "Usage and credits")
-  -- (cache = { keepalive = { enabled = true, interval_ms = 240000, max_ms = 1800000, min_input_tokens = 30000 } }:
-  --  keep the prompt cache warm while a task waits; see "Usage and credits")
+  -- (cache = { keepalive = { enabled = false, interval_ms = 240000, max_ms = 1800000, min_input_tokens = 30000 } }:
+  --  opt-in prompt cache keepalive while a task waits; see "Usage and credits")
     month_start_day = 1, -- monthly ledger: the month starts on this day, local time (see "Monthly budget")
     dir = nil,          -- monthly ledger folder; nil = stdpath('state')/coagent/usage
   },
@@ -1875,15 +1875,12 @@ for input, cached input, cache writes and output; see
 - Each response shows a breakdown such as `in 12k (cached 11k, 92%) · out 450 · reasoning 300` in the timeline (for
   tool-call-only responses, above their first tool item). `cached` is input read from the prompt cache; a low ratio means the
   cache missed and the whole history was read again. Hide it with `usage.show_request_usage = false`
-- **Keeping the cache warm while a task waits** (`cache.keepalive`, on by default). The prompt cache expires after a few
-  idle minutes, so an approval you answer later, a long worker assignment or a long command would make the next request
-  read the whole conversation again at the full rate. Every 4 minutes without a request of the builder (the lead), coagent
+- **Keeping the cache warm while a task waits** (`cache.keepalive`, **off by default** to avoid automated background pings).
+  When enabled with `cache = { keepalive = { enabled = true } }`, every 4 minutes without a request of the builder (the lead), coagent
   sends its last request again — the same system prompt, tools and messages, plus one line asking for "OK" — so the
-  prefix is read from the cache and kept. The reply is dropped (no tool runs). A ping costs about a tenth of the
-  conversation, a miss all of it, so it runs only for a conversation of `min_input_tokens` (30k) or more whose cache was
+  prefix is read from the cache and kept. The reply is dropped (no tool runs). It runs only for a conversation of `min_input_tokens` (30k) or more whose cache was
   seen working, stops `max_ms` (30 min) after the builder's last request and when a ping finds no cache hits. Pings
-  count as role `keepalive` in `:CoagentUsage` (which lists every role: lead, worker, explorer, judge, keepalive, ...).
-  `cache = { keepalive = { enabled = false } }` turns it off
+  count as role `keepalive` in `:CoagentUsage` (which lists every role: lead, worker, explorer, judge, keepalive, ...)
 - The breakdown is read from the usage the API includes in the response (`prompt_tokens` /
   `prompt_tokens_details.cached_tokens` / `completion_tokens`, ...); the request is not changed. Responses without a breakdown
   show totals only, marked `cache not reported`
@@ -1989,8 +1986,8 @@ By default (`single`) the one model you picked with `:CoagentModel` does everyth
   model never changes during a task
 - The trade-off: summaries lose detail, and the explorers' and advisor's requests add token usage (their histories are
   append-only, so prompt caches still apply)
-- `fallback_models = { 'auto' }` switches models only when the selected one is unavailable because of rate limits, exhausted
-  quota or policy (never on 401)
+- `fallback_models = { 'auto' }` switches models only when the selected model itself is unavailable because of model-specific rate limits
+  or policy (never on 401 or account-level limits such as quota exhaustion, billing, secondary rate limits, abuse or suspension — those stop immediately without fallback or retry). On retryable `429` responses, coagent respects the server's `Retry-After` header
 - Repository documents such as AGENTS.md cannot change models (that directly affects cost, so it is configuration only)
 - The winbar shows the model actually used (`auto→gpt-4.1`) and `roles:…`; `:CoagentUsage` shows requests per role
 

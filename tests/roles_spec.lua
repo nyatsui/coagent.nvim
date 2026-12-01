@@ -235,6 +235,62 @@ describe('model roles', function()
     assert.are.equal(1, #r2.backend.requests)
   end)
 
+  it('stops immediately without fallback or retry on account-level limits', function()
+    for _, err in ipairs({
+      'Failed to get response: 429 You have exceeded your monthly quota',
+      'Failed to get response: 429 secondary rate limit',
+      'Failed to get response: 403 Account suspended',
+      'Failed to get response: 402 Payment Required',
+    }) do
+      local r = build(root, { { error = err }, { content = 'should not run' } }, {
+        fallback_models = { 'backup-model' },
+        limits = { max_request_retries = 3 },
+      })
+      r.c:submit('hi')
+      assert.are.equal('FAILED', wait_done(r).state, err)
+      assert.are.equal(1, #r.backend.requests, err)
+      assert.is_truthy(vim.iter(r.c.session.items):any(function(i)
+        return i.type == 'notice' and (i.text or ''):find('account-level usage limit or restriction', 1, true)
+      end), err)
+    end
+  end)
+
+  it('respects Retry-After on 429 retries and stops instead of retrying early when Retry-After exceeds limit', function()
+    local calls = 0
+    local t1, t2
+    local r = build(root, function()
+      calls = calls + 1
+      if calls == 1 then
+        t1 = vim.uv.now()
+        return { error = 'Failed to get response: 429 rate limit exceeded (retry-after-ms: 150)' }
+      end
+      t2 = vim.uv.now()
+      return { content = 'ok after wait' }
+    end, {
+      fallback_models = {},
+      limits = { max_request_retries = 2, retry_base_ms = 10, rate_limit_backoff_ms = 10, max_retry_after_ms = 5000 },
+    })
+    r.c:submit('hi')
+    assert.are.equal('COMPLETED', wait_done(r).state)
+    assert.are.equal(2, calls)
+    assert.is_true((t2 - t1) >= 130, 'expected >=130ms wait, got ' .. tostring(t2 - t1))
+    assert.is_truthy(vim.iter(r.c.session.items):any(function(i)
+      return i.type == 'notice' and (i.text or ''):find('Respecting Retry-After', 1, true)
+    end))
+
+    -- Server asks to wait longer than max_retry_after_ms: stop instead of retrying early
+    local r2 = build(root, {
+      { error = 'Failed to get response: 429 rate limit exceeded (Retry-After: 3600s)' },
+      { content = 'should not retry early' },
+    }, {
+      fallback_models = {},
+      limits = { max_request_retries = 2, max_retry_after_ms = 60000 },
+    })
+    r2.c:submit('hi')
+    assert.are.equal('FAILED', wait_done(r2).state)
+    assert.are.equal(1, #r2.backend.requests)
+  end)
+
   it('records the model the server actually used', function()
     local r = build(root, { { content = 'hi', resolved_model = 'gpt-4.1' } }, { model = 'auto' })
     r.c:submit('hi')

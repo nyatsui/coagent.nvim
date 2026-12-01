@@ -793,6 +793,9 @@ end
 ---@param err string
 ---@return boolean
 function Backend.is_network(err)
+  if Backend.is_account_limit(err) then
+    return false
+  end
   err = tostring(err or ''):lower()
   for _, pat in ipairs({
     'could not fetch the model list', "couldn't connect", 'could not connect', 'could not resolve', 'connection reset',
@@ -859,6 +862,13 @@ function Backend:ask(req)
     end
     tries = tries + 1
     local wait = math.min(60000, Backend.WAIT_BASE_MS * 2 ^ (tries - 1), max - waited)
+    local retry_after = Backend.retry_after_ms(err)
+    if retry_after and retry_after > 0 then
+      if waited + retry_after > max then
+        return nil, string.format('%s (server requested Retry-After %s, which exceeds wait limit %s)', err, util.format_duration(retry_after), util.format_duration(max))
+      end
+      wait = math.max(wait, retry_after)
+    end
     if tries == 1 or tries % 5 == 0 then
       local text = string.format('Cannot reach the model %s (%s). Waiting for the network: trying again in %ds (waited %s of at most %s; /stop to stop).',
         tostring(req.model), util.clip(tostring(err), 120), math.floor(wait / 1000), util.format_duration(waited), util.format_duration(max))
@@ -974,6 +984,48 @@ function Backend.explain_error(err)
   return (err:gsub('^[^\n]-%.lua:%d+: ', ''))
 end
 
+-- curl.post observer while client:ask runs: captures Retry-After headers on
+-- 429 / 503 responses (CopilotChat drops response.headers on errors).
+local post_observe = { depth = 0, orig = nil, fn = nil }
+
+local function post_observe_start()
+  local ok_curl, curl = pcall(require, 'CopilotChat.utils.curl')
+  if not ok_curl or type(curl) ~= 'table' or type(curl.post) ~= 'function' then
+    return nil
+  end
+  if post_observe.depth == 0 then
+    post_observe.orig = curl.post
+    post_observe.fn = function(url, o)
+      local co = current_co()
+      local res, err = post_observe.orig(url, o)
+      local e = co and pending[co]
+      if e and type(res) == 'table' and (res.status == 429 or res.status == 503) then
+        local ms = Backend.parse_retry_after_headers(res.headers)
+        if ms and ms > 0 then
+          e.retry_after_ms = ms
+        end
+      end
+      return res, err
+    end
+    curl.post = post_observe.fn
+  end
+  post_observe.depth = post_observe.depth + 1
+  return curl
+end
+
+local function post_observe_stop(curl)
+  if not curl then
+    return
+  end
+  post_observe.depth = math.max(0, post_observe.depth - 1)
+  if post_observe.depth == 0 then
+    if curl.post == post_observe.fn then
+      curl.post = post_observe.orig
+    end
+    post_observe.fn, post_observe.orig = nil, nil
+  end
+end
+
 function Backend:_ask_once(client, req, plan)
   local co = current_co()
   local entry
@@ -991,6 +1043,7 @@ function Backend:_ask_once(client, req, plan)
   -- request started from the regular CopilotChat window will abort ours (the
   -- client tracks a single active job); the controller reports that as an
   -- interruption instead of a failure.
+  local observed_curl = post_observe_start()
   local ok_ask, res = pcall(client.ask, client, {
     -- req.headless: independent requests (explorer subagents) that may run in
     -- parallel; they cannot be aborted mid-stream and are soft-cancelled.
@@ -1009,6 +1062,7 @@ function Backend:_ask_once(client, req, plan)
       end
     end,
   })
+  post_observe_stop(observed_curl)
 
   if co and pending[co] == entry then
     pending[co] = nil
@@ -1016,7 +1070,11 @@ function Backend:_ask_once(client, req, plan)
   local sent = (plan.via == 'variant' and plan.effort) or (entry and entry.applied) or nil
 
   if not ok_ask then
-    return nil, util.redact(Backend.explain_error(tostring(res))), nil, entry
+    local msg = util.redact(Backend.explain_error(tostring(res)))
+    if entry and entry.retry_after_ms and entry.retry_after_ms > 0 and not Backend.retry_after_ms(msg) then
+      msg = string.format('%s (Retry-After: %ds)', msg, math.ceil(entry.retry_after_ms / 1000))
+    end
+    return nil, msg, nil, entry
   end
   if res == nil then
     return { cancelled = true, content = '', tool_calls = {}, usage = {} }
@@ -1196,11 +1254,194 @@ function Backend.wrap_get_models(orig)
   return wrapped
 end
 
+local HTTP_MONTHS = { jan = 1, feb = 2, mar = 3, apr = 4, may = 5, jun = 6, jul = 7, aug = 8, sep = 9, oct = 10, nov = 11, dec = 12 }
+
+local function parse_http_date(s)
+  if type(s) ~= 'string' then
+    return nil
+  end
+  local day, mon, year, hour, min, sec = s:match('^%a+,%s+(%d+)%s+(%a+)%s+(%d+)%s+(%d+):(%d+):(%d+)%s+[gG][mM][tT]$')
+  if not day then
+    return nil
+  end
+  local m = HTTP_MONTHS[mon:lower()]
+  if not m then
+    return nil
+  end
+  local local_ts = os.time({
+    year = tonumber(year),
+    month = m,
+    day = tonumber(day),
+    hour = tonumber(hour),
+    min = tonumber(min),
+    sec = tonumber(sec),
+    isdst = false,
+  })
+  if not local_ts then
+    return nil
+  end
+  local utc_ref = os.date('!*t', local_ts)
+  local local_from_utc = os.time({
+    year = utc_ref.year, month = utc_ref.month, day = utc_ref.day,
+    hour = utc_ref.hour, min = utc_ref.min, sec = utc_ref.sec, isdst = false,
+  })
+  return local_ts + (local_ts - local_from_utc)
+end
+
+local function scale_duration_ms(num, unit)
+  local n = tonumber(num)
+  if not n or n < 0 then
+    return nil
+  end
+  unit = (unit or 's'):lower()
+  if unit == 'ms' or unit == 'msec' or unit == 'millisecond' or unit == 'milliseconds' then
+    return math.ceil(n)
+  elseif unit == 'm' or unit == 'min' or unit == 'mins' or unit == 'minute' or unit == 'minutes' then
+    return math.ceil(n * 60000)
+  end
+  return math.ceil(n * 1000)
+end
+
+--- Parse Retry-After / retry-after-ms / x-ratelimit-reset from HTTP response
+--- headers (plenary.curl array of lines or key-value map).
+---@param headers table?
+---@param now integer? current epoch seconds (defaults to os.time())
+---@return integer? ms
+function Backend.parse_retry_after_headers(headers, now)
+  if type(headers) ~= 'table' then
+    return nil
+  end
+  local map = {}
+  for k, v in pairs(headers) do
+    if type(k) == 'number' and type(v) == 'string' then
+      local name, val = v:match('^%s*([^:%s]+)%s*:%s*(.-)%s*$')
+      if name and val then
+        map[name:lower()] = val
+      end
+    elseif type(k) == 'string' and (type(v) == 'string' or type(v) == 'number') then
+      map[k:lower()] = vim.trim(tostring(v))
+    end
+  end
+  now = now or os.time()
+  if map['retry-after-ms'] then
+    local ms = tonumber(map['retry-after-ms'])
+    if ms and ms >= 0 then
+      return math.ceil(ms)
+    end
+  end
+  if map['retry-after'] then
+    local val = map['retry-after']
+    local sec = tonumber(val)
+    if sec and sec >= 0 then
+      return math.ceil(sec * 1000)
+    end
+    local ts = parse_http_date(val)
+    if ts then
+      return math.max(0, math.ceil((ts - now) * 1000))
+    end
+  end
+  if map['x-ratelimit-reset'] then
+    local reset = tonumber(map['x-ratelimit-reset'])
+    if reset and reset > 0 then
+      if reset > 1e9 then
+        return math.max(0, math.ceil((reset - now) * 1000))
+      elseif reset < 86400 then
+        return math.ceil(reset * 1000)
+      end
+    end
+  end
+  return nil
+end
+
+--- Extract a Retry-After wait duration (ms) from an error message string.
+---@param err string?
+---@param now integer? current epoch seconds (defaults to os.time())
+---@return integer? ms
+function Backend.retry_after_ms(err, now)
+  local s = tostring(err or '')
+  if s == '' then
+    return nil
+  end
+  local low = s:lower()
+  local ms = low:match('retry%-after%-ms%s*[:=]%s*(%d+%.?%d*)')
+  if ms then
+    return scale_duration_ms(ms, 'ms')
+  end
+  local date = s:match('[rR]etry%-[aA]fter%s*:%s*(%a+,%s+%d+%s+%a+%s+%d+%s+%d+:%d+:%d+%s+[gG][mM][tT])')
+  if date then
+    local ts = parse_http_date(date)
+    if ts then
+      return math.max(0, math.ceil((ts - (now or os.time())) * 1000))
+    end
+  end
+  local num, unit = low:match('retry[_%-]after%s*[:=]%s*(%d+%.?%d*)%s*(%a*)')
+  if num then
+    return scale_duration_ms(num, unit ~= '' and unit or 's')
+  end
+  num, unit = low:match('retry%s+after%s+(%d+%.?%d*)%s*(%a*)')
+  if num then
+    return scale_duration_ms(num, unit ~= '' and unit or 's')
+  end
+  num, unit = low:match('try%s+again%s+in%s+(%d+%.?%d*)%s*(%a+)')
+  if num then
+    return scale_duration_ms(num, unit)
+  end
+  num, unit = low:match('wait%s+(%d+%.?%d*)%s*(ms|s|sec|secs|seconds|m|min|mins|minutes)%f[^%a]')
+  if num then
+    return scale_duration_ms(num, unit)
+  end
+  return nil
+end
+
+--- Account-level usage limits, quota exhaustion, billing/subscription errors,
+--- abuse / secondary rate limits, or account suspension / access denial.
+--- On these errors coagent stops immediately without switching to fallback
+--- models or retrying.
+---@param err string
+---@return boolean
+function Backend.is_account_limit(err)
+  err = tostring(err or ''):lower()
+  if err == '' or err:find('content_filter', 1, true) then
+    return false
+  end
+  for _, pat in ipairs({
+    'account suspended', 'account disabled', 'account restricted', 'account blocked',
+    'account locked', 'account terminated', 'account_suspended', 'account_disabled',
+    'user suspended', 'user disabled', 'user blocked', 'user is blocked', 'user_blocked',
+    'suspended', 'banned', 'abuse', 'abusive', 'misuse',
+    'secondary rate limit', 'terms of service', 'acceptable use', 'policy violation',
+    'copilot_access_denied', 'no copilot access', 'copilot is disabled', 'copilot disabled',
+    'not authorized for copilot', 'no active subscription', 'subscription expired',
+    'subscription required', 'entitlement',
+    'payment required', 'billing', 'spend limit', 'budget exceeded',
+    'quota exceeded', 'quota_exceeded', 'insufficient_quota', 'insufficient quota',
+    'out of quota', 'exceeded your', 'exceeded the quota', 'usage limit',
+    'monthly limit', 'premium request limit', 'chat limit', 'free plan', 'free tier',
+    'upgrade to', 'upgrade your', 'allowance', 'account rate limit', 'user rate limit',
+  }) do
+    if err:find(pat, 1, true) then
+      return true
+    end
+  end
+  if err:find('%f[%d]402%f[%D]') then
+    return true
+  end
+  -- HTTP 403 without a model-specific reason is treated as an account/access restriction
+  if err:find('%f[%d]403%f[%D]') and not err:find('model', 1, true) then
+    return true
+  end
+  return false
+end
+
 --- Errors meaning "this model cannot be used right now" (switch to a fallback
---- model instead of retrying). Authentication errors are never included.
+--- model instead of retrying). Authentication errors and account-level limits
+--- are never included.
 ---@param err string
 ---@return boolean
 function Backend.is_model_unavailable(err)
+  if Backend.is_account_limit(err) then
+    return false
+  end
   err = tostring(err or ''):lower()
   -- a filtered answer is not a reason to try another model
   if err:find('content_filter', 1, true) then
@@ -1209,7 +1450,7 @@ function Backend.is_model_unavailable(err)
   if err:find('401', 1, true) or err:find('unauthorized', 1, true) or err:find('authorize', 1, true) then
     return false
   end
-  for _, pat in ipairs({ '429', 'rate limit', 'quota', 'limit exceeded', 'exceeded your', 'model not found', 'not supported', 'unsupported model', 'model_not_supported', '403', 'policy', 'not available' }) do
+  for _, pat in ipairs({ '429', 'rate limit', 'limit exceeded', 'model not found', 'not supported', 'unsupported model', 'model_not_supported', '403', 'policy', 'not available' }) do
     if err:find(pat, 1, true) then
       return true
     end
@@ -1217,10 +1458,13 @@ function Backend.is_model_unavailable(err)
   return false
 end
 
---- Transient errors worth retrying.
+--- Transient errors worth retrying. Account-level limits are never retried.
 ---@param err string
 ---@return boolean
 function Backend.is_retryable(err)
+  if Backend.is_account_limit(err) then
+    return false
+  end
   err = tostring(err or ''):lower()
   if err:find('content_filter', 1, true) then
     return false

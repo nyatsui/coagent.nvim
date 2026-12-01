@@ -21,7 +21,7 @@ M.PING = 'Keep-alive check (not a task): reply with just OK. Do not call tools.'
 ---@param config table
 ---@return {enabled:boolean, interval_ms:integer, max_ms:integer, min_input_tokens:integer}
 function M.cfg(config)
-  local c = vim.tbl_extend('force', { enabled = true, interval_ms = 4 * 60000, max_ms = 30 * 60000, min_input_tokens = 30000 }, (config.cache or {}).keepalive or {})
+  local c = vim.tbl_extend('force', { enabled = false, interval_ms = 4 * 60000, max_ms = 30 * 60000, min_input_tokens = 30000 }, (config.cache or {}).keepalive or {})
   c.interval_ms = math.max(50, tonumber(c.interval_ms) or 4 * 60000)
   c.max_ms = math.max(0, tonumber(c.max_ms) or 30 * 60000)
   c.min_input_tokens = math.max(0, tonumber(c.min_input_tokens) or 30000)
