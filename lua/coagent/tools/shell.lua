@@ -73,7 +73,9 @@ M.run_command = {
     .. 'Use it for tests, builds, linters, formatters and read-only inspection (git status, ls). '
     .. 'Commands run non-interactively (no stdin) with a timeout (max commands.max_timeout_ms). Do not run destructive git commands. '
     .. 'Set experiment = true for a training / evaluation run (any script or launcher) to record it in the experiment log; '
-    .. 'for runs that may take more than a few minutes use start_process + wait_process instead.',
+    .. 'for runs that may take more than a few minutes use start_process + wait_process instead. '
+    .. 'Do not background commands with `&` / `nohup` or stop your own background runs with `kill` / `pkill` here: '
+    .. 'use start_process, list_processes and stop_process instead.',
   schema = {
     type = 'object',
     required = { 'command' },

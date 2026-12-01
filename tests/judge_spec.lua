@@ -228,6 +228,51 @@ describe('judge mode: hard rules (permissions)', function()
     local secret = h.workspace({ ['.env'] = 'K=1', ['ok.txt'] = 'x' })
     assert.are.equal('ask', p5:decide(read, {}, { path = ws:check(secret .. '/.env') }).action)
     assert.are.equal('allow', p5:decide(read, {}, { path = ws:check(secret .. '/ok.txt') }).action)
+    -- command reading a secret under an allowed folder still hits the hard rule
+    assert.is_true(p5:decide(exec, {}, cmd('cat ' .. secret .. '/.env')).hard)
+  end)
+
+  it('judge.allowed_paths resolves ~/ and $HOME/ paths while still blocking writes and secrets', function()
+    local fake_home = h.workspace({
+      ['env/bin/runner'] = '\0ELF',
+      ['ext/run.py'] = 'print("ok")\n',
+      ['ext/.env'] = 'SECRET=1\n',
+      ['other/note.txt'] = 'hi\n',
+    })
+    local orig_home = vim.env.HOME
+    local ok, err = pcall(function()
+      vim.env.HOME = fake_home
+      local p2 = Permissions.new(vim.tbl_deep_extend('force', cfg, { judge = { allowed_paths = { '~/env', '~/ext' } } }), ws)
+      p2:set_mode('judge', true)
+
+      for _, c in ipairs({
+        '~/env/bin/runner ~/ext/run.py',
+        '$HOME/env/bin/runner ${HOME}/ext/run.py',
+      }) do
+        local d = p2:decide(exec, {}, cmd(c))
+        assert.is_true(d.judge, c)
+        assert.are.same({}, d.flagged, c)
+      end
+
+      -- non-allowed home path is still flagged
+      local d_other = p2:decide(exec, {}, cmd('cat ~/other/note.txt'))
+      assert.is_true(vim.tbl_contains(d_other.flagged, 'names a path outside the workspace'))
+
+      -- writes and secrets under ~/ / $HOME/ still hit hard rules
+      for _, c in ipairs({
+        'echo x > ~/ext/out.txt',
+        'echo x > $HOME/ext/out.txt',
+        'cat ~/ext/.env',
+        'cat $HOME/ext/.env',
+      }) do
+        local d = p2:decide(exec, {}, cmd(c))
+        assert.is_true(d.hard, c)
+      end
+    end)
+    vim.env.HOME = orig_home
+    if not ok then
+      error(err)
+    end
   end)
 
   it('judge.allowed_paths: read tools read there without asking, never its secrets; other outside reads ask', function()
@@ -1305,5 +1350,28 @@ describe('judge: on_ask = "agent"', function()
     -- ssh (hard rule) and c.py (malformed judge answer) asked you
     assert.are.equal(2, #r.approvals)
     assert.are.equal('COMPLETED', r.done.state)
+  end)
+
+  it('shows scripts under judge.allowed_paths to the judge and skips binaries and secrets', function()
+    local root = h.workspace({})
+    local ext = h.workspace({
+      ['bin/runner'] = '\0\1\2ELF_BINARY',
+      ['task.py'] = 'print("from allowed path")\n',
+      ['.env'] = 'API_KEY=secret\n',
+    })
+    local r = build(root, {
+      run_cmd(ext .. '/bin/runner ' .. ext .. '/task.py'),
+      { content = 'ok' },
+    }, { ALLOW }, { judge = { allowed_paths = { ext } } })
+    r.c:submit('run task')
+    wait_done(r)
+    assert.are.equal(0, #r.approvals)
+    local jreqs = judge_requests(r.backend)
+    assert.are.equal(1, #jreqs)
+    local seen_input = jreqs[1].messages[1].content
+    assert.is_truthy(seen_input:find('print("from allowed path")', 1, true), seen_input)
+    assert.is_truthy(seen_input:find('judge.allowed_paths', 1, true), seen_input)
+    assert.is_nil(seen_input:find('ELF_BINARY', 1, true), seen_input)
+    assert.is_nil(seen_input:find('API_KEY=secret', 1, true), seen_input)
   end)
 end)

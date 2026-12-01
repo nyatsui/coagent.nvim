@@ -100,31 +100,313 @@ local function own_word(s, word, program)
   end
 end
 
---- `word` where the shell runs it as a command: at the start, after a
---- separator (`;` `&` `|` `(` `{` a backtick, a newline), a quote (`sh -c
---- 'eval ...'`) or a keyword (then, do, else, `!`). For shell builtins such
---- as eval, which no other program (xargs, sudo, env) can run.
+local SHELLS = {
+  sh = true, bash = true, zsh = true, dash = true, ash = true,
+  ksh = true, mksh = true, fish = true, csh = true, tcsh = true,
+}
+
+local CMD_KEYWORDS = {
+  ['then'] = true, ['do'] = true, ['else'] = true, ['elif'] = true,
+  ['if'] = true, ['while'] = true, ['until'] = true, ['!'] = true,
+  time = true, nocorrect = true, noglob = true,
+}
+
+local CMD_WRAPPERS = {
+  builtin = true, command = true, exec = true, env = true, nohup = true, nice = true,
+}
+
+--- Extract the inner text of `$(...)` starting at the `(` index.
+local function extract_paren_subst(s, open_idx)
+  local j, n = open_idx + 1, #s
+  local depth, quote = 1, nil
+  while j <= n do
+    local c = s:sub(j, j)
+    if quote == "'" then
+      if c == "'" then
+        quote = nil
+      end
+    elseif quote == '"' then
+      if c == '\\' and j < n then
+        j = j + 1
+      elseif c == '"' then
+        quote = nil
+      end
+    else
+      if c == '\\' and j < n then
+        j = j + 1
+      elseif c == "'" or c == '"' then
+        quote = c
+      elseif c == '(' then
+        depth = depth + 1
+      elseif c == ')' then
+        depth = depth - 1
+        if depth == 0 then
+          return s:sub(open_idx + 1, j - 1), j + 1
+        end
+      end
+    end
+    j = j + 1
+  end
+  return s:sub(open_idx + 1), n + 1
+end
+
+--- Extract the inner text of `` `...` `` starting at the opening backtick.
+local function extract_backtick(s, open_idx)
+  local j, n = open_idx + 1, #s
+  while j <= n do
+    local c = s:sub(j, j)
+    if c == '\\' and j < n then
+      j = j + 1
+    elseif c == '`' then
+      return s:sub(open_idx + 1, j - 1), j + 1
+    end
+    j = j + 1
+  end
+  return s:sub(open_idx + 1), n + 1
+end
+
+local scan_shell
+
+--- Scan a double-quoted string or unquoted heredoc body for command
+--- substitutions (`$(...)` and `` `...` ``) that invoke `word`.
+local function scan_substitutions(s, word, depth)
+  local i, n = 1, #s
+  while i <= n do
+    local c = s:sub(i, i)
+    if c == '\\' and i < n then
+      i = i + 2
+    elseif c == '$' and s:sub(i + 1, i + 1) == '(' and s:sub(i + 2, i + 2) ~= '(' then
+      local inner, next_i = extract_paren_subst(s, i + 1)
+      if scan_shell(inner, word, depth + 1) then
+        return true
+      end
+      i = next_i
+    elseif c == '`' then
+      local inner, next_i = extract_backtick(s, i)
+      if scan_shell(inner, word, depth + 1) then
+        return true
+      end
+      i = next_i
+    else
+      i = i + 1
+    end
+  end
+  return false
+end
+
+--- Scan `s` for shell builtin `word` at an actual shell command position:
+--- start of command, after `;` `&` `|` `(` `{` `\n` or shell keywords,
+--- inside `$(...)` / `` `...` `` command substitutions, or inside a shell's
+--- `-c` argument (`sh -c 'eval ...'`). Quoted arguments and heredoc bodies of
+--- non-shell programs (`python -c "print('eval loss')"`, `<< 'EOF'`) are not
+--- shell commands and are not falsely flagged.
+---@param s string lower-cased command
+---@param word string
+---@param depth integer
+---@return boolean
+scan_shell = function(s, word, depth)
+  if depth > 4 or not s:find(word, 1, true) then
+    return false
+  end
+  local i, n = 1, #s
+  local at_cmd = true
+  local cur_prog = nil
+  local wrapper = false
+  local expect_shell_c = false
+  local heredocs = {}
+
+  local function reset_cmd()
+    at_cmd = true
+    cur_prog = nil
+    wrapper = false
+    expect_shell_c = false
+  end
+
+  local function read_word()
+    local buf = {}
+    local quoted = false
+    while i <= n do
+      local c = s:sub(i, i)
+      if c == ' ' or c == '\t' or c == '\r' or c == '\n' or c == ';' or c == '&' or c == '|' or c == '(' or c == ')' or c == '{' or c == '}' or c == '<' or c == '>' then
+        break
+      elseif c == "'" then
+        quoted = true
+        i = i + 1
+        local close = s:find("'", i, true)
+        if close then
+          table.insert(buf, s:sub(i, close - 1))
+          i = close + 1
+        else
+          table.insert(buf, s:sub(i))
+          i = n + 1
+        end
+      elseif c == '"' then
+        quoted = true
+        i = i + 1
+        while i <= n do
+          local dc = s:sub(i, i)
+          if dc == '"' then
+            i = i + 1
+            break
+          elseif dc == '\\' and i < n then
+            i = i + 1
+            table.insert(buf, s:sub(i, i))
+            i = i + 1
+          elseif dc == '$' and s:sub(i + 1, i + 1) == '(' and s:sub(i + 2, i + 2) ~= '(' then
+            local inner, next_i = extract_paren_subst(s, i + 1)
+            if scan_shell(inner, word, depth + 1) then
+              return nil, false, true
+            end
+            table.insert(buf, s:sub(i, next_i - 1))
+            i = next_i
+          elseif dc == '`' then
+            local inner, next_i = extract_backtick(s, i)
+            if scan_shell(inner, word, depth + 1) then
+              return nil, false, true
+            end
+            table.insert(buf, s:sub(i, next_i - 1))
+            i = next_i
+          else
+            table.insert(buf, dc)
+            i = i + 1
+          end
+        end
+      elseif c == '\\' and i < n then
+        quoted = true
+        i = i + 1
+        table.insert(buf, s:sub(i, i))
+        i = i + 1
+      elseif c == '$' and s:sub(i + 1, i + 1) == '(' and s:sub(i + 2, i + 2) ~= '(' then
+        local inner, next_i = extract_paren_subst(s, i + 1)
+        if scan_shell(inner, word, depth + 1) then
+          return nil, false, true
+        end
+        table.insert(buf, s:sub(i, next_i - 1))
+        i = next_i
+      elseif c == '`' then
+        local inner, next_i = extract_backtick(s, i)
+        if scan_shell(inner, word, depth + 1) then
+          return nil, false, true
+        end
+        table.insert(buf, s:sub(i, next_i - 1))
+        i = next_i
+      else
+        table.insert(buf, c)
+        i = i + 1
+      end
+    end
+    return table.concat(buf), quoted, false
+  end
+
+  while i <= n do
+    local c = s:sub(i, i)
+    if c == ' ' or c == '\t' or c == '\r' then
+      i = i + 1
+    elseif c == '#' then
+      local nl = s:find('\n', i, true)
+      i = nl or (n + 1)
+    elseif c == '\n' then
+      i = i + 1
+      reset_cmd()
+      if #heredocs > 0 then
+        for _, hd in ipairs(heredocs) do
+          local body_start = i
+          local body_end = n
+          while i <= n do
+            local nl = s:find('\n', i, true)
+            local line = nl and s:sub(i, nl - 1) or s:sub(i)
+            local check = hd.strip_tabs and line:gsub('^\t+', '') or line
+            local next_i = nl and (nl + 1) or (n + 1)
+            if check == hd.delim then
+              body_end = i - 1
+              i = next_i
+              break
+            end
+            i = next_i
+          end
+          if not hd.quoted and body_end >= body_start then
+            if scan_substitutions(s:sub(body_start, body_end), word, depth) then
+              return true
+            end
+          end
+        end
+        heredocs = {}
+      end
+    elseif c == ';' or c == '&' or c == '|' or c == '(' or c == '{' then
+      i = i + 1
+      reset_cmd()
+    elseif c == ')' or c == '}' then
+      i = i + 1
+      at_cmd = false
+    elseif c == '<' and s:sub(i + 1, i + 1) == '<' and s:sub(i + 2, i + 2) ~= '<' then
+      i = i + 2
+      local strip_tabs = false
+      if s:sub(i, i) == '-' then
+        strip_tabs = true
+        i = i + 1
+      end
+      while i <= n and (s:sub(i, i) == ' ' or s:sub(i, i) == '\t') do
+        i = i + 1
+      end
+      local delim, quoted, hit = read_word()
+      if hit then
+        return true
+      end
+      if delim and delim ~= '' then
+        table.insert(heredocs, { delim = delim, strip_tabs = strip_tabs, quoted = quoted })
+      end
+    elseif c == '<' or c == '>' then
+      i = i + 1
+    else
+      local wtext, _, hit = read_word()
+      if hit then
+        return true
+      end
+      if wtext and wtext ~= '' then
+        if wrapper and wtext:sub(1, 1) ~= '-' and not wtext:match('^[%a_][%w_]*=') then
+          at_cmd = true
+          wrapper = false
+        end
+        if at_cmd then
+          if wtext == word then
+            return true
+          elseif CMD_KEYWORDS[wtext] or wtext:match('^[%a_][%w_]*=') then
+            -- stay at command position
+          else
+            local base = wtext:match('([^/]+)$') or wtext
+            if CMD_WRAPPERS[base] then
+              at_cmd = false
+              wrapper = true
+              cur_prog = base
+            else
+              at_cmd = false
+              cur_prog = base
+              expect_shell_c = false
+            end
+          end
+        elseif cur_prog and SHELLS[cur_prog] then
+          if expect_shell_c then
+            expect_shell_c = false
+            if scan_shell(wtext, word, depth + 1) then
+              return true
+            end
+          elseif wtext == '-c' or (wtext:sub(1, 1) == '-' and wtext:sub(2, 2) ~= '-' and wtext:find('c', 2, true)) then
+            expect_shell_c = true
+          end
+        end
+      end
+    end
+  end
+  return false
+end
+
+--- `word` where the shell runs it as a command (never inside non-shell quoted
+--- strings or heredoc bodies).
 ---@param s string lower-cased command
 ---@param word string
 ---@return boolean
 local function at_command(s, word)
-  local init = 1
-  while true do
-    local a, b = s:find(word, init, true)
-    if not a then
-      return false
-    end
-    local next = s:sub(b + 1, b + 1)
-    if next == '' or next:match('[%s;&|)]') then
-      local before = s:sub(1, a - 1):gsub('%s+$', '')
-      local last = before:sub(-1)
-      local kw = before:match('([%w!]+)$')
-      if before == '' or last:match('[;&|({`\n"\']') or kw == 'then' or kw == 'do' or kw == 'else' or kw == '!' then
-        return true
-      end
-    end
-    init = b + 1
-  end
+  return scan_shell(s, word, 0)
 end
 
 --- The command with the quoted arguments of a search program (grep, rg,
@@ -625,6 +907,8 @@ end
 ---@field env string[] leading NAME=value assignments
 ---@field redirects string[] redirect targets
 ---@field files string[] existing workspace files the command references
+---@field allowed_files string[] existing regular files outside the workspace permitted by allowed_paths
+---@field allowed_reads string[] real paths outside the workspace permitted by allowed_paths
 ---@field outside_paths string[] path-like words outside the workspace (minus allowed_paths)
 ---@field protected_paths string[] words naming protected workspace files
 ---@field urls string[]
@@ -640,7 +924,7 @@ end
 ---@return Coagent.CommandInspection
 function M.inspect(cmd, cwd, ws, opts)
   opts = opts or {}
-  local res = { shape = {}, env = {}, redirects = {}, files = {}, outside_paths = {}, outside_writes = {}, protected_paths = {}, urls = {}, hard = {}, hard_judge = {}, programs = {} }
+  local res = { shape = {}, env = {}, redirects = {}, files = {}, allowed_files = {}, allowed_reads = {}, outside_paths = {}, outside_writes = {}, protected_paths = {}, urls = {}, hard = {}, hard_judge = {}, programs = {} }
   local lw = loose_words(cmd)
   res.env, res.redirects = lw.env, lw.redirects
   local shape = {}
@@ -728,6 +1012,7 @@ function M.inspect(cmd, cwd, ws, opts)
     -- files sed / awk code names: treated as written
     table.insert(words, { text = f, write = true })
   end
+  local home = (vim.env.HOME or ''):gsub('/+$', '')
   local remote_word = false
   for _, w in ipairs(words) do
     local text = w.text
@@ -737,46 +1022,86 @@ function M.inspect(cmd, cwd, ws, opts)
     -- value of NAME=value and --flag=value
     local value = text:match('^[%a_][%w_]*=(.*)$') or text:match('^%-%-?[%w%-]+=(.+)$') or (text:sub(1, 1) ~= '-' and text or nil)
     if value and value ~= '' then
+      local raw_value = value
+      local check_path = nil
+      local looks_like_path = false
       if value:match('^%a[%w+.-]*://') then
         add('urls', value)
-        value = nil
       elseif value:match('^[%w._-]+@[%w._-]+:') or value:match('^[%w_-]+%.[%w._-]+:/') then
         remote_word = true
-        value = nil
-      elseif value:match('^%$%{?HOME%f[^%w_]') or value:match('^%$%{?XDG_') then
+      elseif value:match('^%$%{?XDG_') then
         add('outside_paths', value)
         if w.write then
           add('outside_writes', value)
         end
-        value = nil
-      else
-        -- globs / variables: check the literal prefix (`/etc/*` -> `/etc/`)
-        value = value:match('^([^%$`*?%[{]*)')
-      end
-      if value and value ~= '' then
-        local looks_like_path = value:find('/', 1, true) or value:match('^%.%.') or value:sub(1, 1) == '~'
-        if value:sub(1, 1) == '~' then
+      elseif value:match('^%$%{?HOME%f[^%w_]') then
+        local expanded_home
+        if home ~= '' then
+          if value == '$HOME' or value == '${HOME}' then
+            expanded_home = home
+          elseif vim.startswith(value, '$HOME/') then
+            expanded_home = home .. value:sub(6)
+          elseif vim.startswith(value, '${HOME}/') then
+            expanded_home = home .. value:sub(8)
+          end
+        end
+        if expanded_home then
+          check_path = expanded_home:match('^([^%$`*?%[{]*)')
+          looks_like_path = check_path ~= nil and check_path ~= ''
+        else
           add('outside_paths', value)
           if w.write then
             add('outside_writes', value)
           end
-        else
-          local info = ws:check(value, cwd)
-          if info.inside then
-            if info.protected then
-              add('protected_paths', value)
-            elseif info.exists and not info.is_dir and value ~= '.' then
-              add('files', info.rel)
+        end
+      else
+        -- globs / variables: check the literal prefix (`/etc/*` -> `/etc/`)
+        value = value:match('^([^%$`*?%[{]*)')
+        if value and value ~= '' then
+          raw_value = value
+          looks_like_path = value:find('/', 1, true) ~= nil or value:match('^%.%.') ~= nil or value:sub(1, 1) == '~'
+          if value == '~' or vim.startswith(value, '~/') then
+            if home ~= '' then
+              check_path = value == '~' and home or (home .. value:sub(2))
+            else
+              add('outside_paths', raw_value)
+              if w.write then
+                add('outside_writes', raw_value)
+              end
             end
-          elseif DISCARD[value] or DISCARD[info.real] or (info.real or ''):match('^/dev/fd/%d+$') then
-            -- output discarded or sent to the terminal: not a file write
-          elseif w.write and looks_like_path then
-            -- a write outside the workspace, judge.allowed_paths included
-            -- (those folders are for reading)
-            add('outside_paths', value)
-            add('outside_writes', value)
-          elseif looks_like_path and not is_allowed(info.real) then
-            add('outside_paths', value)
+          elseif value:sub(1, 1) == '~' then
+            add('outside_paths', raw_value)
+            if w.write then
+              add('outside_writes', raw_value)
+            end
+          else
+            check_path = value
+          end
+        end
+      end
+      if check_path and check_path ~= '' then
+        local info = ws:check(check_path, cwd)
+        if info.inside then
+          if info.protected then
+            add('protected_paths', raw_value)
+          elseif info.exists and not info.is_dir and raw_value ~= '.' then
+            add('files', info.rel)
+          end
+        elseif DISCARD[check_path] or DISCARD[info.real] or (info.real or ''):match('^/dev/fd/%d+$') then
+          -- output discarded or sent to the terminal: not a file write
+        elseif w.write and looks_like_path then
+          -- a write outside the workspace, judge.allowed_paths included
+          -- (those folders are for reading)
+          add('outside_paths', raw_value)
+          add('outside_writes', raw_value)
+        elseif looks_like_path then
+          if is_allowed(info.real) then
+            add('allowed_reads', info.real)
+            if info.exists and not info.is_dir then
+              add('allowed_files', info.real)
+            end
+          else
+            add('outside_paths', raw_value)
           end
         end
       end

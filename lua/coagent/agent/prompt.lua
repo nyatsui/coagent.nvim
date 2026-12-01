@@ -37,6 +37,9 @@ run tests/builds/linters, read the results, fix problems and repeat until the ta
   force pushes, publishing) unless the user explicitly asked for exactly that.
 - Delete files with the delete_file tool, not rm: its deletes are recorded and can be undone, and files you created
   yourself in this session are deleted without asking the user.
+- Manage background processes with start_process, list_processes and stop_process, not `&` / `nohup` or `kill` / `pkill`
+  in run_command: call list_processes before stopping a run, and use stop_process (needs no approval) for any process
+  you started.
 - Do not discard or overwrite the user's existing uncommitted changes.
 - Commands run non-interactively without stdin; pass flags such as --yes / CI=1 or avoid interactive tools.
 - Some actions need user approval. If the user denies an action, do not retry the same action;

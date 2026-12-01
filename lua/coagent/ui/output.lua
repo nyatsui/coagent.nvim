@@ -27,6 +27,11 @@ local function ensure_buf()
   end
   map('q', M.close, 'Close output')
   map('f', M.toggle_follow, 'Follow the end / pause')
+  map('w', function()
+    if M.visible() then
+      vim.wo[M.win].wrap = not vim.wo[M.win].wrap
+    end
+  end, 'Toggle line wrap')
   map('G', function()
     M.set_follow(true)
   end, 'Go to the end and follow')
@@ -46,27 +51,28 @@ end
 local function header(item)
   local p = item.preview or {}
   local meta = item.meta or {}
-  local lines = {
-    '$ ' .. (p.command or item.title or ''),
-    'cwd: ' .. tostring(p.cwd or '.') .. '   status: ' .. tostring(item.status) .. (meta.code ~= nil and ('   exit: ' .. meta.code) or '')
+  local cmd = ('$ ' .. tostring(p.command or item.title or '')):gsub('\r', '')
+  local lines = vim.split(cmd, '\n', { plain = true })
+  local ncmd = #lines
+  table.insert(lines, 'cwd: ' .. tostring(p.cwd or '.') .. '   status: ' .. tostring(item.status) .. (meta.code ~= nil and ('   exit: ' .. meta.code) or '')
       .. (item.duration_ms and ('   ' .. util.format_duration(item.duration_ms)) or '')
       .. (meta.timed_out and '   TIMED OUT' or '')
       .. (meta.truncated and '   (output truncated)' or '')
-      .. '   ' .. (M.following and '[follow]' or '[paused]'),
-  }
+      .. '   ' .. (M.following and '[follow]' or '[paused]'))
   if meta.log then
     table.insert(lines, 'log: ' .. (meta.log_rel or meta.log) .. ' — tail -f it in another tmux pane')
   end
-  table.insert(lines, string.rep('─', 40) .. '  f follow/pause · G end · q close')
-  return lines
+  table.insert(lines, string.rep('─', 40) .. '  f follow/pause · w wrap · G end · q close')
+  return lines, ncmd
 end
 
 local ns = vim.api.nvim_create_namespace('coagent_output')
 
-local function highlight(buf, n)
+local function highlight(buf, n, ncmd)
   vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
-  vim.api.nvim_buf_set_extmark(buf, ns, 0, 0, { end_row = 1, end_col = 0, hl_group = 'CoagentKey' })
-  vim.api.nvim_buf_set_extmark(buf, ns, 1, 0, { end_row = n, end_col = 0, hl_group = 'CoagentDim' })
+  ncmd = ncmd or 1
+  vim.api.nvim_buf_set_extmark(buf, ns, 0, 0, { end_row = ncmd, end_col = 0, hl_group = 'CoagentKey' })
+  vim.api.nvim_buf_set_extmark(buf, ns, ncmd, 0, { end_row = n, end_col = 0, hl_group = 'CoagentDim' })
 end
 
 local function set_lines(buf, from, to, lines)
@@ -78,7 +84,7 @@ end
 local function render(item)
   local buf = ensure_buf()
   local text = item.live or item.output or ''
-  local lines = header(item)
+  local lines, ncmd = header(item)
   M.nheader = #lines
   vim.list_extend(lines, vim.split(util.cr_text(text), '\n', { plain = true }))
   -- paused: keep the view where the user scrolled to
@@ -90,7 +96,7 @@ local function render(item)
       vim.fn.winrestview(view)
     end)
   end
-  highlight(buf, M.nheader)
+  highlight(buf, M.nheader, ncmd)
 end
 
 --- Redraw only the header ([follow] / [paused]).
@@ -98,12 +104,12 @@ local function render_header()
   if not (M.item and M.buf and vim.api.nvim_buf_is_valid(M.buf)) then
     return
   end
-  local lines = header(M.item)
+  local lines, ncmd = header(M.item)
   if #lines ~= M.nheader then
     return render(M.item)
   end
   set_lines(M.buf, 0, #lines, lines)
-  highlight(M.buf, #lines)
+  highlight(M.buf, #lines, ncmd)
 end
 
 --- Show an item (command or any tool output).
@@ -119,7 +125,8 @@ function M.show(item, height)
     vim.wo[M.win].number = false
     vim.wo[M.win].relativenumber = false
     vim.wo[M.win].signcolumn = 'no'
-    vim.wo[M.win].wrap = false
+    vim.wo[M.win].wrap = true
+    vim.wo[M.win].linebreak = true
     vim.wo[M.win].winfixheight = true
     -- mouse-wheel scrolling of the (not current) window pauses following too
     local win = M.win

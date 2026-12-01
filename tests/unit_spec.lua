@@ -79,13 +79,19 @@ describe('command analysis', function()
     end
     for _, c in ipairs({
       'kill 12345', 'pgrep -f train.py | xargs kill', '/bin/kill -9 1', 'docker kill x', 'tmux kill-session -t a', 'python -c "p.kill()"',
-      'eval "$x"', 'sh -c "eval $x"', "bash -c 'eval $x'", 'x; eval $y', 'if true; then eval $y; fi', 'echo $(eval echo hi)', 'a && eval',
+      'eval "$x"', 'sh -c "eval $x"', "bash -c 'eval $x'", "bash -lc 'eval $x'", "env FOO=1 sh -c 'eval $x'", 'builtin eval "$x"',
+      'x; eval $y', 'if true; then eval $y; fi', 'echo $(eval echo hi)', 'echo "$(eval echo hi)"', 'echo `eval echo hi`', 'a && eval',
+      'python -c "print(\'$(eval id)\')"', 'python - << EOF\n$(eval id)\nEOF',
     }) do
       assert.is_true(danger(c), c)
     end
     for _, c in ipairs({
       'timeout --kill-after=10 600 python train.py', 'python train.py --kill_on_nan',
       'python run.py --do_eval --bs 8', 'python -m eval x', 'python main.py --mode eval --ckpt a', 'make eval', 'python eval.py', 'bash scripts/eval.sh',
+      'python -c "print(\'eval loss:\', 0.5)"', "python3 -c 'print(\"eval acc\", acc)'", 'python -c "eval = 1; print(\'eval done\')"',
+      "python3 - << 'EOF'\nprint('eval ok')\neval = 1\n$(eval id)\nEOF",
+      'python3 - << EOF\nprint("eval ok")\neval = 1\nEOF',
+      'echo "eval complete"', 'git commit -m "eval baseline"',
     }) do
       assert.is_false(danger(c), c)
     end

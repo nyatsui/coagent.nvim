@@ -499,8 +499,9 @@ function Permissions:_judge_exec(prepared, args, a, key)
     table.insert(hard, 'writes a path outside the workspace')
   end
   -- credentials outside the workspace (~/.ssh, ~/.aws, .env...) always ask,
-  -- as for read tools
+  -- as for read tools — including paths under judge.allowed_paths
   local home = vim.env.HOME or ''
+  local secret_found = false
   for _, p in ipairs(reads) do
     local full = p:gsub('^~/', home .. '/'):gsub('^~$', home):gsub('^%$%{?HOME%}?', home)
     if full:sub(1, 1) ~= '/' then
@@ -510,7 +511,18 @@ function Permissions:_judge_exec(prepared, args, a, key)
     local secret = self:_outside_secret(full)
     if secret then
       table.insert(hard, 'reads credentials outside the workspace (' .. secret .. ')')
+      secret_found = true
       break
+    end
+  end
+  if not secret_found then
+    for _, real in ipairs(insp.allowed_reads or {}) do
+      local under = self:_allowed_root(real)
+      local secret = self:_outside_secret(real, under)
+      if secret then
+        table.insert(hard, 'reads credentials outside the workspace (' .. secret .. ')')
+        break
+      end
     end
   end
   if #reads > 0 then

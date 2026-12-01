@@ -722,4 +722,32 @@ describe('ui', function()
     assert.is_truthy(agent.winbar():find('ctx 20k/128k', 1, true), agent.winbar())
     assert.are.equal(128000, c.session.context.max)
   end)
+
+  it('wraps full commands (including multi-line) in the output panel and toggles wrap with w', function()
+    local output = require('coagent.ui.output')
+    local prompt = require('coagent.agent.prompt')
+    local built = prompt.build({ root = root, mode = 'judge', instruction_files = {}, tools = {} })
+    assert.is_truthy(built:find('list_processes', 1, true))
+    assert.is_truthy(built:find('stop_process', 1, true))
+
+    local item = {
+      type = 'tool',
+      kind = 'exec',
+      status = 'awaiting_approval',
+      title = 'Run long cmd',
+      preview = { command = 'cmd --arg1 foo --arg2 bar\necho second line', cwd = '.' },
+      output = 'out line',
+    }
+    output.show(item, 10)
+    assert.is_true(output.visible())
+    assert.is_true(vim.wo[output.win].wrap)
+    local lines = vim.api.nvim_buf_get_lines(output.buf, 0, -1, false)
+    assert.are.equal('$ cmd --arg1 foo --arg2 bar', lines[1])
+    assert.are.equal('echo second line', lines[2])
+    vim.api.nvim_win_call(output.win, function()
+      vim.cmd('normal w')
+    end)
+    assert.is_false(vim.wo[output.win].wrap)
+    output.close()
+  end)
 end)
