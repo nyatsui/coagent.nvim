@@ -1288,7 +1288,9 @@ module や環境変数を設定し、このマシンと（Samba / NFS で）共�
 1. `:terminal` → `ssh gpu-server` → `conda activate exp` → `cd /mnt/share/myproject`（いつもどおり）
 2. そのターミナルバッファで `:CoagentTerminal attach`（ほかの場所からなら開いているターミナルから選択。入力欄では
    `/terminal attach`）。coagent は `pwd`・`hostname`・`python -V` を実行し、ターミナルの作業ディレクトリがこのワークスペースか
-   確認します（ここで `.coagent/term-probe-<乱数>` を作り、ターミナル側から見えるかを聞く）。見えなければ警告し（相対パスが
+   確認します（ここで `.coagent/term-probe-<乱数>` を作り、ターミナル側から見えるかを聞く）。今いるディレクトリだけでなく
+   親ディレクトリも 10 段までさかのぼって探すので、ワークスペースのサブディレクトリにいたまま attach してかまいません
+   （ファイルが見えたディレクトリを、そちら側のワークスペースの一番上として扱います）。見えなければ警告し（相対パスが
    合わない可能性）、入力したパスへ `cd` するか尋ねます
 3. winbar に `term:<ホスト名>`、承認には `→ terminal (host X, cwd Y)` が表示されます。`:CoagentTerminal status` / `detach`
 

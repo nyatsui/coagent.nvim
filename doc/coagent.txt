@@ -1433,8 +1433,10 @@ which is shared with this machine (Samba / NFS). No host or path settings.
 
 Attaching probes the terminal (pwd, hostname, python -V) and checks that its
 directory is this workspace: it creates .coagent/term-probe-<random> here and
-asks the terminal whether it sees it. If not, it warns (relative paths may
-not match) and offers to cd to a path you type. The winbar shows
+asks the terminal whether it sees it, in its directory or a parent of it (up
+to 10 levels: attaching from a subdirectory of the workspace is fine; the
+directory where the file is seen is the workspace root there). If not, it
+warns (relative paths may not match) and offers to cd to a path you type. The winbar shows
 "term:<host>", approvals show "-> terminal (host X, cwd Y)".
 :CoagentTerminal status / detach. The attachment is saved with the session
 and re-attached on restore while that terminal buffer is still open.

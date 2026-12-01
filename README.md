@@ -1348,8 +1348,10 @@ Attach that terminal and the agent's commands run in it — in your environment,
 1. `:terminal`, `ssh gpu-server`, `conda activate exp`, `cd /mnt/share/myproject` (as you always do)
 2. `:CoagentTerminal attach` in that terminal buffer (or from anywhere: pick it from the open terminals; `/terminal attach`
    in the input box). coagent probes it with `pwd`, `hostname`, `python -V` and checks that the terminal's directory is
-   this workspace: it creates `.coagent/term-probe-<random>` here and asks the terminal whether it sees it. If not, it warns
-   (relative paths may not match) and offers to `cd` to a path you type
+   this workspace: it creates `.coagent/term-probe-<random>` here and asks the terminal whether it sees it, in its
+   directory or a parent of it (up to 10 levels: attaching from a subdirectory of the workspace is fine, the directory
+   where the file is seen becomes the workspace root there). If not, it warns (relative paths may not match) and offers
+   to `cd` to a path you type
 3. The winbar shows `term:<hostname>`; approvals show `→ terminal (host X, cwd Y)`. `:CoagentTerminal status` / `detach`
 
 How commands run there:

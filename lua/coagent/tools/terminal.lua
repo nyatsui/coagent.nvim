@@ -766,9 +766,13 @@ local function ensure_internal(root)
 end
 M.ensure_internal = ensure_internal
 
+-- how many parent directories the probe looks in (attached from a subdirectory)
+M.PROBE_UP = 10
+
 --- Probe the terminal: pwd, hostname, python -V and whether its working
---- directory is this workspace (a file created here is visible there).
----@param cb fun(info:{pwd:string?, host:string?, python:string?, shared:boolean, error:string?})
+--- directory, or a parent of it, is this workspace (a file created here is
+--- visible there).
+---@param cb fun(info:{pwd:string?, root:string?, host:string?, python:string?, shared:boolean, error:string?})
 function Term:probe(cb)
   local dir = ensure_internal(self.ws.root)
   local name = 'term-probe-' .. rand_id()
@@ -784,7 +788,14 @@ function Term:probe(cb)
     [[printf 'pwd=%s\n' "$(pwd)"]],
     [[printf 'host=%s\n' "$(hostname 2>/dev/null || uname -n)"]],
     [[printf 'python=%s\n' "$( (python -V || python3 -V) 2>&1 | head -n 1)"]],
-    string.format([[i=0; while [ $i -lt %d ]; do [ -e %s ] && break; i=$((i+1)); sleep 1; done; [ -e %s ] && echo shared=yes || echo shared=no]], tries, rel, rel),
+    -- here or in a parent directory (attached from a subdirectory of the
+    -- workspace): that directory is the workspace's root there. In a subshell
+    -- so no variable is left in the user's shell; `-P` so the `..` the test
+    -- followed (the real parent) is the one the root is taken from.
+    string.format([[( r=; t=0; while [ $t -lt %d ]; do d=.; k=0; while [ $k -le %d ]; do ]]
+      .. [[if [ -e "$d/%s" ]; then if [ $k -eq 0 ]; then r=$(pwd); else r=$(cd -P "$d" && pwd -P); fi; break; fi; ]]
+      .. [[d="$d/.."; k=$((k+1)); done; [ -n "$r" ] && break; t=$((t+1)); sleep 1; done; ]]
+      .. [[if [ -n "$r" ]; then printf 'shared=yes\nroot=%%s\n' "$r"; else echo shared=no; fi )]], tries, M.PROBE_UP, rel),
   }, '; ')
   self:exec({ body = body, timeout_ms = (tries + 15) * 1000, input_wait_ms = false, label = 'probe' }, function(res)
     os.remove(path)
@@ -802,6 +813,8 @@ function Term:probe(cb)
         info.python = vim.trim(v)
       elseif k == 'shared' then
         info.shared = vim.trim(v) == 'yes'
+      elseif k == 'root' then
+        info.root = vim.trim(v)
       end
     end
     if not info.pwd then
@@ -817,7 +830,9 @@ end
 --- Apply probe results.
 function Term:apply_probe(info)
   self.host = info.host ~= '' and info.host or nil
-  self.root = info.pwd
+  -- the workspace's root there: the directory the probe file was found in
+  -- (the terminal's own, or a parent of it), else where the terminal is
+  self.root = info.shared and info.root or info.pwd
   self.python = info.python
   self.shared = info.shared == true
 end
