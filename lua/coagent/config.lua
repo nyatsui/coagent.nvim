@@ -672,11 +672,11 @@ local defaults = {
       enabled = true,
       interval_ms = 20 * 60 * 1000, -- default check_every_ms of wait_process
       stall_ms = 30 * 60 * 1000, -- no new output for this long is an anomaly
-      patience = 3, -- evaluations without improvement before the model should stop (prompt guidance)
+      patience = nil, -- optional: evaluations without improvement before the model should stop (nil = off)
       divergence_factor = 3, -- loss (mean of the last 3 points) above factor x its recent minimum
       divergence_window = 50, -- points that make up the "recent minimum"
       min_points = 5, -- loss points needed before divergence is checked
-      worse_margin = 0.05, -- relative gap to the best run at the same epoch/step called "clearly worse"
+      worse_margin = nil, -- optional: relative gap to the best run at the same epoch/step called "clearly worse" (e.g. 0.05; nil = off, reference only)
       max_hours = nil, -- optional absolute safety net for experiment runs (nil = none)
       max_points = 100, -- points per metric stored in the experiment entry
       trend_points = 5, -- last k points per metric in a checkpoint

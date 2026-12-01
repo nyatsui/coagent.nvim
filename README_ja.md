@@ -912,11 +912,11 @@ ML の作業（PyTorch の学習・評価、データ分析）向けに、実行
 チェックポイントの結果はコンパクトです: 戻った理由（間隔・異常）、経過時間、進捗と **ETA**（`Epoch 3/10`・
 `step 1200/50000`・tqdm のバー、コマンドラインの `--epochs` から）、メトリクスごとの推移 1 行（直近 5 点、それまでの
 ベストとその位置、ベストからの点数、エポック／1k ステップあたりの傾き、NaN/Inf）、**同じエポック・ステップでの過去の
-ベストの実行**との比較（「At epoch 4: this run 0.80, #7 0.84 -> worse by 0.04 (4.8%), within worse_margin」）、出力の
+ベストの実行**との参考比較（「At epoch 4: this run 0.80, #7 0.84 -> worse by 0.04 (4.8%)」）、出力の
 最後の 20 行、そして「wait_process をもう一度呼んで続けるか、stop_process で理由をつけて止めるか決める」の指示。
-システムプロンプトは、NaN・発散、エラーや traceback、検証メトリクスが `patience`（3）回の評価で改善しない（warmup 中や
-cosine の再スタートで後から改善しうる場合を除く）、同じエポックで過去のベストより明らかに悪い、台帳の目標をすでに
-達成した、のいずれかなら止め、それ以外は続けるよう指示し、常に理由を述べさせます。`stop_process(id, reason)` は
+既定のシステムプロンプトは、NaN・発散、エラーや traceback、台帳の目標達成、またはユーザーが明示した停止条件の
+いずれかなら止め、単なる指標の揺れや過去ベストとの差だけでは止めないよう指示し、常に理由を述べさせます（性能ベースの
+早期打ち切りを使いたいときだけ `patience` や `worse_margin` を設定できます）。`stop_process(id, reason)` は
 `stopped by agent: <理由>` を `/exp` のメモと台帳（`subtasks.md`）に記録し、パネルにお知らせを出して `'stopped'` の
 通知（`notify.on`）を送ります。エージェント自身の実行を止めるのに承認は不要です（従来どおり）。
 
@@ -1727,9 +1727,9 @@ require('coagent').setup({
       enabled = true,
       interval_ms = 20 * 60 * 1000, -- チェックポイントの間隔（wait_process の check_every_ms）
       stall_ms = 30 * 60 * 1000,    -- この時間出力がなければ異常
-      patience = 3,                 -- 改善しない評価の回数（プロンプトの指針）
+      patience = nil,               -- 任意: 改善しない評価の回数（nil = オフ）
       divergence_factor = 3,        -- loss が直近の最小値のこの倍を超えたら異常
-      worse_margin = 0.05,          -- 同じエポックの過去のベストとの相対差がこれを超えたら「明らかに悪い」
+      worse_margin = nil,           -- 任意: 同じエポックの過去のベストとの相対差（例 0.05; nil = 参考表示のみ）
       max_hours = nil,              -- 任意の絶対的な安全網（nil = なし）
       max_points = 100, trend_points = 5, tail_lines = 20,
       bar_sample_ms = 60 * 1000,    -- 再描画中の tqdm バーから指標の点を取るのは最短でこの間隔ごと

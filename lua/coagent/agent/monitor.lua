@@ -22,11 +22,11 @@ M.DEFAULTS = {
   enabled = true,
   interval_ms = 20 * 60 * 1000,
   stall_ms = 30 * 60 * 1000,
-  patience = 3,
+  patience = nil,
   divergence_factor = 3,
   divergence_window = 50,
   min_points = 5,
-  worse_margin = 0.05,
+  worse_margin = nil,
   max_hours = nil,
   max_points = 100,
   trend_points = 5,
@@ -127,7 +127,7 @@ function M.new_series(cfg, opts)
   local now = util.now()
   return setmetatable({
     cfg = cfg or {},
-    mcfg = vim.tbl_extend('force', M.DEFAULTS, opts.monitor or {}),
+    mcfg = vim.tbl_extend('force', M.DEFAULTS, opts.monitor or (cfg and cfg.monitor) or {}),
     started = now,
     last_output = now,
     pending = '',
@@ -734,17 +734,21 @@ function Series:compare(log, self_id)
   local delta = last.v - other
   local worse = (dir == 'max' and delta < 0) or (dir == 'min' and delta > 0)
   local rel = other ~= 0 and math.abs(delta) / math.abs(other) or 0
-  local margin = self.mcfg.worse_margin or 0.05
+  local margin = type(self.mcfg.worse_margin) == 'number' and self.mcfg.worse_margin > 0 and self.mcfg.worse_margin or nil
   local verdict
   if delta == 0 then
     verdict = 'equal'
   elseif worse then
-    verdict = string.format('worse by %s (%.1f%%)%s', fmt(math.abs(delta)), rel * 100, rel > margin and string.format(', beyond worse_margin %.0f%%', margin * 100) or ', within worse_margin')
+    if margin then
+      verdict = string.format('worse by %s (%.1f%%)%s', fmt(math.abs(delta)), rel * 100, rel > margin and string.format(', beyond worse_margin %.0f%%', margin * 100) or ', within worse_margin')
+    else
+      verdict = string.format('worse by %s (%.1f%%)', fmt(math.abs(delta)), rel * 100)
+    end
   else
     verdict = string.format('better by %s (%.1f%%)', fmt(math.abs(delta)), rel * 100)
   end
   return string.format('%s. At %s %s: this run %s, #%d %s -> %s.', head, unit, fmt(at), fmt(last.v), best.id, fmt(other), verdict),
-    { worse = worse and rel > margin, delta = delta, rel = rel, id = best.id }
+    { worse = margin ~= nil and worse and rel > margin or false, delta = delta, rel = rel, id = best.id }
 end
 
 return M

@@ -955,14 +955,14 @@ epoch). `wait_process` on the run returns to the model only at a **checkpoint**:
 A checkpoint result is compact: why it returned (interval / anomalies), runtime, progress and **ETA** (from `Epoch
 3/10`, `step 1200/50000` or tqdm bars, and `--epochs` on the command line), a trend line per metric (last 5 points,
 best so far and where, points since the best, slope per epoch / 1k steps, NaN/Inf flags), the **best previous run at
-the same epoch / step** ("At epoch 4: this run 0.80, #7 0.84 -> worse by 0.04 (4.8%), within worse_margin"), the last
-20 output lines and "decide: call wait_process again to continue, or stop_process with a reason". The system prompt
-tells the model to stop on NaN / divergence, an error or traceback, no improvement of the validation metric for
-`patience` (3) evaluations (unless warmup or a cosine restart makes a later improvement plausible), a run clearly worse
-than the best run at the same epoch, or a goal of the ledger already reached — and otherwise to continue, always with
-the reason. `stop_process(id, reason)` records `stopped by agent: <reason>` as a note in `/exp` and in the ledger
-(`subtasks.md`), shows a notice and sends the `'stopped'` notification (`notify.on`). Stopping the agent's own run needs
-no approval, as before.
+the same epoch / step** for reference ("At epoch 4: this run 0.80, #7 0.84 -> worse by 0.04 (4.8%)"), the last
+20 output lines and "decide: call wait_process again to continue, or stop_process with a reason". By default, the system
+prompt tells the model to stop only on clear failures (NaN / divergence, errors or tracebacks), a ledger goal already
+reached, or an explicit user stop condition — not just because a metric fluctuates or trails a previous run. Optional
+performance-based early stopping (`patience` evaluations without improvement, or `worse_margin` behind the best run at
+the same epoch) is off (`nil`) by default and can be enabled when wanted. `stop_process(id, reason)` records
+`stopped by agent: <reason>` as a note in `/exp` and in the ledger (`subtasks.md`), shows a notice and sends the
+`'stopped'` notification (`notify.on`). Stopping the agent's own run needs no approval, as before.
 
 - **Limits:** experiment runs have no lifetime cap while monitoring is on (`background.max_lifetime_ms` still applies
   to every other process); `experiments.monitor.max_hours` is an optional absolute safety net (default none). With
@@ -1795,9 +1795,9 @@ require('coagent').setup({
       enabled = true,
       interval_ms = 20 * 60 * 1000, -- checkpoint interval (wait_process check_every_ms)
       stall_ms = 30 * 60 * 1000,    -- no output for this long is an anomaly
-      patience = 3,                 -- evaluations without improvement (prompt guidance)
+      patience = nil,               -- optional: evaluations without improvement (nil = off)
       divergence_factor = 3,        -- loss above factor x its recent minimum is an anomaly
-      worse_margin = 0.05,          -- relative gap to the best run at the same epoch called "clearly worse"
+      worse_margin = nil,           -- optional: relative gap to the best run at the same epoch (e.g. 0.05; nil = reference only)
       max_hours = nil,              -- optional absolute safety net (nil = none)
       max_points = 100, trend_points = 5, tail_lines = 20,
       bar_sample_ms = 60 * 1000,    -- a tqdm bar still being redrawn gives a metric point at most this often
