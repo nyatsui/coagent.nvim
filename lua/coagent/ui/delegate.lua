@@ -53,7 +53,7 @@ function M.paste(sub, initial, cb)
   local win = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(win, buf)
   local hint = sub.output == 'files' and ' (empty: only the downloaded files)' or ''
-  vim.wo[win].winbar = string.format(' Paste the reply of subtask #%d (%s), then :w to import%s · :q cancels', sub.id, sub.kind, hint)
+  vim.wo[win][0].winbar = string.format(' Paste the reply of subtask #%d (%s), then :w to import%s · :q cancels', sub.id, sub.kind, hint)
   local done = false
   local function submit()
     if done then

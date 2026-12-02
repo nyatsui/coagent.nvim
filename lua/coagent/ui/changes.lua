@@ -89,7 +89,7 @@ function M.open(changes, opts)
     title = ' Changes ',
     title_pos = 'center',
   })
-  vim.wo[win].cursorline = true
+  vim.wo[win][0].cursorline = true
   pcall(vim.api.nvim_win_set_cursor, win, { math.min(4, vim.api.nvim_buf_line_count(buf)), 0 })
 
   local function current()

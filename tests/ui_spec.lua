@@ -750,4 +750,35 @@ describe('ui', function()
     assert.is_false(vim.wo[output.win].wrap)
     output.close()
   end)
+
+  it('keeps global window options (number, list, cursorline) intact after focusing Coagent', function()
+    local orig_num, orig_list, orig_cl = vim.go.number, vim.go.list, vim.go.cursorline
+    local ok, err = pcall(function()
+      vim.opt.number = true
+      vim.opt.list = true
+      vim.opt.cursorline = true
+      local left = vim.api.nvim_get_current_win()
+      setup({})
+      agent.open({ focus = 'input' })
+      local view = agent.view()
+      assert.is_false(vim.wo[view.wins.panel].number)
+      assert.is_false(vim.wo[view.wins.input].number)
+      -- Focusing Coagent windows must never clobber global defaults
+      assert.is_true(vim.go.number)
+      assert.is_true(vim.go.list)
+      assert.is_true(vim.go.cursorline)
+      -- Opening a terminal then a file in the left window keeps line numbers
+      vim.api.nvim_set_current_win(left)
+      vim.cmd('terminal true')
+      vim.cmd('edit ' .. vim.fn.fnameescape(root .. '/a.txt'))
+      assert.is_true(vim.wo[left].number)
+      assert.is_true(vim.go.number)
+    end)
+    vim.go.number = orig_num
+    vim.go.list = orig_list
+    vim.go.cursorline = orig_cl
+    if not ok then
+      error(err)
+    end
+  end)
 end)

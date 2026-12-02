@@ -29,7 +29,7 @@ local function ensure_buf()
   map('f', M.toggle_follow, 'Follow the end / pause')
   map('w', function()
     if M.visible() then
-      vim.wo[M.win].wrap = not vim.wo[M.win].wrap
+      vim.wo[M.win][0].wrap = not vim.wo[M.win].wrap
     end
   end, 'Toggle line wrap')
   map('G', function()
@@ -122,12 +122,13 @@ function M.show(item, height)
   render(item)
   if not (M.win and vim.api.nvim_win_is_valid(M.win)) then
     M.win = vim.api.nvim_open_win(M.buf, false, { split = 'below', win = -1, height = height })
-    vim.wo[M.win].number = false
-    vim.wo[M.win].relativenumber = false
-    vim.wo[M.win].signcolumn = 'no'
-    vim.wo[M.win].wrap = true
-    vim.wo[M.win].linebreak = true
-    vim.wo[M.win].winfixheight = true
+    local wo = vim.wo[M.win][0]
+    wo.number = false
+    wo.relativenumber = false
+    wo.signcolumn = 'no'
+    wo.wrap = true
+    wo.linebreak = true
+    wo.winfixheight = true
     -- mouse-wheel scrolling of the (not current) window pauses following too
     local win = M.win
     local group = vim.api.nvim_create_augroup('coagent_output_win', { clear = true })
@@ -246,12 +247,13 @@ function M.show_terminal(path, title, height, opts)
     vim.api.nvim_win_set_buf(M.win, buf)
   else
     M.win = vim.api.nvim_open_win(buf, false, { split = 'below', win = -1, height = height })
-    vim.wo[M.win].winfixheight = true
+    vim.wo[M.win][0].winfixheight = true
   end
   local win = M.win
-  vim.wo[win].number = false
-  vim.wo[win].relativenumber = false
-  vim.wo[win].signcolumn = 'no'
+  local wo = vim.wo[win][0]
+  wo.number = false
+  wo.relativenumber = false
+  wo.signcolumn = 'no'
   local chan = vim.api.nvim_open_term(buf, {})
   local t = { buf = buf, chan = chan, path = path, title = title, offset = 0 }
   local function pump()
@@ -283,7 +285,7 @@ function M.show_terminal(path, title, height, opts)
   t.timer:start(0, opts.poll_ms or 200, vim.schedule_wrap(pump))
   t.pump = pump
   local label = (title or vim.fn.fnamemodify(path, ':t')):gsub('%%', '%%%%')
-  vim.wo[win].statusline = '%#CoagentDim# ' .. label .. '  ·  q close  ·  log: ' .. vim.fn.fnamemodify(path, ':~:.'):gsub('%%', '%%%%') .. ' %='
+  vim.wo[win][0].statusline = '%#CoagentDim# ' .. label .. '  ·  q close  ·  log: ' .. vim.fn.fnamemodify(path, ':~:.'):gsub('%%', '%%%%') .. ' %='
   vim.keymap.set('n', 'q', function()
     M.close()
   end, { buffer = buf, nowait = true, desc = 'Close the process output' })

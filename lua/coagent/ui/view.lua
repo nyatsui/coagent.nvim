@@ -224,13 +224,13 @@ function View:open(opts)
   end
   if not self:visible() then
     self.wins = layout.open(self.config.ui, self.layout, self.panel.buf, self.input.buf)
-    vim.wo[self.wins.panel].winbar = "%!v:lua.require'coagent'.winbar()"
+    vim.wo[self.wins.panel][0].winbar = "%!v:lua.require'coagent'.winbar()"
     local pk, ik = self.config.keymaps.panel, self.config.keymaps.input
     local function k(v)
       return type(v) == 'table' and (v[1] or v.n) or v or ''
     end
     local d = ' ' .. icons.get(self.config.ui.icons).dot .. ' '
-    vim.wo[self.wins.panel].statusline = '%#CoagentDim# ' .. k(pk.help) .. ' help' .. d .. k(pk.changes) .. ' changes%=%l/%L '
+    vim.wo[self.wins.panel][0].statusline = '%#CoagentDim# ' .. k(pk.help) .. ' help' .. d .. k(pk.changes) .. ' changes%=%l/%L '
     self:input_statusline()
 
     self:refresh_bar()
@@ -995,7 +995,7 @@ function View:input_statusline()
   else
     line = '%#CoagentDim# ' .. k(ik.submit) .. ' send' .. d .. k(ik.stop) .. ' stop' .. d .. k(ik.focus_panel) .. ' panel' .. d .. k(ik.help) .. ' help'
   end
-  vim.wo[self.wins.input].statusline = line
+  vim.wo[self.wins.input][0].statusline = line
 end
 
 function View:destroy()

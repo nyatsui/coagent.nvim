@@ -60,7 +60,9 @@ local function clamp_width(cfg, w)
 end
 
 local function set_opts(win, extra)
-  local wo = vim.wo[win]
+  -- Use window-local scope (`vim.wo[win][0]`) so panel options never leak into
+  -- global defaults (`vim.go.number`, `vim.go.list`, etc.) when the panel is focused.
+  local wo = vim.wo[win][0]
   wo.number = false
   wo.relativenumber = false
   wo.signcolumn = 'no'
@@ -213,9 +215,9 @@ function M.open(cfg, layout, panel_buf, input_buf)
     vim.schedule(function()
       M.applying = false
     end)
-    vim.wo[pw].winfixwidth = true
-    vim.wo[iw].winfixheight = true
-    vim.wo[iw].winfixwidth = true
+    vim.wo[pw][0].winfixwidth = true
+    vim.wo[iw][0].winfixheight = true
+    vim.wo[iw][0].winfixwidth = true
   end
   set_opts(pw)
   set_opts(iw)

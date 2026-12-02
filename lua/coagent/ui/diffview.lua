@@ -83,7 +83,7 @@ function M.unified(title, text, abs, editor_win)
   vim.cmd('tabnew')
   local buf = scratch(uniq('coagent://diff/' .. title), lines, 'diff')
   vim.api.nvim_win_set_buf(0, buf)
-  vim.wo.winbar = ' ' .. title .. '  %#CoagentDim#<CR> jump, q close'
+  vim.wo[0][0].winbar = ' ' .. title .. '  %#CoagentDim#<CR> jump, q close'
   vim.keymap.set('n', 'q', '<cmd>tabclose<cr>', { buffer = buf, nowait = true })
   if abs then
     vim.keymap.set('n', '<CR>', function()
@@ -114,9 +114,9 @@ function M.side_by_side(title, old_text, right)
   local lb = scratch(uniq('coagent://before/' .. title), util.lines(old_text or ''), vim.filetype.match({ filename = title }))
   vim.api.nvim_win_set_buf(0, lb)
   vim.keymap.set('n', 'q', '<cmd>tabclose<cr>', { buffer = lb, nowait = true })
-  vim.wo.winbar = ' before: ' .. title .. '  %#CoagentDim#q close, ]c/[c hunks'
+  vim.wo[0][0].winbar = ' before: ' .. title .. '  %#CoagentDim#q close, ]c/[c hunks'
   vim.cmd('diffthis')
-  vim.wo[rwin].winbar = ' ' .. (right.abs and 'current: ' or 'proposed: ') .. title
+  vim.wo[rwin][0].winbar = ' ' .. (right.abs and 'current: ' or 'proposed: ') .. title
   vim.api.nvim_set_current_win(rwin)
 end
 
@@ -140,8 +140,8 @@ function M.review(prepared, on_decide, opts)
   vim.bo[buf].bufhidden = 'wipe'
   vim.api.nvim_win_set_buf(0, buf)
   local win = vim.api.nvim_get_current_win()
-  vim.wo[win].number = false
-  vim.wo[win].wrap = false
+  vim.wo[win][0].number = false
+  vim.wo[win][0].wrap = false
   local ranges = {}
   local decided = false
 

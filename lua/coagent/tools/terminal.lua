@@ -463,7 +463,7 @@ function Term:exec(spec, cb)
     for win, saved in pairs(saved_bars) do
       if vim.api.nvim_win_is_valid(win) then
         pcall(function()
-          vim.wo[win][saved.opt] = saved.value
+          vim.wo[win][0][saved.opt] = saved.value
         end)
       end
     end
@@ -503,7 +503,7 @@ function Term:exec(spec, cb)
           saved_bars[win] = { opt = opt, value = vim.wo[win][opt] }
         end
         pcall(function()
-          vim.wo[win][opt] = text
+          vim.wo[win][0][opt] = text
         end)
       end
     end

@@ -35,9 +35,10 @@ function M.open(name, lines, opts)
   else
     vim.api.nvim_set_current_win(win)
   end
-  vim.wo[win].wrap = false
-  vim.wo[win].number = false
-  vim.wo[win].relativenumber = false
+  local wo = vim.wo[win][0]
+  wo.wrap = false
+  wo.number = false
+  wo.relativenumber = false
   vim.keymap.set('n', 'q', '<cmd>close<cr>', { buffer = buf, nowait = true, desc = 'Close' })
   for lhs, fn in pairs(opts.keys or {}) do
     vim.keymap.set('n', lhs, fn, { buffer = buf, nowait = true })
