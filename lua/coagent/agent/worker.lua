@@ -513,6 +513,7 @@ function M.run(ctrl, gen, args, item)
     monitor = hfeatures.experiments and require('coagent.agent.monitor').enabled(ctrl.config) and require('coagent.agent.monitor').cfg(ctrl.config) or nil,
     features = hfeatures,
     config = ctrl.config,
+    terminal = ctrl:attached_terminal(),
   }
   local base_prompt = hfeatures.prompt_style == 'compact' and Prompt.build_minimal(prompt_opts) or Prompt.build(prompt_opts)
   local system_parts = { base_prompt, M.ROLE }

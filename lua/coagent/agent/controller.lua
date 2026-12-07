@@ -145,6 +145,12 @@ function Controller:attach_terminal(term, opts)
     self.terminal:unregister()
   end
   self.terminal = term
+  self.ws:set_remote_roots(term:remote_roots())
+  term.on_close = function()
+    if self.terminal == term then
+      self.ws:set_remote_roots(nil)
+    end
+  end
   term.notice = function(level, text)
     vim.schedule(function()
       self:notice(level, text)
@@ -164,6 +170,7 @@ function Controller:detach_terminal()
   local t = self.terminal
   self.terminal = nil
   self.session.terminal = nil
+  self.ws:set_remote_roots(nil)
   if t then
     t:unregister()
   end
@@ -3142,7 +3149,9 @@ function Controller:_request(gen)
   local mode = self.permissions:effective_mode()
   local planning = self.task.planning and true or false
   local hfeatures = Harness.features(self.config, self.session)
-  local key = Harness.signature(self.config, self.session) .. ':' .. (planning and 'plan' or mode)
+  local term = self:attached_terminal()
+  local term_key = term and (':' .. tostring(term.tag) .. ':' .. tostring(term.root) .. ':' .. (term.shared and '1' or '0')) or ''
+  local key = Harness.signature(self.config, self.session) .. ':' .. (planning and 'plan' or mode) .. term_key
   if not self.task.system_prompt or self.task.system_mode ~= key then
     local prompt_opts = {
       root = self.ws.root,
@@ -3158,6 +3167,7 @@ function Controller:_request(gen)
       todo = not planning and hfeatures.todo and require('coagent.agent.todo').enabled(self.config),
       features = hfeatures,
       config = self.config,
+      terminal = term,
     }
     self.task.system_prompt = hfeatures.prompt_style == 'compact' and prompt.build_minimal(prompt_opts) or prompt.build(prompt_opts)
     self.task.system_mode = key

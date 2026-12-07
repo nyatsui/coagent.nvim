@@ -511,7 +511,7 @@ function Permissions:_safe_rm_command(a, cwd)
   end
   local first_reason
   for _, tok in ipairs(targets) do
-    local raw = tok:sub(1, 1) == '/' and tok or (cwd .. '/' .. tok)
+    local raw = self.ws:abspath(tok, cwd)
     local lst = vim.uv.fs_lstat(raw)
     if not lst or lst.type ~= 'file' then
       return nil

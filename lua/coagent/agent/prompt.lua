@@ -186,6 +186,12 @@ function M.build(opts)
   for _, line in ipairs(require('coagent.agent.env').prompt_lines(opts.root, opts.config)) do
     table.insert(env, line)
   end
+  if opts.terminal and opts.terminal.root then
+    local t = opts.terminal
+    local py = t.python and (', ' .. t.python .. ' already active on PATH') or ''
+    local shared_note = t.shared and ' (shared with local workspace; use workspace-relative paths)' or ' (not shared with local workspace)'
+    table.insert(env, string.format('Attached terminal: host `%s`, remote cwd `%s`%s%s', t:host_label(), t.root, shared_note, py))
+  end
   table.insert(env, '</environment>')
   table.insert(parts, table.concat(env, '\n'))
   if opts.plan then
@@ -301,6 +307,12 @@ function M.build_minimal(opts)
   end
   for _, line in ipairs(require('coagent.agent.env').prompt_lines(opts.root, opts.config, { compact = true })) do
     table.insert(env, line)
+  end
+  if opts.terminal and opts.terminal.root then
+    local t = opts.terminal
+    local py = t.python and (', ' .. t.python .. ' active') or ''
+    local shared_note = t.shared and ' (shared; use relative paths)' or ' (not shared)'
+    table.insert(env, string.format('Attached terminal: `%s` cwd `%s`%s%s', t:host_label(), t.root, shared_note, py))
   end
   table.insert(env, '</environment>')
   table.insert(parts, table.concat(env, '\n'))

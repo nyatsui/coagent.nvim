@@ -394,7 +394,7 @@ local defaults = {
     scrollback = 100000, -- 'scrollback' of the terminal while a command runs
     poll_ms = 100,
     log_poll_ms = 500, -- background runs: read .coagent/logs/<id>.log this often
-    probe_wait_s = 3, -- attach probe: wait for the probe file to show up (network share caching)
+    probe_wait_s = 5, -- attach probe: wait for the probe file to show up (network share / CIFS caching)
   },
 
   lsp = {

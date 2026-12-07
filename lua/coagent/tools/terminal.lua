@@ -97,6 +97,8 @@ end
 ---@field tag string random id stored in b:coagent_term (re-attach check)
 ---@field host string?
 ---@field root string? the terminal's working directory at attach (the workspace there)
+---@field root_real string? physical path (`pwd -P`) of the remote workspace root when shared
+---@field root_logical string? logical path (`pwd`) of the remote workspace root when shared
 ---@field python string?
 ---@field shared boolean the workspace is the same directory in the terminal
 ---@field config table
@@ -105,6 +107,7 @@ end
 ---@field pending table? an abandoned capture whose END marker has not shown up
 ---@field last_key integer time of the last user key in this terminal
 ---@field notice fun(level:string, text:string)?
+---@field on_close fun()?
 local Term = {}
 Term.__index = Term
 M.Term = Term
@@ -203,7 +206,34 @@ end
 
 ---@return table
 function Term:serialize()
-  return { buf = self.buf, chan = self.chan, tag = self.tag, host = self.host, root = self.root, python = self.python, shared = self.shared }
+  return {
+    buf = self.buf,
+    chan = self.chan,
+    tag = self.tag,
+    host = self.host,
+    root = self.root,
+    root_real = self.root_real,
+    root_logical = self.root_logical,
+    python = self.python,
+    shared = self.shared,
+  }
+end
+
+--- Remote workspace root paths when this terminal shares the workspace with
+--- the local machine (e.g. CIFS / NFS / Samba). Empty when not shared.
+---@return string[]
+function Term:remote_roots()
+  if not self.shared then
+    return {}
+  end
+  local out, seen = {}, {}
+  for _, p in ipairs({ self.root, self.root_real, self.root_logical }) do
+    if type(p) == 'string' and p ~= '' and not seen[p] then
+      seen[p] = true
+      table.insert(out, p)
+    end
+  end
+  return out
 end
 
 --- Re-attach a saved terminal when its buffer is still open (same job).
@@ -223,7 +253,8 @@ function M.restore(config, ws, data)
   if not t or not t:valid() then
     return nil
   end
-  t.host, t.root, t.python, t.shared = data.host, data.root, data.python, data.shared == true
+  t.host, t.root, t.root_real, t.root_logical, t.python, t.shared =
+    data.host, data.root, data.root_real, data.root_logical, data.python, data.shared == true
   return t
 end
 
@@ -267,6 +298,9 @@ function Term:register()
       vim.schedule(function()
         if self.inflight then
           self.inflight.finish({ error = 'the terminal was closed' })
+        end
+        if self.on_close then
+          pcall(self.on_close)
         end
         if self.notice then
           self.notice('warn', 'The attached terminal was closed; commands run locally again (:CoagentTerminal attach to attach another one).')
@@ -791,11 +825,13 @@ function Term:probe(cb)
     -- here or in a parent directory (attached from a subdirectory of the
     -- workspace): that directory is the workspace's root there. In a subshell
     -- so no variable is left in the user's shell; `-P` so the `..` the test
-    -- followed (the real parent) is the one the root is taken from.
-    string.format([[( r=; t=0; while [ $t -lt %d ]; do d=.; k=0; while [ $k -le %d ]; do ]]
-      .. [[if [ -e "$d/%s" ]; then if [ $k -eq 0 ]; then r=$(pwd); else r=$(cd -P "$d" && pwd -P); fi; break; fi; ]]
+    -- followed (the real parent) is the one the root is taken from. On retry
+    -- (`t > 0`), list `.coagent` first to refresh CIFS/NFS negative dentry caches.
+    string.format([[( r=; rp=; rl=; t=0; while [ $t -lt %d ]; do d=.; k=0; while [ $k -le %d ]; do ]]
+      .. [[[ $t -gt 0 ] && ls -a "$d/.coagent" >/dev/null 2>&1; ]]
+      .. [[if [ -e "$d/%s" ]; then if [ $k -eq 0 ]; then r=$(pwd); rl=$r; rp=$(pwd -P); else r=$(cd -P "$d" && pwd -P); rp=$r; rl=$(cd "$d" && pwd); fi; break; fi; ]]
       .. [[d="$d/.."; k=$((k+1)); done; [ -n "$r" ] && break; t=$((t+1)); sleep 1; done; ]]
-      .. [[if [ -n "$r" ]; then printf 'shared=yes\nroot=%%s\n' "$r"; else echo shared=no; fi )]], tries, M.PROBE_UP, rel),
+      .. [[if [ -n "$r" ]; then printf 'shared=yes\nroot=%%s\nroot_real=%%s\nroot_logical=%%s\n' "$r" "$rp" "$rl"; else echo shared=no; fi )]], tries, M.PROBE_UP, rel),
   }, '; ')
   self:exec({ body = body, timeout_ms = (tries + 15) * 1000, input_wait_ms = false, label = 'probe' }, function(res)
     os.remove(path)
@@ -804,7 +840,7 @@ function Term:probe(cb)
     end
     local info = { shared = false }
     for line in (res.output or ''):gmatch('[^\n]+') do
-      local k, v = line:match('^(%a+)=(.*)$')
+      local k, v = line:match('^([%a_]+)=(.*)$')
       if k == 'pwd' then
         info.pwd = vim.trim(v)
       elseif k == 'host' then
@@ -815,6 +851,10 @@ function Term:probe(cb)
         info.shared = vim.trim(v) == 'yes'
       elseif k == 'root' then
         info.root = vim.trim(v)
+      elseif k == 'root_real' then
+        info.root_real = vim.trim(v)
+      elseif k == 'root_logical' then
+        info.root_logical = vim.trim(v)
       end
     end
     if not info.pwd then
@@ -833,6 +873,8 @@ function Term:apply_probe(info)
   -- the workspace's root there: the directory the probe file was found in
   -- (the terminal's own, or a parent of it), else where the terminal is
   self.root = info.shared and info.root or info.pwd
+  self.root_real = info.shared and info.root_real ~= '' and info.root_real or nil
+  self.root_logical = info.shared and info.root_logical ~= '' and info.root_logical or nil
   self.python = info.python
   self.shared = info.shared == true
 end

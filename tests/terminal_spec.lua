@@ -591,3 +591,139 @@ describe('terminal: helpers', function()
     assert.are.equal("( export PAGER='cat'; cd '/x y' && eval 'ls' ) </dev/null 2>&1", T.command_body('ls', '/x y', { PAGER = 'cat' }))
   end)
 end)
+
+describe('terminal: shared remote workspace path mapping (CIFS / NFS)', function()
+  local Permissions = require('coagent.agent.permissions')
+  local cmdparse = require('coagent.agent.cmdparse')
+  local Prompt = require('coagent.agent.prompt')
+
+  after_each(close_terms)
+
+  it('maps shared remote root (logical and physical) to local workspace while blocking escapes and secrets', function()
+    local root = h.workspace({
+      ['train.py'] = 'print("train")\n',
+      ['runs/.keep'] = '',
+      ['.env'] = 'SECRET=1\n',
+      ['user.txt'] = 'keep\n',
+    })
+    local cfg = cfg_for({ mode = 'judge', judge = { workspaces = { root } } })
+    local ws = Workspace.new(root, { protected_globs = cfg.auto.protected_globs })
+    ws:set_remote_roots({ '/home/gpu/myproj', '/mnt/raid/gpu/myproj' })
+
+    -- both logical and physical remote paths resolve inside the local CIFS workspace
+    local p1 = ws:check('/home/gpu/myproj/train.py')
+    assert.is_true(p1.inside)
+    assert.are.equal('train.py', p1.rel)
+    assert.is_true(p1.exists)
+
+    local p2 = ws:check('/mnt/raid/gpu/myproj/train.py')
+    assert.is_true(p2.inside)
+    assert.are.equal('train.py', p2.rel)
+    assert.is_true(p2.exists)
+
+    local p_root = ws:check('/home/gpu/myproj')
+    assert.is_true(p_root.inside)
+    assert.are.equal('.', p_root.rel)
+
+    -- protected files under the remote root remain protected
+    local p_env = ws:check('/home/gpu/myproj/.env')
+    assert.is_true(p_env.inside)
+    assert.is_truthy(p_env.protected)
+
+    -- traversal, sibling prefix, and unrelated outside paths NEVER map inside
+    for _, bad in ipairs({
+      '/home/gpu/myproj/../secret.txt',
+      '/home/gpu/myproj/../../etc/passwd',
+      '/home/gpu/myproj_evil/train.py',
+      '/tmp/log.txt',
+    }) do
+      local info = ws:check(bad)
+      assert.is_false(info.inside, bad)
+    end
+
+    -- cmdparse + permissions in judge mode treat remote workspace commands/redirects as in-workspace
+    local perm = Permissions.new(cfg, ws)
+    assert.is_true(perm:set_mode('judge', true))
+    local exec = { kind = 'exec', name = 'run_command' }
+    local function dec(cmd)
+      return perm:decide(exec, {}, { command = cmd, cwd = root, cwd_rel = '.', analysis = cmdparse.analyze(cmd, root, ws) })
+    end
+
+    local d_ok = dec('python /home/gpu/myproj/train.py > /home/gpu/myproj/runs/out.log 2>&1')
+    assert.are.equal('ask', d_ok.action)
+    assert.is_true(d_ok.judge)
+    assert.is_nil(d_ok.hard)
+    assert.are.same({}, d_ok.flagged)
+    assert.is_true(vim.tbl_contains(d_ok.inspection.files, 'train.py'))
+
+    -- writes outside remote root, traversal escapes, and protected files still hit HARD rules
+    for _, bad_cmd in ipairs({
+      'python /home/gpu/myproj/train.py > /home/gpu/other/out.log',
+      'python /home/gpu/myproj/train.py > /home/gpu/myproj/../escape.log',
+      'python /home/gpu/myproj/train.py > /home/gpu/myproj_evil/out.log',
+      'cat /home/gpu/myproj/.env',
+    }) do
+      local d_bad = dec(bad_cmd)
+      assert.are.equal('ask', d_bad.action, bad_cmd)
+      assert.is_true(d_bad.hard, bad_cmd)
+      assert.is_nil(d_bad.judge, bad_cmd)
+    end
+
+    -- safe rm of an agent-created file via remote path works; user file still asks
+    h.write(root .. '/tmp_agent.py', 'x = 1\n')
+    local created_real = ws:check('tmp_agent.py').real
+    perm.agent_created = function(real)
+      return real == created_real
+    end
+    local d_rm_ok = dec('rm /home/gpu/myproj/tmp_agent.py')
+    assert.are.equal('allow', d_rm_ok.action)
+    local d_rm_user = dec('rm /home/gpu/myproj/user.txt')
+    assert.are.equal('ask', d_rm_user.action)
+    assert.is_true(d_rm_user.hard)
+  end)
+
+  it('controller wires remote roots on attach/detach and injects terminal info into prompts; non-shared never maps', function()
+    local root = h.workspace({ ['train.py'] = 'print(1)\n' })
+    local cfg = h.config(root, { terminal = FAST })
+    local c = agent.build({ config = cfg, backend = Mock.new({}) })
+    local buf = open_term(root)
+    local term = assert(T.new(cfg, c.ws, buf))
+    term:apply_probe({
+      host = 'gpu-box',
+      pwd = '/home/gpu/myproj',
+      root = '/home/gpu/myproj',
+      root_real = '/mnt/raid/gpu/myproj',
+      root_logical = '/home/gpu/myproj',
+      python = 'Python 3.11.9',
+      shared = true,
+    })
+    c:attach_terminal(term)
+    assert.is_true(c.ws:check('/home/gpu/myproj/train.py').inside)
+    assert.is_true(c.ws:check('/mnt/raid/gpu/myproj/train.py').inside)
+
+    -- prompt includes attached terminal host, remote cwd, and active python
+    local p_full = Prompt.build({ root = root, mode = 'judge', instruction_files = {}, terminal = term })
+    assert.is_truthy(p_full:find('gpu-box', 1, true))
+    assert.is_truthy(p_full:find('/home/gpu/myproj', 1, true))
+    assert.is_truthy(p_full:find('Python 3.11.9', 1, true))
+    local p_min = Prompt.build_minimal({ root = root, mode = 'judge', instruction_files = {}, terminal = term })
+    assert.is_truthy(p_min:find('gpu-box', 1, true))
+
+    -- detach clears remote roots
+    c:detach_terminal()
+    assert.is_false(c.ws:check('/home/gpu/myproj/train.py').inside)
+
+    -- non-shared terminal never registers remote roots
+    local term2 = assert(T.new(cfg, c.ws, buf))
+    term2:apply_probe({
+      host = 'other-box',
+      pwd = '/home/other/dir',
+      root = '/home/other/dir',
+      shared = false,
+    })
+    c:attach_terminal(term2)
+    assert.are.same({}, term2:remote_roots())
+    assert.is_false(c.ws:check('/home/other/dir/train.py').inside)
+    c:dispose()
+  end)
+end)

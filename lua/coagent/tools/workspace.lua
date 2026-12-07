@@ -43,18 +43,71 @@ function Workspace.detect_root(dir)
 end
 
 ---@param root string
----@param opts {protected_globs:string[]?, writable_globs:string[]?}?
+---@param opts {protected_globs:string[]?, writable_globs:string[]?, remote_roots:string[]?}?
 function Workspace.new(root, opts)
   opts = opts or {}
   local real = vim.uv.fs_realpath(root) or vim.fs.normalize(root)
-  local self = setmetatable({ root = real, protected = {}, writable = {} }, Workspace)
+  local self = setmetatable({ root = real, protected = {}, writable = {}, remote_roots = {} }, Workspace)
   for _, g in ipairs(opts.protected_globs or {}) do
     table.insert(self.protected, { glob = g, lpeg = vim.glob.to_lpeg(g) })
   end
   for _, g in ipairs(opts.writable_globs or {}) do
     table.insert(self.writable, { glob = g, lpeg = vim.glob.to_lpeg(g) })
   end
+  if opts.remote_roots then
+    self:set_remote_roots(opts.remote_roots)
+  end
   return self
+end
+
+--- Register remote workspace root path(s) for an attached shared terminal
+--- (e.g. CIFS / NFS / Samba where remote `/home/user/proj` is the same
+--- directory as local `/Volumes/share/proj`). Pass nil or {} to clear.
+---@param roots string|string[]|nil
+function Workspace:set_remote_roots(roots)
+  local list = {}
+  local seen = {}
+  local items = type(roots) == 'string' and { roots } or (type(roots) == 'table' and roots or {})
+  for _, r in ipairs(items) do
+    if type(r) == 'string' then
+      local norm = (vim.fs.normalize(vim.trim(r)):gsub('/+$', ''))
+      if norm:sub(1, 1) == '/' and norm ~= '' and norm ~= '/' and norm ~= self.root and not seen[norm] then
+        seen[norm] = true
+        table.insert(list, norm)
+      end
+    end
+  end
+  -- Longest prefix first so more specific roots match deterministically.
+  table.sort(list, function(a, b)
+    return #a > #b
+  end)
+  self.remote_roots = list
+end
+
+--- Translate a remote absolute path under a registered shared remote root to
+--- the corresponding local workspace path. Normalizes first so `..` traversal
+--- escaping the remote root is never mapped inside the workspace.
+---@param path string
+---@return string?
+function Workspace:map_remote(path)
+  if not self.remote_roots or #self.remote_roots == 0 then
+    return nil
+  end
+  if type(path) ~= 'string' or path:sub(1, 1) ~= '/' then
+    return nil
+  end
+  local norm = (vim.fs.normalize(path):gsub('/+$', ''))
+  if norm == '' then
+    norm = '/'
+  end
+  for _, r in ipairs(self.remote_roots) do
+    if norm == r then
+      return self.root
+    elseif vim.startswith(norm, r .. '/') then
+      return self.root .. norm:sub(#r + 1)
+    end
+  end
+  return nil
 end
 
 local function is_within(path, root)
@@ -104,6 +157,11 @@ function Workspace:abspath(path, base)
   end
   if path:sub(1, 1) ~= '/' then
     path = (base or self.root) .. '/' .. path
+  else
+    local mapped = self:map_remote(path)
+    if mapped then
+      return vim.fs.normalize(mapped)
+    end
   end
   return vim.fs.normalize(path)
 end
