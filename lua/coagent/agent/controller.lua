@@ -182,8 +182,47 @@ function Controller:harness_features()
   return require('coagent.agent.harness').features(self.config, self.session)
 end
 
+--- Record a compact injected note in `session.messages` when the user changes
+--- the harness profile or feature toggles mid-session, so the model does not
+--- cling to earlier replies claiming a now-enabled tool is unavailable.
+---@param change_desc string
+function Controller:_record_harness_change(change_desc)
+  local msgs = self.session and self.session.messages
+  if type(msgs) ~= 'table' or #msgs == 0 then
+    return
+  end
+  local f = self:harness_features()
+  local enabled = {}
+  if f.background then
+    table.insert(enabled, 'background (start_process, wait_process, read_process_output, list_processes, stop_process)')
+  end
+  if f.fs then
+    table.insert(enabled, 'fs (read_file, edit_file, write_file, delete_file, search, glob)')
+  end
+  if f.experiments then
+    table.insert(enabled, 'experiments (monitored training runs)')
+  end
+  if f.lsp then
+    table.insert(enabled, 'lsp (lsp_*)')
+  end
+  local note = string.format(
+    '[Harness updated (%s): profile=%s, prompt_style=%s. Active tool groups include: %s. '
+      .. 'Use the currently provided tools directly and disregard earlier turns claiming newly enabled tools were unavailable.]',
+    change_desc,
+    self:harness_profile(),
+    tostring(f.prompt_style),
+    #enabled > 0 and table.concat(enabled, '; ') or 'run_command only'
+  )
+  local last = msgs[#msgs]
+  if last and last.role == 'user' and last.injected and type(last.content) == 'string' and vim.startswith(last.content, '[Harness updated (') then
+    last.content = note
+  else
+    table.insert(msgs, { role = 'user', content = note, injected = true })
+  end
+end
+
 ---@param profile 'standard'|'compact'|'minimal'|nil nil = revert to config default
----@param opts {reset_features:boolean?}?
+---@param opts {reset_features:boolean?, silent_history:boolean?}?
 ---@return boolean ok, string? err
 function Controller:set_harness(profile, opts)
   local Harness = require('coagent.agent.harness')
@@ -198,6 +237,9 @@ function Controller:set_harness(profile, opts)
     self.task.system_prompt = nil
     self.task.system_mode = nil
   end
+  if not (opts and opts.silent_history) then
+    self:_record_harness_change('profile -> ' .. self:harness_profile())
+  end
   self.events:emit('harness', self:harness_profile())
   self:save(true)
   return true
@@ -205,8 +247,9 @@ end
 
 ---@param key string
 ---@param value boolean|string|nil nil = revert this feature to profile/config default
+---@param opts {silent_history:boolean?}?
 ---@return boolean ok, string? err
-function Controller:set_harness_feature(key, value)
+function Controller:set_harness_feature(key, value, opts)
   local Harness = require('coagent.agent.harness')
   if not Harness.valid_feature(key) then
     return false, 'unknown harness feature "' .. tostring(key) .. '" (' .. table.concat(Harness.FEATURE_KEYS, ', ') .. ')'
@@ -228,6 +271,10 @@ function Controller:set_harness_feature(key, value)
   if self.task then
     self.task.system_prompt = nil
     self.task.system_mode = nil
+  end
+  if not (opts and opts.silent_history) then
+    local val_label = value == nil and 'default' or (type(value) == 'boolean' and (value and 'on' or 'off') or tostring(value))
+    self:_record_harness_change(key .. '=' .. val_label)
   end
   self.events:emit('harness', self:harness_profile())
   self:save(true)
@@ -3543,6 +3590,41 @@ function Controller:_tool_ctx(item, gen)
   }
 end
 
+--- Suggest safer approval-free built-in tools when a shell command fails
+--- approval/policy due to `rm` (file deletion) or `kill`/`pkill` (process stop).
+---@param tool table
+---@param prepared table?
+---@param decision table?
+---@return string
+function Controller:_exec_alternative_hint(tool, prepared, decision)
+  if not (tool and tool.kind == 'exec') then
+    return ''
+  end
+  local cmd = tostring(prepared and prepared.command or ''):lower()
+  local warns = table.concat(decision and decision.warnings or {}, ' '):lower()
+  local reason = tostring(decision and decision.reason or ''):lower()
+  local blob = warns .. ' ' .. reason
+  local f = self:harness_features()
+  local hints = {}
+  local is_del = blob:find('deletes files', 1, true) ~= nil
+    or cmd:match('^%s*rm%f[%W]') ~= nil
+    or cmd:match('[;&|]%s*rm%f[%W]') ~= nil
+    or cmd:match('^%s*unlink%f[%W]') ~= nil
+    or cmd:match('[;&|]%s*unlink%f[%W]') ~= nil
+  if is_del and f.fs then
+    table.insert(hints, 'Hint: use the `delete_file` tool instead of `rm` (files you created in this session or matching auto.deletable_globs are deleted without approval).')
+  end
+  local is_kill = blob:find('kills processes', 1, true) ~= nil
+    or cmd:match('^%s*kill%f[%W]') ~= nil
+    or cmd:match('[;&|]%s*kill%f[%W]') ~= nil
+    or cmd:find('pkill', 1, true) ~= nil
+    or cmd:find('killall', 1, true) ~= nil
+  if is_kill and f.background then
+    table.insert(hints, 'Hint: use `list_processes` and `stop_process` instead of `kill`/`pkill` (processes you started with `start_process` are stopped without approval).')
+  end
+  return #hints > 0 and ('\n' .. table.concat(hints, '\n')) or ''
+end
+
 --- Execute one tool call. Returns {content, stop?} or nil when superseded.
 function Controller:_execute(gen, tc)
   local request_usage = self.task and self.task.pending_usage
@@ -3753,10 +3835,11 @@ function Controller:_execute(gen, tc)
   item.decision = { action = decision.action, reason = decision.reason, warnings = decision.warnings, can_always = decision.can_always, sandbox = decision.sandbox, rule = decision.rule }
 
   if decision.action == 'deny' then
+    local hint = self:_exec_alternative_hint(tool, prepared, decision)
     if decision.sent_back then
-      return fail('denied', decision.sent_back)
+      return fail('denied', decision.sent_back .. hint)
     end
-    return fail('denied', 'DENIED by policy: ' .. tostring(decision.reason))
+    return fail('denied', 'DENIED by policy: ' .. tostring(decision.reason) .. hint)
   end
 
   local approval = nil
@@ -3791,6 +3874,7 @@ function Controller:_execute(gen, tc)
       end
       local msg = 'DENIED by the user.' .. (d.reason and d.reason ~= '' and (' Reason: ' .. d.reason) or '')
         .. ' Do not retry this exact action. Choose another approach or explain what you need from the user.'
+        .. self:_exec_alternative_hint(tool, prepared, decision)
       local j = item.judge
       if j and j.decision == 'ask' and not j.paused then
         -- facts, so an explanation of why it stopped is not a guess

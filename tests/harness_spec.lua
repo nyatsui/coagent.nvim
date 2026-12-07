@@ -290,4 +290,83 @@ describe('minimal harness profile', function()
     assert.is_true(agent.new_session('default'))
     assert.is_true(agent.controller():harness_features().lsp)
   end)
+
+  it('guides delete_file/stop_process in compact prompts, omits direct tool hints for hands-off Lead, and injects mid-session harness update notes', function()
+    -- Compact prompt includes delete_file and stop_process guidance when enabled, and omits them for hands-off Lead
+    local p_worker = Prompt.build_minimal({
+      root = root,
+      mode = 'judge',
+      instruction_files = {},
+      features = { fs = true, background = true },
+    })
+    assert.is_truthy(p_worker:find('delete_file (not rm)', 1, true))
+    assert.is_truthy(p_worker:find('stop_process (not &, nohup, kill, or pkill', 1, true))
+    assert.is_truthy(p_worker:find('Avoid redundant environment checks', 1, true))
+
+    local p_lead = Prompt.build_minimal({
+      root = root,
+      mode = 'judge',
+      instruction_files = {},
+      lead = true,
+      lead_hands = false,
+      features = { fs = true, background = true },
+    })
+    assert.is_nil(p_lead:find('delete_file (not rm)', 1, true))
+    assert.is_nil(p_lead:find('start_process, wait_process', 1, true))
+
+    -- Mid-session `/harness +background` injects a single `[Harness updated ...]` note into session.messages
+    -- and offers `start_process` immediately on the next request
+    local c = setup({ harness = { profile = 'compact' }, mode = 'supervised' })
+    assert.is_true(c:submit('initial question'))
+    idle(c)
+    assert.is_nil(tool_names(backend.requests[1]).start_process)
+
+    assert.is_true(agent.set_harness('+background'))
+    -- Running a second toggle updates the trailing injected note rather than duplicating it
+    assert.is_true(agent.set_harness('+experiments'))
+    local harness_notes = 0
+    for _, m in ipairs(c.session.messages) do
+      if m.role == 'user' and m.injected and (m.content or ''):find('^%[Harness updated') then
+        harness_notes = harness_notes + 1
+        assert.is_truthy(m.content:find('start_process', 1, true))
+      end
+    end
+    assert.are.equal(1, harness_notes)
+
+    assert.is_true(c:submit('now start training'))
+    idle(c)
+    assert.is_true(tool_names(backend.requests[2]).start_process)
+  end)
+
+  it('appends delete_file / stop_process hints when rm or kill commands are denied', function()
+    local c = setup({ harness = { profile = 'compact', features = { background = true } }, mode = 'supervised' })
+    table.insert(script, function(_, n)
+      if n == 1 then
+        return { tool_calls = { { id = 'tc_rm', name = 'run_command', arguments = { command = 'rm tmp.txt' } } } }
+      elseif n == 2 then
+        return { tool_calls = { { id = 'tc_kill', name = 'run_command', arguments = { command = 'pkill python' } } } }
+      end
+      return { content = 'switched to built-in tools' }
+    end)
+
+    c.events:on('approval_request', function(item)
+      vim.schedule(function()
+        c:approve(item.id, { action = 'deny', reason = 'use built-in tools' })
+      end)
+    end)
+
+    assert.is_true(c:submit('clean up'))
+    idle(c)
+
+    local rm_msg, kill_msg
+    for _, m in ipairs(c.session.messages) do
+      if m.role == 'tool' and m.tool_call_id == 'tc_rm' then
+        rm_msg = m.content
+      elseif m.role == 'tool' and m.tool_call_id == 'tc_kill' then
+        kill_msg = m.content
+      end
+    end
+    assert.is_truthy(rm_msg and rm_msg:find('delete_file', 1, true), tostring(rm_msg))
+    assert.is_truthy(kill_msg and kill_msg:find('stop_process', 1, true), tostring(kill_msg))
+  end)
 end)

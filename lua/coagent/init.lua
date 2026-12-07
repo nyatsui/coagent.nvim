@@ -2656,7 +2656,12 @@ function M.set_harness(arg)
       return false
     end
   end
-  c:notice('info', string.format('Harness (%s) updated: %s.', c:harness_profile(), table.concat(changed, ', ')))
+  local msg = string.format('Harness (%s) updated: %s.', c:harness_profile(), table.concat(changed, ', '))
+  local f = c:harness_features()
+  if f.background and not f.experiments then
+    msg = msg .. '\nTip: for monitored training runs (checkpoints & no fixed timeout), also enable `/harness +experiments`.'
+  end
+  c:notice('info', msg)
   return true
 end
 
