@@ -3157,6 +3157,7 @@ function Controller:_request(gen)
       lead_roles = self:roles(),
       todo = not planning and hfeatures.todo and require('coagent.agent.todo').enabled(self.config),
       features = hfeatures,
+      config = self.config,
     }
     self.task.system_prompt = hfeatures.prompt_style == 'compact' and prompt.build_minimal(prompt_opts) or prompt.build(prompt_opts)
     self.task.system_mode = key
@@ -4175,8 +4176,10 @@ function Controller:_judge(gen, tool, args, prepared, decision, item)
     if sh then
       table.insert(lines, 'What the judge was shown of the scripts: ' .. sh)
     end
-    table.insert(lines, 'Do not get the same effect another way (the judge checks for that). Choose a safer approach that stays within '
-      .. 'the request, or stop and tell the user what you need and why (the user can approve this exact command with /judge allow).')
+    table.insert(lines, 'Do not get the same effect another way (the judge checks for that). '
+      .. 'If the block is caused by a fixable command shape (e.g., writing to /tmp instead of the workspace, using rm/kill instead of delete_file/stop_process, or unnecessary env overrides), '
+      .. 'adjust to a clean workspace-local command or built-in tool and continue the task. '
+      .. 'Only stop and tell the user if the blocked action itself is genuinely required (the user can approve this exact command with /judge allow).')
     local streak = math.max(1, tonumber(jcfg.max_sent_back) or 3)
     local total = math.max(1, tonumber(jcfg.max_sent_back_total) or 20)
     if self.session.judge_sent_back_total >= total then

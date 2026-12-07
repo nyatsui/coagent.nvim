@@ -2546,6 +2546,7 @@ function M.set_harness(arg)
       todo = f.todo and require('coagent.agent.todo').enabled(fake_cfg),
       monitor = f.experiments and require('coagent.agent.monitor').enabled(fake_cfg) and require('coagent.agent.monitor').cfg(fake_cfg) or nil,
       features = f,
+      config = fake_cfg,
     }
     local ptext = f.prompt_style == 'compact' and Prompt.build_minimal(popts) or Prompt.build(popts)
     local pm = Prompt.measure(ptext)

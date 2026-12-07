@@ -398,12 +398,16 @@ M.start_process = {
         ctx.on_experiment(e)
       end
     end
+    local proc_env = vim.tbl_extend('force', {}, cfg.env or {}, (ctx.config and ctx.config.background or {}).env or {}, { COAGENT = '1' })
+    if not term then
+      proc_env = require('coagent.agent.env').command_env(ctx.ws and ctx.ws.root or prepared.cwd, proc_env, ctx.config)
+    end
     local p, err = ctx.processes:start({
       command = prepared.command,
       argv = argv,
       cwd = prepared.cwd,
       cwd_rel = prepared.cwd_rel,
-      env = vim.tbl_extend('force', {}, cfg.env or {}, (ctx.config and ctx.config.background or {}).env or {}, { COAGENT = '1' }),
+      env = proc_env,
       item = ctx.item,
       lifetime_ms = lifetime,
       lifetime_name = lifetime_name,

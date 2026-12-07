@@ -1,0 +1,253 @@
+-- Tests for autonomy / friction-reduction improvements (Fixes 1, 2, 3, 5):
+--   1. Safe agent-created / cache file cleanup via plain `rm` in auto/judge mode
+--      (while keeping rm -rf, user files, globs, outside/protected paths hard-asked)
+--   2. Judge mode fast-path for auto.allowed_commands (judge.allow_safe_commands),
+--      refined judge prompt (PYTHONPATH / CUDA_VISIBLE_DEVICES / read-only checks),
+--      and constructive on_ask = 'agent' feedback
+--   3. Workspace runtime environment auto-detection (env.lua) and auto_venv PATH injection
+--   4. Autonomous end-to-end prompt guidance (standard, minimal, lead, worker)
+local h = require('tests.helpers')
+local Mock = require('coagent.backend.mock')
+local agent = require('coagent.agent')
+local Env = require('coagent.agent.env')
+local Judge = require('coagent.agent.judge')
+local Prompt = require('coagent.agent.prompt')
+local Worker = require('coagent.agent.worker')
+local Permissions = require('coagent.agent.permissions')
+local Workspace = require('coagent.tools.workspace')
+local cmdparse = require('coagent.agent.cmdparse')
+
+local ALLOW = '{"decision": "allow", "risk": "low", "reason": "routine workspace command"}'
+local ASK = '{"decision": "ask", "risk": "medium", "reason": "uses /tmp outside workspace"}'
+
+local function judge_requests(backend)
+  return vim.tbl_filter(function(r)
+    return r.role == 'judge'
+  end, backend.requests)
+end
+
+describe('Fix 1: safe agent-created rm & judge fast-path', function()
+  it('allows plain rm only for agent-created or deletable_globs files in judge/auto mode; still asks for rm -rf, user files, globs, symlinks', function()
+    local root = h.workspace({
+      ['user.txt'] = 'keep\n',
+      ['pkg/__pycache__/m.cpython-311.pyc'] = 'bin',
+      ['sub/item.txt'] = 'sub\n',
+    })
+    -- create a symlink pointing to user.txt
+    vim.uv.fs_symlink(root .. '/user.txt', root .. '/link_to_user.txt')
+
+    local steps = {
+      { tool_calls = { { name = 'write_file', arguments = { path = 'tmp_scratch.py', content = 'print(1)\n' } } } },
+      { tool_calls = { { name = 'run_command', arguments = { command = 'rm tmp_scratch.py' } } } },
+      { tool_calls = { { name = 'run_command', arguments = { command = 'rm pkg/__pycache__/m.cpython-311.pyc' } } } },
+      -- these must all STILL ask (and be denied by our test harness):
+      { tool_calls = { { name = 'run_command', arguments = { command = 'rm user.txt' } } } },
+      { tool_calls = { { name = 'run_command', arguments = { command = 'rm -rf sub' } } } },
+      { tool_calls = { { name = 'run_command', arguments = { command = 'rm link_to_user.txt' } } } },
+      { tool_calls = { { name = 'run_command', arguments = { command = 'rm *.txt' } } } },
+      { content = 'done' },
+    }
+    local bi = 0
+    local backend = Mock.new(function(_, _, req)
+      if req.role == 'judge' then
+        return { content = ALLOW }
+      end
+      bi = bi + 1
+      return steps[bi] or { content = 'done' }
+    end)
+    local c = agent.build({
+      config = h.config(root, {
+        mode = 'judge',
+        judge = { workspaces = { root } },
+        limits = { max_consecutive_denials = 20 },
+      }),
+      backend = backend,
+    })
+    local asked = {}
+    c.events:on('approval_request', function(item)
+      table.insert(asked, item.title)
+      vim.schedule(function()
+        c:approve(item.id, { action = 'deny' })
+      end)
+    end)
+    local done
+    c.events:on('done', function(s)
+      done = s
+    end)
+    c:submit('run and clean up scratch')
+    h.wait(function()
+      return done ~= nil
+    end, 10000)
+
+    -- agent-created file and __pycache__ file were removed cleanly without asking or calling judge
+    assert.is_nil(vim.uv.fs_stat(root .. '/tmp_scratch.py'))
+    assert.is_nil(vim.uv.fs_stat(root .. '/pkg/__pycache__/m.cpython-311.pyc'))
+    assert.are.equal(0, #judge_requests(backend))
+
+    -- user files, rm -rf, symlinks, and wildcards were ALL hard-asked and untouched
+    assert.are.equal(4, #asked)
+    assert.is_truthy(vim.uv.fs_stat(root .. '/user.txt'))
+    assert.is_truthy(vim.uv.fs_stat(root .. '/sub/item.txt'))
+    assert.is_truthy(vim.uv.fs_lstat(root .. '/link_to_user.txt'))
+  end)
+
+  it('judge mode skips LLM round-trip for simple auto.allowed_commands when allow_safe_commands is enabled', function()
+    local root = h.workspace({ ['a.txt'] = 'hello\n' })
+    local cfg = vim.tbl_deep_extend('force', require('coagent.config').defaults(), {
+      judge = { workspaces = { root } },
+    })
+    local ws = Workspace.new(root, { protected_globs = cfg.auto.protected_globs })
+    local p = Permissions.new(cfg, ws)
+    assert.is_true(p:set_mode('judge', true))
+    local exec = { kind = 'exec', name = 'run_command' }
+    local function dec(cmd)
+      return p:decide(exec, {}, { command = cmd, cwd = root, cwd_rel = '.', analysis = cmdparse.analyze(cmd, root, ws) })
+    end
+
+    for _, safe_cmd in ipairs({ 'pytest -q', 'python3 -m pytest tests/', 'ruff check .', 'ls -la', 'git status --short', 'cargo test' }) do
+      local d = dec(safe_cmd)
+      assert.are.equal('allow', d.action, safe_cmd)
+      assert.is_nil(d.judge, safe_cmd)
+    end
+
+    -- complex shell features or outside paths STILL go to judge / hard rules
+    local d_pipe = dec('pytest -q | head -n 5')
+    assert.are.equal('ask', d_pipe.action)
+    assert.is_true(d_pipe.judge)
+
+    local d_out = dec('ls ../')
+    assert.are.equal('ask', d_out.action)
+    assert.is_true(d_out.judge)
+
+    -- disabling judge.allow_safe_commands sends pytest back to the judge (git status stays read-only fast-path)
+    local p_off = Permissions.new(vim.tbl_deep_extend('force', cfg, { judge = { allow_safe_commands = false } }), ws)
+    assert.is_true(p_off:set_mode('judge', true))
+    local d_off = p_off:decide(exec, {}, { command = 'pytest -q', cwd = root, cwd_rel = '.', analysis = cmdparse.analyze('pytest -q', root, ws) })
+    assert.are.equal('ask', d_off.action)
+    assert.is_true(d_off.judge)
+  end)
+end)
+
+describe('Fix 2: judge prompt & constructive on_ask = agent feedback', function()
+  it('treats workspace-relative PYTHONPATH and CUDA_VISIBLE_DEVICES as routine while keeping HOME/PATH high-risk', function()
+    assert.is_truthy(Judge.PROMPT:find('HOME, PATH', 1, true))
+    assert.is_truthy(Judge.PROMPT:find('CUDA_VISIBLE_DEVICES', 1, true))
+    assert.is_truthy(Judge.PROMPT:find('PYTHONPATH=.', 1, true))
+    assert.is_truthy(Judge.PROMPT:find('read-only hardware/environment checks', 1, true))
+  end)
+
+  it('gives constructive adjustment guidance on judge.on_ask = agent while keeping anti-bypass guard', function()
+    local root = h.workspace({ ['train.py'] = 'print(1)\n' })
+    local bi = 0
+    local steps = {
+      { tool_calls = { { name = 'run_command', arguments = { command = 'python3 train.py' } } } },
+      { content = 'adjusted and done' },
+    }
+    local backend = Mock.new(function(_, _, req)
+      if req.role == 'judge' then
+        return { content = ASK }
+      end
+      bi = bi + 1
+      return steps[bi] or { content = 'done' }
+    end)
+    local c = agent.build({
+      config = h.config(root, {
+        mode = 'judge',
+        judge = { workspaces = { root }, on_ask = 'agent' },
+      }),
+      backend = backend,
+    })
+    local done
+    c.events:on('done', function(s)
+      done = s
+    end)
+    c:submit('train model')
+    h.wait(function()
+      return done ~= nil
+    end, 10000)
+
+    local tool_msg
+    for _, m in ipairs(c.session.messages) do
+      if m.role == 'tool' then
+        tool_msg = m.content
+        break
+      end
+    end
+    assert.is_truthy(tool_msg:find('BLOCKED by the judge', 1, true))
+    assert.is_truthy(tool_msg:find('Do not get the same effect another way', 1, true))
+    assert.is_truthy(tool_msg:find('adjust to a clean workspace-local command or built-in tool and continue', 1, true))
+    assert.is_truthy(tool_msg:find('/judge allow', 1, true))
+  end)
+end)
+
+describe('Fix 3: workspace environment detection & auto_venv', function()
+  before_each(function()
+    Env.clear_cache()
+  end)
+
+  it('detects workspace .venv and manifests, injects <environment> lines, and prepends .venv/bin to command PATH', function()
+    local root = h.workspace({
+      ['.venv/bin/python'] = '#!/bin/sh\necho "FROM_WORKSPACE_VENV"\n',
+      ['pyproject.toml'] = '[project]\nname = "demo"\n',
+    })
+    vim.uv.fs_chmod(root .. '/.venv/bin/python', tonumber('755', 8))
+
+    local info = Env.detect(root)
+    assert.is_truthy(info.venv)
+    assert.are.equal('.venv', info.venv.name)
+    assert.are.same({ 'pyproject.toml' }, info.manifests)
+
+    local full_prompt = Prompt.build({ root = root, mode = 'judge', instruction_files = {} })
+    assert.is_truthy(full_prompt:find('workspace venv `.venv`', 1, true))
+    assert.is_truthy(full_prompt:find('auto-prepended to PATH', 1, true))
+    assert.is_truthy(full_prompt:find('pyproject.toml', 1, true))
+
+    local min_prompt = Prompt.build_minimal({ root = root, mode = 'judge', instruction_files = {} })
+    assert.is_truthy(min_prompt:find('workspace venv `.venv`', 1, true))
+    assert.is_true(Prompt.measure(min_prompt).words <= 260)
+
+    -- command_env prepends .venv/bin to PATH and sets VIRTUAL_ENV
+    local env_on = Env.command_env(root, { COAGENT = '1' }, { commands = { auto_venv = true } })
+    assert.are.equal(root .. '/.venv', env_on.VIRTUAL_ENV)
+    assert.are.equal(root .. '/.venv/bin', env_on.PATH:sub(1, #(root .. '/.venv/bin')))
+
+    -- auto_venv = false leaves PATH/VIRTUAL_ENV untouched
+    local env_off = Env.command_env(root, { COAGENT = '1' }, { commands = { auto_venv = false } })
+    assert.is_nil(env_off.VIRTUAL_ENV)
+    assert.is_nil(env_off.PATH)
+
+    -- end-to-end: run_command actually executes the workspace .venv/bin/python automatically
+    local shell = require('coagent.tools.shell')
+    local ws = Workspace.new(root)
+    local cfg = h.config(root, { commands = { auto_venv = true } })
+    local prep = assert(shell.run_command.prepare({ command = 'python' }, { ws = ws, config = cfg }))
+    local res
+    require('coagent.core.async').run(function()
+      res = shell.run_command.run({ command = 'python' }, { ws = ws, config = cfg }, prep)
+    end)
+    h.wait(function()
+      return res ~= nil
+    end, 5000)
+    assert.is_true(res.ok)
+    assert.is_truthy(res.output:find('FROM_WORKSPACE_VENV', 1, true), res.output)
+  end)
+end)
+
+describe('Fix 5: autonomous completion prompt guidance', function()
+  it('includes workspace-local scratch, no redundant probes, and end-to-end momentum in standard, minimal, lead, and worker prompts', function()
+    local root = h.workspace({})
+    local full = Prompt.build({ root = root, mode = 'judge', instruction_files = {} })
+    assert.is_truthy(full:find('Verify and finish autonomously', 1, true))
+    assert.is_truthy(full:find('never `/tmp`', 1, true))
+
+    local min = Prompt.build_minimal({ root = root, mode = 'judge', instruction_files = {} })
+    assert.is_truthy(min:find('Work end-to-end', 1, true))
+    assert.is_truthy(min:find('never `/tmp`', 1, true))
+    assert.is_true(Prompt.measure(min).words <= 260)
+
+    local lead = Worker.lead_prompt(false)
+    assert.is_truthy(lead:find('Drive the task to verified completion autonomously', 1, true))
+    assert.is_truthy(Worker.ROLE:find('Work autonomously end-to-end', 1, true))
+    assert.is_truthy(Worker.ROLE:find('never `/tmp`', 1, true))
+  end)
+end)

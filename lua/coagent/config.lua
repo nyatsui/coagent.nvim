@@ -339,6 +339,10 @@ local defaults = {
     max_timeout_ms = 15 * 60 * 1000,
     max_output_bytes = 2 * 1024 * 1024, -- kept for display; the model gets a truncated view
     env = { PAGER = 'cat', GIT_PAGER = 'cat', GIT_TERMINAL_PROMPT = '0', NO_COLOR = '1' },
+    -- Automatically detect a workspace-local Python venv (.venv / venv / .conda / env)
+    -- and prepend its bin/ to PATH (with VIRTUAL_ENV) for local run_command / start_process,
+    -- so the agent can invoke python/pytest directly without `source .../activate`.
+    auto_venv = true,
     -- Optional OS sandbox for commands: 'off' | 'auto' (use sandbox-exec/bwrap when available).
     -- Applied to auto-approved commands in auto mode, and to every command when `sandbox_all` is true.
     sandbox = 'auto',
@@ -539,6 +543,11 @@ local defaults = {
     -- Only from your config: repository files never set them. They cannot
     -- widen anything past the hard rules (those never reach the judge).
     instructions = nil,
+    -- Allow simple, workspace-only commands matching auto.allowed_commands (pytest,
+    -- cargo test, ruff, mypy, git status/diff/log/show, ls, ...) directly without a
+    -- judge LLM round-trip. Dangerous patterns, outside/protected paths, denied flags
+    -- and complex shell expressions still follow the normal judge/hard-rule path.
+    allow_safe_commands = true,
     -- After this many 'ask' verdicts in a row (no judge allow and no approval
     -- of yours in between) the judge pauses: commands ask you directly until
     -- you approve one. 0 = never pause.

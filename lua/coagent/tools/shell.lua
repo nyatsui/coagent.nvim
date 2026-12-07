@@ -140,7 +140,11 @@ M.run_command = {
         argv, sandboxed = wrapped, backend
       end
     end
-    local env = vim.tbl_extend('force', {}, cfg.env or {}, { COAGENT = '1' })
+    local env = require('coagent.agent.env').command_env(
+      ctx.ws and ctx.ws.root or prepared.cwd,
+      vim.tbl_extend('force', {}, cfg.env or {}, { COAGENT = '1' }),
+      ctx.config
+    )
     if ctx.on_output then
       ctx.on_output(string.format('$ %s\n# cwd: %s%s\n', prepared.command, prepared.cwd_rel, sandboxed and ('  [sandbox: ' .. sandboxed .. ']') or ''))
     end

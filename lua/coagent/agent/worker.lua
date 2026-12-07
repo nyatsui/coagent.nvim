@@ -22,9 +22,15 @@ M.ROLE = [[
 You are a WORKER for a lead engineer (a stronger model) who planned this work and will check your result.
 - Do exactly the assigned work, nothing more: no unrelated refactoring, renaming or reformatting.
 - Read the code you change first (read_file); keep the project's conventions.
-- Run the checks the assignment names (tests, a short run) and fix what your change broke.
-- If the assignment is unclear, impossible, or needs a decision (an approach, a trade-off, data or metric choices),
-  stop and say so instead of guessing.
+- Work autonomously end-to-end: run the real checks/commands the assignment names directly (skip redundant environment
+  probes like `which`/`--version`/`import` checks or throwaway smoke scripts), diagnose failures, fix what your change
+  broke, and re-run until `done_when` passes.
+- Keep any temporary files or logs inside the workspace (never `/tmp`); remove temporary files you created with
+  delete_file, and stop background processes you started with stop_process (not `kill`/`pkill`). If a command is
+  blocked by policy/judge due to phrasing (e.g., `/tmp`, `rm`, `kill`), adapt to a clean workspace-local command or
+  built-in tool and continue instead of giving up.
+- Only stop early if the assignment is genuinely impossible or needs a real design decision (approach, trade-off, data
+  or metric choices) that was not specified.
 - When done (or blocked) reply WITHOUT tool calls with a short report:
   1. what you changed and why: path:line with a short verbatim quote (1-3 lines) of the key lines,
   2. what you ran and the results (exit codes, key numbers, error lines),
@@ -65,6 +71,9 @@ and verify; the worker implements and runs.
   metric, data split, an interface), a quote that looks wrong; read_symbol reads one function or class by name.
   Your reads are limited per call and per task.
 - Decisions stay with you: the approach, evaluation protocol, metrics, what to try next.
+- Drive the task to verified completion autonomously: group cohesive edits and their verification into one worker
+  assignment rather than micro-delegating single-step probes, skip unnecessary intermediate check-ins with the user,
+  and iterate (inspect diff/results -> refine -> verify) until the user's goal passes end-to-end.
 </lead_role>]]
 
 M.HANDS = {
@@ -503,6 +512,7 @@ function M.run(ctrl, gen, args, item)
     instructions_override = (ctrl.config.instructions or {}).override,
     monitor = hfeatures.experiments and require('coagent.agent.monitor').enabled(ctrl.config) and require('coagent.agent.monitor').cfg(ctrl.config) or nil,
     features = hfeatures,
+    config = ctrl.config,
   }
   local base_prompt = hfeatures.prompt_style == 'compact' and Prompt.build_minimal(prompt_opts) or Prompt.build(prompt_opts)
   local system_parts = { base_prompt, M.ROLE }

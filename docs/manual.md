@@ -547,7 +547,8 @@ Neovim にフォーカスが無いとき、承認待ち・完了・失敗・上�
 - **judge モード**（GPU での学習などを任せきりにする用。OS サンドボックスなし）
   - 固定ルールが先: 危険パターン・削除・ワークスペース外や保護ファイルのパス・`curl`/`wget`/`scp`/`ssh`/リモートへの `rsync`・
     パッケージのインストール・`delegate` などは必ず承認待ち（judge には送らず、judge が覆すこともない）
-  - 読込とワークスペース内の編集は自動（`auto` と同じ）
+  - 読込とワークスペース内の編集は自動（`auto` と同じ）。単純なワークスペース内の許可コマンド（`auto.allowed_commands`、`judge.allow_safe_commands = true` 既定）およびエージェントが本セッションで作成したファイル／`auto.deletable_globs` に対する非再帰 `rm` は judge 問い合わせなしで実行します（ユーザー既存ファイルや `rm -rf` は従来どおり必ず承認待ち）
+  - ローカル実行（`run_command` / `start_process`）ではワークスペース直下の `.venv` / `venv` / `.conda` / `env` を自動検出し、`commands.auto_venv = true`（既定）で `bin/` を `PATH` の先頭に追加・`VIRTUAL_ENV` を設定して `<environment>` にも共有します（`source activate` や事前の環境確認プローブを減らすため）
   - それ以外のコマンドは judge モデル（`judge.model`、既定はビルダーのモデル）に 1 回問い合わせ、`allow` なら確認なしで実行、
     `ask`・不正な応答・エラー・タイムアウト（`judge.timeout_ms`）なら通常の承認待ち
   - ツール項目に `judge: allowed — 理由` の薄い行。`/judge log`（`:CoagentJudge`）で全判定と結果を一覧、`/judge clear` でキャッシュ消去

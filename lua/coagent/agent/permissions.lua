@@ -404,6 +404,16 @@ function Permissions:decide(tool, args, prepared)
     end
     -- judge mode never sandboxes (GPU access); its safety is the hard rules + judge
     local sandbox_all = mode ~= 'judge' and self.config.commands.sandbox_all and self.config.commands.sandbox ~= 'off' and sandbox.backend() ~= nil
+    if #dangerous == 1 and dangerous[1] == 'deletes files' and (mode == 'auto' or mode == 'judge') then
+      local command = prepared.command or args.command or ''
+      if not (self.skills and self.skills:in_command(command)) then
+        local safe_rm = self:_safe_rm_command(a, prepared.cwd or self.ws.root)
+        if safe_rm then
+          local use_sandbox = mode == 'auto' and self.config.commands.sandbox ~= 'off' and sandbox.backend() ~= nil
+          return decision('allow', mode .. ' mode: ' .. safe_rm, { sandbox = use_sandbox })
+        end
+      end
+    end
     if #dangerous > 0 then
       return decision('ask', 'potentially destructive command', { warnings = warnings, can_always = false, sandbox = sandbox_all, hard = true })
     end
@@ -460,6 +470,64 @@ end
 
 -- git subcommands that only read the repository
 local READONLY_GIT = { status = true, diff = true, log = true, show = true }
+
+--- Check whether a simple, non-recursive `rm <file...>` targets ONLY regular
+--- files inside the workspace that `safe_delete` already proves cannot lose
+--- user data (created by the agent in this session and unchanged, or matching
+--- auto.deletable_globs). Never allows `-r`/`-R`, globs, directories, symlinks,
+--- outside/protected paths, or shell chaining.
+---@param a table cmdparse.analyze result
+---@param cwd string
+---@return string? reason
+function Permissions:_safe_rm_command(a, cwd)
+  if not a or not a.simple or not a.argv or #a.argv < 2 then
+    return nil
+  end
+  if #a.outside_paths > 0 or #(a.protected_paths or {}) > 0 or #a.denied_flags > 0 then
+    return nil
+  end
+  if a.argv[1] ~= 'rm' then
+    return nil
+  end
+  local targets = {}
+  local end_opts = false
+  for i = 2, #a.argv do
+    local tok = a.argv[i]
+    if not end_opts and tok == '--' then
+      end_opts = true
+    elseif not end_opts and tok:sub(1, 1) == '-' then
+      if tok ~= '-f' and tok ~= '--force' then
+        return nil
+      end
+    else
+      if tok == '' or tok:find('[%*%?%[%]{}%$~]') then
+        return nil
+      end
+      table.insert(targets, tok)
+    end
+  end
+  if #targets == 0 then
+    return nil
+  end
+  local first_reason
+  for _, tok in ipairs(targets) do
+    local raw = tok:sub(1, 1) == '/' and tok or (cwd .. '/' .. tok)
+    local lst = vim.uv.fs_lstat(raw)
+    if not lst or lst.type ~= 'file' then
+      return nil
+    end
+    local p = self.ws:check(raw)
+    if not (p and p.inside and not p.protected and p.writable and p.exists and not p.is_dir) then
+      return nil
+    end
+    local safe = self:safe_delete(p)
+    if not safe then
+      return nil
+    end
+    first_reason = first_reason or safe
+  end
+  return first_reason
+end
 
 --- Judge mode, a command that is not dangerous and not previously approved:
 --- the judge-mode hard rules ask; anything else is left to the judge model.
@@ -549,17 +617,32 @@ function Permissions:_judge_exec(prepared, args, a, key)
   if #hard > 0 then
     return decision('ask', 'judge mode: ' .. hard[1], { warnings = warnings, grant_key = key, can_always = true, hard = true, inspection = insp })
   end
-  -- read-only git (status / diff / log / show), plain: no judge request
-  if #flagged == 0 and a.simple and #a.denied_flags == 0 and #a.outside_paths == 0 and #(a.protected_paths or {}) == 0
-    and a.argv and a.argv[1] == 'git' and READONLY_GIT[a.argv[2] or ''] then
-    local plain = true
-    for i = 3, #a.argv do
-      if a.argv[i]:match('^%-%-ext%-diff') or a.argv[i]:match('^%-%-textconv') then
-        plain = false
+  -- read-only git (status / diff / log / show) and simple allowlisted workspace
+  -- commands (auto.allowed_commands when judge.allow_safe_commands ~= false):
+  -- no judge round-trip needed.
+  if #flagged == 0 and a.simple and #a.denied_flags == 0 and #a.outside_paths == 0 and #(a.protected_paths or {}) == 0 and a.argv then
+    if a.argv[1] == 'git' and READONLY_GIT[a.argv[2] or ''] then
+      local plain = true
+      for i = 3, #a.argv do
+        if a.argv[i]:match('^%-%-ext%-diff') or a.argv[i]:match('^%-%-textconv') then
+          plain = false
+        end
       end
-    end
-    if plain then
-      return decision('allow', 'judge mode: read-only git command', { sandbox = false })
+      if plain then
+        return decision('allow', 'judge mode: read-only git command', { sandbox = false })
+      end
+    elseif jcfg.allow_safe_commands ~= false and cmdparse.allowed(a.argv, self.config.auto.allowed_commands) then
+      local plain = true
+      if a.argv[1] == 'git' then
+        for i = 3, #a.argv do
+          if a.argv[i]:match('^%-%-ext%-diff') or a.argv[i]:match('^%-%-textconv') then
+            plain = false
+          end
+        end
+      end
+      if plain then
+        return decision('allow', 'judge mode: allowlisted command', { sandbox = false })
+      end
     end
   end
   local reason = #flagged > 0 and ('judge mode: ' .. flagged[1] .. ' (the judge decides)') or 'command execution'
