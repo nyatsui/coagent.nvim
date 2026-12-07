@@ -24,6 +24,7 @@ local builtin = {
   require('coagent.agent.subagent').tool,
   require('coagent.agent.worker').tool,
   require('coagent.agent.worker').read_tool,
+  require('coagent.agent.task_board').tool,
   require('coagent.agent.skills').tool,
   require('coagent.agent.experiments').tool,
   require('coagent.agent.delegate').tool,

@@ -485,4 +485,209 @@ describe('lead / worker', function()
       assert.are.equal('hi\nthere\n', h.read(root .. '/a.txt'))
     end)
   end)
+
+  describe('lead / worker information sharing improvements', function()
+    it('includes intent and rejected alternatives in the worker brief', function()
+      local r = build(function(n)
+        if n == 1 then
+          return {
+            tool_calls = {
+              {
+                name = 'worker',
+                arguments = {
+                  task = 'Update greeting in a.txt.',
+                  intent = 'Keep backward compatibility with downstream line parser.',
+                  rejected = { 'Do not rewrite the file as JSON', 'Do not rename a.txt' },
+                  files = { 'a.txt' },
+                  done_when = 'Line 2 is updated',
+                },
+              },
+            },
+          }
+        end
+        return { content = 'done' }
+      end, function()
+        return { content = 'ok' }
+      end)
+      r.c:submit('update greeting')
+      assert.are.equal('COMPLETED', wait_done(r).state)
+      local worker_req
+      for _, q in ipairs(r.backend.requests) do
+        if q.role == 'worker' then
+          worker_req = q
+          break
+        end
+      end
+      assert.is_truthy(worker_req)
+      local msg = worker_req.messages[1].content
+      assert.is_truthy(msg:find('Intent (why this approach): Keep backward compatibility', 1, true), msg)
+      assert.is_truthy(msg:find('Rejected alternatives / do not do:', 1, true), msg)
+      assert.is_truthy(msg:find('- Do not rewrite the file as JSON', 1, true), msg)
+      assert.is_truthy(msg:find('- Do not rename a.txt', 1, true), msg)
+    end)
+
+    it('shares a byte-identical AGENTS.md + ledger digest fixed prefix across workers and respects share_ledger = false', function()
+      h.write(root .. '/AGENTS.md', 'Always run pytest before finishing.\n')
+      local ledger_dir = vim.fn.tempname()
+      local r = build(function(n)
+        if n == 1 then
+          return { tool_calls = { { name = 'worker', arguments = { task = 'First assignment.' } } } }
+        elseif n == 2 then
+          return { tool_calls = { { name = 'worker', arguments = { task = 'Second assignment.' } } } }
+        end
+        return { content = 'done' }
+      end, function()
+        return { content = 'ok' }
+      end, { ledger = { dir = ledger_dir, auto_update = false, auto_create = false } })
+      r.c.ledger:ensure()
+      r.c.ledger:update_sections('goals', { Objective = 'Keep signal RMSE below 0.05.' })
+
+      r.c:submit('run two worker tasks')
+      assert.are.equal('COMPLETED', wait_done(r).state)
+      local wreqs = vim.tbl_filter(function(q)
+        return q.role == 'worker'
+      end, r.backend.requests)
+      assert.are.equal(2, #wreqs)
+      -- Both workers share the exact same fixed system prefix (AGENTS.md + ledger digest) for prompt caching
+      assert.are.equal(wreqs[1].system_prompt, wreqs[2].system_prompt)
+      assert.is_truthy(wreqs[1].system_prompt:find('Always run pytest before finishing.', 1, true))
+      assert.is_truthy(wreqs[1].system_prompt:find('<project_ledger', 1, true))
+      assert.is_truthy(wreqs[1].system_prompt:find('Keep signal RMSE below 0.05.', 1, true))
+
+      -- share_ledger = false omits ledger digest from worker system prompt
+      local r2 = build(function(n)
+        if n == 1 then
+          return { tool_calls = { { name = 'worker', arguments = { task = 'Only assignment.' } } } }
+        end
+        return { content = 'done' }
+      end, function()
+        return { content = 'ok' }
+      end, { ledger = { dir = ledger_dir, auto_update = false, auto_create = false }, roles = { worker = { share_ledger = false } } })
+      r2.c:submit('run without shared ledger')
+      assert.are.equal('COMPLETED', wait_done(r2).state)
+      local w2 = vim.tbl_filter(function(q)
+        return q.role == 'worker'
+      end, r2.backend.requests)[1]
+      assert.is_nil(w2.system_prompt:find('<project_ledger rev=', 1, true))
+      assert.is_nil(w2.system_prompt:find('Keep signal RMSE below 0.05.', 1, true))
+    end)
+
+    it('plan_only runs read-only, blocks write/exec calls, and hands off seamlessly via continue_previous', function()
+      local plan_report
+      local r = build(function(n, messages)
+        if n == 1 then
+          return {
+            tool_calls = {
+              { name = 'worker', arguments = { task = 'Inspect a.txt and plan how to change "world" to "there".', files = { 'a.txt' }, plan_only = true } },
+            },
+          }
+        elseif n == 2 then
+          plan_report = messages[#messages].content
+          return {
+            tool_calls = {
+              { name = 'worker', arguments = { task = 'Plan approved. Apply the edit to a.txt now.', continue_previous = true } },
+            },
+          }
+        end
+        return { content = 'all done' }
+      end, function(n)
+        if n == 1 then
+          return { tool_calls = { { name = 'read_file', arguments = { path = 'a.txt' } } } }
+        elseif n == 2 then
+          -- Worker attempts an edit during plan_only: must be denied!
+          return { tool_calls = { { name = 'edit_file', arguments = { path = 'a.txt', old_string = 'world', new_string = 'oops' } } } }
+        elseif n == 3 then
+          return { content = 'Plan:\n1. Edit a.txt line 2: world -> there.\n2. Verify file contents.', input_tokens = 1500 }
+        elseif n == 4 then
+          -- Continued execution pass: file already read in plan_only, edit succeeds immediately
+          return { tool_calls = { { name = 'edit_file', arguments = { path = 'a.txt', old_string = 'world', new_string = 'there' } } } }
+        end
+        return { content = 'Applied the approved plan to a.txt.' }
+      end)
+
+      r.c:submit('plan then edit a.txt')
+      assert.are.equal('COMPLETED', wait_done(r).state)
+      assert.are.equal('hello\nthere\n', h.read(root .. '/a.txt'))
+      assert.is_truthy(plan_report:find('plan only (read-only)', 1, true), plan_report)
+      assert.is_truthy(plan_report:find('continue_previous: true', 1, true), plan_report)
+
+      local wreqs = vim.tbl_filter(function(q)
+        return q.role == 'worker'
+      end, r.backend.requests)
+      -- During plan_only (request 1), no write/exec tools were offered
+      local plan_tools = names(wreqs[1].tools)
+      assert.is_true(vim.tbl_contains(plan_tools, 'read_file'))
+      assert.is_false(vim.tbl_contains(plan_tools, 'edit_file'))
+      assert.is_false(vim.tbl_contains(plan_tools, 'run_command'))
+      -- During continue_previous execution pass (request 4), system_prompt stayed identical (cache hit!) and history continued
+      assert.are.equal(wreqs[1].system_prompt, wreqs[4].system_prompt)
+      assert.is_true(#wreqs[4].messages > 1)
+      assert.is_true(vim.tbl_contains(names(wreqs[4].tools), 'edit_file'))
+    end)
+
+    it('shares task_board notes lazily: lead posts, worker sees title index only and reads full body on demand', function()
+      local r = build(function(n)
+        if n == 1 then
+          return {
+            tool_calls = {
+              {
+                name = 'task_board',
+                arguments = {
+                  action = 'post',
+                  title = 'Output schema contract',
+                  body = 'Every metric function must return float rounded to 4 decimals (SECRET_SPEC_42).',
+                },
+              },
+            },
+          }
+        elseif n == 2 then
+          return { tool_calls = { { name = 'worker', arguments = { task = 'Check the shared board and post your finding.' } } } }
+        elseif n == 3 then
+          return { tool_calls = { { name = 'worker', arguments = { task = 'Second worker checks board index.' } } } }
+        end
+        return { content = 'done' }
+      end, function(n)
+        if n == 1 then
+          return { tool_calls = { { name = 'task_board', arguments = { action = 'read', id = 'B-1' } } } }
+        elseif n == 2 then
+          return { tool_calls = { { name = 'task_board', arguments = { action = 'post', title = 'Caller audit', body = 'a.txt is the only caller.' } } } }
+        end
+        return { content = 'checked' }
+      end)
+
+      r.c:submit('coordinate via task board')
+      assert.are.equal('COMPLETED', wait_done(r).state)
+
+      local wreqs = vim.tbl_filter(function(q)
+        return q.role == 'worker'
+      end, r.backend.requests)
+      -- First worker received ONLY the title index in its brief (body is NOT eagerly dumped)
+      local w1_brief = wreqs[1].messages[1].content
+      assert.is_truthy(w1_brief:find('Shared task board', 1, true), w1_brief)
+      assert.is_truthy(w1_brief:find('B-1 [lead]: Output schema contract', 1, true), w1_brief)
+      assert.is_nil(w1_brief:find('SECRET_SPEC_42', 1, true))
+
+      -- After calling task_board(action="read", id="B-1"), the worker received the full body
+      local w1_after_read = wreqs[2].messages[#wreqs[2].messages].content
+      assert.is_truthy(w1_after_read:find('SECRET_SPEC_42', 1, true), w1_after_read)
+
+      -- Second worker sees both B-1 [lead] and B-2 [worker] in its title index
+      local w2_brief = wreqs[#wreqs].messages[1].content
+      assert.is_truthy(w2_brief:find('B-1 [lead]: Output schema contract', 1, true), w2_brief)
+      assert.is_truthy(w2_brief:find('B-2 [worker]: Caller audit', 1, true), w2_brief)
+
+      -- Single-agent mode does NOT expose task_board (zero token overhead outside lead preset)
+      local single_backend = Mock.new({ { content = 'ok' } })
+      local cs = agent.build({ config = h.config(root, { roles = { preset = 'single' } }), backend = single_backend })
+      local sdone
+      cs.events:on('done', function(s)
+        sdone = s
+      end)
+      cs:submit('hello')
+      h.wait(function()
+        return sdone ~= nil
+      end)
+      assert.is_false(vim.tbl_contains(names(single_backend.requests[1].tools), 'task_board'))
+    end)
+  end)
 end)

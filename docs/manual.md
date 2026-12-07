@@ -709,7 +709,14 @@ ssh で GPU サーバーに入り、conda / venv を有効化し、手元と共�
 - `'hybrid'`: `context` ツールを公開しつつ、予算の `context.agent_hint_ratio`（既定 0.65）超過時に 1 度だけ軽量ヒントを出し、自動要約も安全網として維持。
 - **不変性と保護**: `session.messages`（セッション履歴）は一切書き換えず、`session.context_ops` オーバーレイのみを更新します。システムプロンプト、最初のユーザー指示（`m1`）、進行中ツール呼び出し群、権限・承認状態は保護され、ツール呼び出しペアを分断する編集や予算超過の復元は原子的に拒否・ロールバックされます。
 
-### 11.4 再現可能な比較評価
+### 11.4 Lead / Worker 情報共有の強化（`roles.preset = 'lead'`）
+
+- **`intent` と `rejected` 欄**: `worker` ツール呼び出しに、採用した意図（`intent`）と却下した案・禁止事項（`rejected`）の構造化フィールドを追加。数行で方向のずれや不要なリファクタを防ぎます。
+- **プロジェクト共通文脈の固定プレフィックス共有**: `AGENTS.md` に加え、`ledger:digest()`（Goals / Status / Methods / Capabilities / Recent Decisions・Findings）をタスク内でスナップショットし、全 Worker のシステムプロンプト末尾に同一文字列として固定付与します（プロンプトキャッシュ有効。`roles.worker.share_ledger = false` で無効化可能）。また Worker も選択中の `harness` プロファイル（`compact` 等）に従います。
+- **着手前の読み取り専用計画（`plan_only = true`）**: 大きめの作業で Lead が `plan_only = true` を渡すと、Worker は読み取り専用ツールのみで調査し 3〜6 行の計画を返します（最大 `roles.worker.plan_max_steps` 既定 8 ステップ）。Lead が承認・調整したあと `continue_previous = true` で続行すると、システムプロンプトも読込済みファイルもそのまま引き継いで実行します。
+- **タスク共有メモ（`task_board` ツール）**: 永続 `Ledger` とは別に、そのタスク内限定の共有メモ（`post` / `list` / `read`）を Lead・Worker 双方に提供します（`roles.preset = 'lead'` 時のみ有効、シングルモードではトークン消費ゼロ、`roles.worker.shared_board = false` で無効化可）。Worker には見出し一覧だけを渡し、本文は必要な項目だけ `task_board(action="read", id="B-1")` で遅延取得します。
+
+### 11.5 再現可能な比較評価
 
 ```bash
 make eval                                         # 決定論的モック検証（CI 安全）

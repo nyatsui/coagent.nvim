@@ -26,7 +26,19 @@ local defaults = {
     -- max_continue_tokens: the largest worker context the lead may continue
     -- with continue_previous (each step re-sends it; past this a new worker
     -- that re-reads a few files costs less).
-    worker = { max_steps = 30, max_report_bytes = 6000, max_diff_bytes = 12000, max_continue_tokens = 30000 },
+    -- share_ledger: include the stable project ledger digest in the worker's
+    -- fixed system prefix (prompt-cache friendly across worker steps/assignments).
+    -- shared_board: enable the task-scoped `task_board` tool (title index in
+    -- briefs + on-demand full reads between lead and workers).
+    worker = {
+      max_steps = 30,
+      plan_max_steps = 8,
+      max_report_bytes = 6000,
+      max_diff_bytes = 12000,
+      max_continue_tokens = 30000,
+      share_ledger = true,
+      shared_board = true,
+    },
     -- preset 'lead': a stronger worker for the assignments the cheap one fails
     -- (nil = none; e.g. the lead's model). coagent picks it, the lead does not
     -- choose freely: after `after_failures` failed assignments in a row (the

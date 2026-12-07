@@ -38,10 +38,18 @@ You LEAD this task with a worker (a cheaper model) at your disposal through the 
 and verify; the worker implements and runs.
 - Delegate meaningful chunks: implementing a change across one or a few files, running and fixing tests, preparing
   and starting an experiment, collecting results. Give each assignment the goal, the files and functions involved,
-  the decisions you made (approach, names, parameters), the constraints and the exact checks that define done.
-  Each assignment is self-contained: the worker sees only what you write, not this conversation.
+  the decisions you made (approach, names, parameters), the intent (`intent`: why this approach), any rejected
+  alternatives or off-limits changes (`rejected`), and the exact checks that define done (`done_when`).
+  Each assignment is self-contained: the worker sees only what you write, the project's shared context (AGENTS.md and
+  ledger digest), and titles on the shared `task_board`.
 - Make each assignment DECISION COMPLETE: the worker chooses nothing - not the approach, names, interfaces,
   parameters or what to do on an edge case. Decide (or investigate) first; a worker left to guess costs a retry.
+- For larger or risky multi-file work where the worker must inspect details first, you may pass `plan_only: true`:
+  the worker runs read-only, returns a short 3-6 line edit plan, and you then approve/adjust it with
+  `continue_previous: true` (keeping the files it already read in its context). Skip `plan_only` for small, clear edits.
+- Shared task board (`task_board`): post cross-assignment decisions, interface contracts, rejected approaches, or key
+  findings once with `task_board(action="post", ...)`. Workers see the entry titles automatically and pull full details
+  with `task_board(action="read", ...)` only when needed, instead of you repeating the same context in every brief.
 {{HANDS}}{{STRONG}}
 - Never trust a report blindly: check the diff and the results coagent appends to it before you go on. Send a
   corrective assignment, or fix it yourself, when it is wrong.
@@ -168,14 +176,31 @@ end
 local EXCLUDE = { worker = true, explore = true, delegate = true, loop_control = true, read_images = true, todo = true }
 
 ---@param ctrl Coagent.Controller
-local function tools_for(ctrl)
+---@param plan_only boolean?
+local function tools_for(ctrl, plan_only)
+  local Harness = require('coagent.agent.harness')
+  local TaskBoard = require('coagent.agent.task_board')
+  local mode = plan_only and 'readonly' or ctrl.permissions:effective_mode()
   local out = {}
   for _, s in
     ipairs(ctrl.registry:schemas(function(kind)
+      if plan_only and kind ~= 'read' then
+        return false
+      end
       return ctrl.permissions:offers(kind)
     end, ctrl.config))
   do
-    if not EXCLUDE[s.name] and not (s.name == 'use_skill' and not (ctrl.task and ctrl.task.skills_section)) then
+    local tool = ctrl.registry:get(s.name)
+    if
+      not EXCLUDE[s.name]
+      and not (s.name == 'use_skill' and not (ctrl.task and ctrl.task.skills_section))
+      and not (s.name == 'task_board' and not TaskBoard.enabled(ctrl.config))
+      and (not tool or Harness.allows_tool(s.name, tool.kind, mode, ctrl.config, {
+        session = ctrl.session,
+        planning = plan_only == true,
+        lead = true,
+      }))
+    then
       table.insert(out, s)
     end
   end
@@ -183,15 +208,71 @@ local function tools_for(ctrl)
 end
 
 --- The assignment as the worker's first message.
-local function brief(args)
+local function brief(args, opts)
+  opts = opts or {}
   local parts = { 'Assignment from the lead:\n' .. vim.trim(tostring(args.task or '')) }
+  if type(args.intent) == 'string' and vim.trim(args.intent) ~= '' then
+    table.insert(parts, 'Intent (why this approach): ' .. vim.trim(args.intent))
+  end
+  local rejected = {}
+  if type(args.rejected) == 'table' then
+    for _, item in ipairs(args.rejected) do
+      local s = vim.trim(tostring(item or ''))
+      if s ~= '' then
+        table.insert(rejected, '- ' .. s)
+      end
+    end
+  elseif type(args.rejected) == 'string' and vim.trim(args.rejected) ~= '' then
+    table.insert(rejected, '- ' .. vim.trim(args.rejected))
+  end
+  if #rejected > 0 then
+    table.insert(parts, 'Rejected alternatives / do not do:\n' .. table.concat(rejected, '\n'))
+  end
   if type(args.files) == 'table' and #args.files > 0 then
     table.insert(parts, 'Files involved: ' .. table.concat(vim.tbl_map(tostring, args.files), ', '))
   end
   if type(args.done_when) == 'string' and vim.trim(args.done_when) ~= '' then
     table.insert(parts, 'Done when: ' .. vim.trim(args.done_when))
   end
+  if opts.plan_only then
+    table.insert(parts, '[PLAN ONLY — read-only pass: inspect only the files needed, make NO edits and run NO commands. '
+      .. 'Reply WITHOUT calling write/exec tools with a concise 3-6 line plan: (1) files and exact edits, (2) edge cases/assumptions, (3) verification checks. '
+      .. 'The lead will review this plan before approving execution.]')
+  end
+  if opts.board_index and opts.board_index ~= '' then
+    table.insert(parts, opts.board_index)
+  end
   return table.concat(parts, '\n\n')
+end
+
+--- Stable project ledger digest snapshot for workers in the current task.
+--- Cached on `ctrl.task` so all worker steps and subsequent workers in the
+--- same task share a byte-identical system prefix (prompt-cache friendly).
+---@param ctrl Coagent.Controller
+---@return string?
+local function worker_ledger_digest(ctrl)
+  local wopts = (ctrl.config.roles or {}).worker or {}
+  if wopts.share_ledger == false then
+    return nil
+  end
+  local lcfg = ctrl.config.ledger or {}
+  if lcfg.inject == false then
+    return nil
+  end
+  local l = ctrl.ledger
+  if not (l and l:enabled() and l:exists()) then
+    return nil
+  end
+  local t = ctrl.task
+  if t and t.worker_ledger_digest ~= nil then
+    return t.worker_ledger_digest or nil
+  end
+  local ok, block = pcall(l.digest, l)
+  local digest = ok and type(block) == 'string' and block ~= '' and block or false
+  if t then
+    t.worker_ledger_digest = digest
+  end
+  return digest or nil
 end
 
 --- The images the lead named (`images`: their numbers in the conversation)
@@ -407,19 +488,33 @@ end
 function M.run(ctrl, gen, args, item)
   local roles = ctrl:roles()
   local opts = roles.worker_opts
+  local plan_only = args.plan_only == true
   local model, strong_why, pick_note = M.pick_model(ctrl, args)
   item.model = model
   local mode = ctrl.permissions:effective_mode()
-  local system = require('coagent.agent.prompt').build({
+  local Harness = require('coagent.agent.harness')
+  local Prompt = require('coagent.agent.prompt')
+  local TaskBoard = require('coagent.agent.task_board')
+  local hfeatures = Harness.features(ctrl.config, ctrl.session)
+  local prompt_opts = {
     root = ctrl.ws.root,
     mode = mode,
     instruction_files = ctrl.config.instruction_files,
     instructions_override = (ctrl.config.instructions or {}).override,
-    monitor = require('coagent.agent.monitor').enabled(ctrl.config) and require('coagent.agent.monitor').cfg(ctrl.config) or nil,
-  }) .. '\n\n' .. M.ROLE
+    monitor = hfeatures.experiments and require('coagent.agent.monitor').enabled(ctrl.config) and require('coagent.agent.monitor').cfg(ctrl.config) or nil,
+    features = hfeatures,
+  }
+  local base_prompt = hfeatures.prompt_style == 'compact' and Prompt.build_minimal(prompt_opts) or Prompt.build(prompt_opts)
+  local system_parts = { base_prompt, M.ROLE }
+  local ledger_digest = worker_ledger_digest(ctrl)
+  if ledger_digest then
+    table.insert(system_parts, ledger_digest)
+  end
+  local system = table.concat(system_parts, '\n\n')
   local t = ctrl.task
   local messages, notes, continued, fresh_why = nil, nil, false, nil
   local last_worker = t and t.last_worker
+  local board_index = TaskBoard.enabled(ctrl.config) and TaskBoard.index(t) or nil
   -- the user's images the lead passes on (numbers as in the conversation)
   local images, image_notes, image_report = M.images_for(ctrl, args, model)
   -- more images than the worker model takes per request: the ones listed
@@ -444,7 +539,7 @@ function M.run(ctrl, gen, args, item)
     end
   end
   local function assignment()
-    local text = brief(args)
+    local text = brief(args, { plan_only = plan_only, board_index = board_index })
     if #read > 0 then
       text = text .. '\n\nThe model takes ' .. per .. ' image(s) per request, so these images were read in separate steps beforehand; '
         .. 'the notes are what you have of them:\n\n' .. table.concat(read, '\n\n')
@@ -483,7 +578,8 @@ function M.run(ctrl, gen, args, item)
   if t then
     t.last_worker = nil -- set again when this assignment ends cleanly
   end
-  local tools = tools_for(ctrl)
+  local tools = tools_for(ctrl, plan_only)
+  local max_steps = plan_only and math.min(opts.max_steps, tonumber(opts.plan_max_steps) or 8) or opts.max_steps
   local before = ctrl:_snapshot_files()
   local actions, report, steps, stopped, ended = {}, nil, 0, nil, nil
   local hit_limit, cmd_failed = false, false -- for the stronger worker: how it went
@@ -497,7 +593,7 @@ function M.run(ctrl, gen, args, item)
 
   while true do
     steps = steps + 1
-    local last = steps > opts.max_steps
+    local last = steps > max_steps
     local limit = ctrl:_check_limits()
     if limit then
       ended = 'stopped: ' .. limit
@@ -547,6 +643,8 @@ function M.run(ctrl, gen, args, item)
         content = 'NOT EXECUTED: the user stopped the task.'
       elseif EXCLUDE[tc.name] then
         content = 'Error: ' .. tostring(tc.name) .. ' is not available to the worker.'
+      elseif plan_only and ctrl.registry:get(tc.name) and ctrl.registry:get(tc.name).kind ~= 'read' then
+        content = 'DENIED: plan_only assignment is read-only; make no edits and run no commands. Reply with your concise plan instead.'
       else
         local out = ctrl:_execute(gen, tc)
         if ctrl.gen ~= gen or out == nil then
@@ -588,6 +686,9 @@ function M.run(ctrl, gen, args, item)
     end
   end
   local how = continued and 'continued the previous worker' or (fresh_why and ('a new worker: ' .. fresh_why) or nil)
+  if plan_only then
+    how = 'plan only (read-only)' .. (how and ('; ' .. how) or '')
+  end
   if strong_why then
     how = 'the stronger worker, ' .. strong_why .. (how and ('; ' .. how) or '')
   end
@@ -643,7 +744,11 @@ function M.run(ctrl, gen, args, item)
         (after > 0 and ((ctrl.task or {}).worker_fails or 0) >= after) and ('; the next one runs on the stronger worker ' .. roles.worker_strong_model) or ''))
     end
   end
-  table.insert(out, '\nVerify before going on (the diff above, read_file / git_diff, test output).')
+  if plan_only and report ~= nil and not stopped and not ended then
+    table.insert(out, '\nReview this plan; if approved (or with adjustments), call worker with continue_previous: true to execute it without re-reading files.')
+  else
+    table.insert(out, '\nVerify before going on (the diff above, read_file / git_diff, test output).')
+  end
   local summary = string.format('%d action%s, %d file%s', #actions, #actions == 1 and '' or 's', #files, #files == 1 and '' or 's')
   return { ok = report ~= nil and not stopped, output = table.concat(out, '\n'), summary = summary, stop = stopped }
 end
@@ -661,8 +766,18 @@ M.tool = {
     required = { 'task' },
     properties = {
       task = { type = 'string', description = 'The assignment: goal, context, decisions, constraints.' },
+      intent = { type = 'string', description = 'Why this change/approach was chosen (keeps the worker aligned on details and edge cases).' },
+      rejected = {
+        type = 'array',
+        items = { type = 'string' },
+        description = 'Rejected alternatives or off-limits changes (prevents the worker from revisiting dead ends or unwanted refactoring).',
+      },
       files = { type = 'array', items = { type = 'string' }, description = 'Files the work involves.' },
       done_when = { type = 'string', description = 'The checks that define done (commands, expected results).' },
+      plan_only = {
+        type = 'boolean',
+        description = 'true: read-only planning pass — the worker investigates and returns a short 3-6 line edit plan without modifying files or running commands. Review it, then call worker with continue_previous: true to execute.',
+      },
       images = {
         type = 'array',
         items = { type = 'integer' },

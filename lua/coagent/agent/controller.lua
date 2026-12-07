@@ -3141,6 +3141,9 @@ function Controller:_request(gen)
     if t.name == 'worker' and not roles.lead then
       return false
     end
+    if t.name == 'task_board' and not (roles.lead and require('coagent.agent.task_board').enabled(self.config)) then
+      return false
+    end
     -- (also for document pages, with documents.enabled)
     if t.name == 'read_images' and self:_image_count() == 0 and not require('coagent.agent.documents').enabled(self.config.documents) then
       return false
