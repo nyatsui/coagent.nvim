@@ -167,17 +167,36 @@ local defaults = {
   --          enabled explicitly with `:CoagentMode judge`).
   mode = 'supervised',
 
-  -- Harness profile: 'standard' (default, full toolset and workflow prompt)
-  -- or 'minimal' (FreeHand-inspired lightweight prompt, shell-centric toolset,
-  -- model-driven execution, per-turn meter). `/harness [standard|minimal|default]`.
-  -- Safety: in readonly/plan mode, minimal never exposes run_command (falls back
-  -- to read_file, list_dir, glob, search + read-only extra_tools).
+  -- Harness profile & feature toggles:
+  --   'standard' (default): all feature groups enabled (100% backward compatible).
+  --   'compact':  concise prompt + file/git tools (diff & hunk review) + shell +
+  --               ledger/recall/skills + meter (omits LSP, background, experiments,
+  --               todo, delegate to reduce per-request token overhead).
+  --   'minimal':  FreeHand-inspired concise prompt + shell-centric toolset.
+  -- Individual feature blocks can be overridden via `harness.features` or in a
+  -- session with `/harness +<feature> | -<feature>`.
+  -- Safety: in readonly/plan mode, run_command is never exposed.
   harness = {
     profile = 'standard',
+    -- Optional overrides on top of the selected profile (nil = follow profile preset):
+    features = {
+      prompt_style = nil, -- 'full' | 'compact'
+      fs = nil, -- read_file, edit_file, write_file, delete_file, list_dir, glob, search, read_symbol, diagnostics, git_*
+      lsp = nil, -- lsp_* navigation & refactoring tools (7 tools)
+      background = nil, -- start_process, wait_process, read_process_output, list_processes, stop_process
+      experiments = nil, -- experiments tool + monitored-run prompt section
+      todo = nil, -- todo tool + prompt + auto-nudges
+      delegate = nil, -- delegate tool
+      ledger = nil, -- ledger tool
+      recall = nil, -- recall_output tool
+      skills = nil, -- use_skill tool + <skills> section
+      meter = nil, -- append a compact 1-line resource meter to tool outputs
+    },
+    -- Legacy / minimal-specific convenience options (still respected when profile == 'minimal'):
     minimal = {
       extra_tools = { 'ledger', 'use_skill', 'context', 'recall_output' },
-      background = false, -- true: also expose start_process/read_process_output/wait_process/stop_process/list_processes
-      meter = true, -- append a compact 1-line resource meter to tool outputs
+      background = false,
+      meter = true,
     },
   },
 

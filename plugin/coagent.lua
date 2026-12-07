@@ -200,10 +200,16 @@ end, {
 cmd('CoagentHarness', function(a)
   agent().set_harness(a.args)
 end, {
-  nargs = '?',
-  desc = 'Harness profile for this session: standard | minimal | default',
+  nargs = '*',
+  desc = 'Harness profile & feature toggles: standard | compact | minimal | default | +<feat> | -<feat>',
   complete = function()
-    return { 'standard', 'minimal', 'default' }
+    return {
+      'standard', 'compact', 'minimal', 'default',
+      '+fs', '-fs', '+lsp', '-lsp', '+background', '-background',
+      '+experiments', '-experiments', '+todo', '-todo', '+delegate', '-delegate',
+      '+ledger', '-ledger', '+recall', '-recall', '+skills', '-skills',
+      '+meter', '-meter', 'prompt_style',
+    }
   end,
 })
 cmd('CoagentJudge', function(a)

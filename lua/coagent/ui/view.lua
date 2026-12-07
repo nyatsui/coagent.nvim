@@ -459,8 +459,15 @@ function View:bar()
     end
   end
   table.insert(segs, { 2, 1, mode_short })
-  if c.harness_profile and c:harness_profile() == 'minimal' then
-    table.insert(segs, { 2.5, 2, 'minimal' })
+  if c.harness_profile then
+    local Harness = require('coagent.agent.harness')
+    local hp = c:harness_profile()
+    local diffs = Harness.diff_from_preset(c.config, c.session)
+    if hp ~= 'standard' then
+      table.insert(segs, { 2.5, 2, hp .. (#diffs > 0 and '*' or '') })
+    elseif #diffs > 0 then
+      table.insert(segs, { 2.5, 2, 'standard*' })
+    end
   end
   local model_text = tostring(c:active_model())
   local resolved = c.session.resolved_model

@@ -249,12 +249,29 @@ function M.measure(text)
   }
 end
 
---- Minimal system prompt (`harness.profile = "minimal"`).
---- Omits prescriptive multi-step workflows, todo prompts, and experiment scripts.
----@param opts {root:string, mode:string, plan:boolean?, instruction_files:string[]?, instructions_override:boolean?, skills:string?, lead:boolean?, lead_hands:boolean?, lead_roles:table?}
+--- Minimal / compact system prompt (`prompt_style = "compact"`, used by
+--- `compact` and `minimal` harness profiles).
+--- Keeps only runtime facts, workspace/permission invariants, DATA boundaries,
+--- and concise notes for explicitly enabled feature blocks.
+---@param opts {root:string, mode:string, plan:boolean?, instruction_files:string[]?, instructions_override:boolean?, skills:string?, monitor:table?, todo:boolean?, features:table?, lead:boolean?, lead_hands:boolean?, lead_roles:table?}
 ---@return string
 function M.build_minimal(opts)
   local parts = { vim.trim(M.MINIMAL_BASE) }
+  local f = opts.features or {}
+  local hints = {}
+  if f.fs and not opts.plan and opts.mode ~= 'readonly' then
+    table.insert(hints, '- Prefer read_file / edit_file / write_file / search / glob over shell commands for inspecting and editing files; read a file before editing it.')
+  end
+  if f.lsp then
+    table.insert(hints, '- Use lsp_* tools for definitions, references, symbols, and renames when a language server is attached.')
+  end
+  if f.background and not opts.plan and opts.mode ~= 'readonly' then
+    table.insert(hints, '- Use start_process / wait_process / stop_process for long-running processes instead of blocking run_command.')
+  end
+  if #hints > 0 then
+    table.insert(parts, 'Tool notes:\n' .. table.concat(hints, '\n'))
+  end
+
   local mode_text = opts.plan and 'PLAN PHASE (read-only until approved)' or ({
     readonly = 'READ-ONLY (read/search only; no file edits or commands)',
     supervised = 'SUPERVISED (edits and commands require approval)',
@@ -278,6 +295,14 @@ function M.build_minimal(opts)
 
   if opts.plan then
     table.insert(parts, vim.trim(M.PLAN))
+  end
+
+  if opts.monitor and not opts.plan then
+    table.insert(parts, M.experiment_section(opts.monitor))
+  end
+
+  if opts.todo and not opts.plan then
+    table.insert(parts, vim.trim(require('coagent.agent.todo').PROMPT))
   end
 
   if opts.lead then

@@ -2145,11 +2145,13 @@ end
 ---@return {model:string?, roles:table?, mode:string?, root:string, auto_enabled:boolean, judge_enabled:boolean}
 function M._carry(c)
   local roles = c.session.roles
+  local hfeat = c.session.harness_features
   return {
     model = c.session.model,
     roles = roles and next(roles) and vim.deepcopy(roles) or nil,
     mode = c.permissions.mode,
     harness_profile = c.session.harness_profile,
+    harness_features = hfeat and next(hfeat) and vim.deepcopy(hfeat) or nil,
     root = c.ws.root,
     auto_enabled = c.permissions.auto_enabled,
     judge_enabled = c.permissions.judge_enabled,
@@ -2208,6 +2210,18 @@ function M._apply_carry(n, keep)
   if keep.harness_profile and keep.harness_profile ~= ((cfg.harness or {}).profile or 'standard') then
     n:set_harness(keep.harness_profile)
     table.insert(kept, 'harness ' .. keep.harness_profile)
+  end
+  if keep.harness_features and next(keep.harness_features) then
+    n.session.harness_features = vim.deepcopy(keep.harness_features)
+    n.events:emit('harness', n:harness_profile())
+    local keys = vim.tbl_keys(keep.harness_features)
+    table.sort(keys)
+    local parts = {}
+    for _, k in ipairs(keys) do
+      local v = keep.harness_features[k]
+      table.insert(parts, type(v) == 'boolean' and ((v and '+' or '-') .. k) or (k .. '=' .. tostring(v)))
+    end
+    table.insert(kept, 'harness features ' .. table.concat(parts, ' '))
   end
   if #kept == 0 then
     return nil
@@ -2508,36 +2522,141 @@ function M._model_label(m, current, opts)
   return label
 end
 
---- `/harness [standard|minimal|default]`: view or switch the harness profile
---- for this session (standard = full toolset; minimal = compact prompt and
---- shell-centric toolset, read-only safe in readonly/plan mode).
+--- `/harness [standard|compact|minimal|default|+feat|-feat|feat on|off|default]`:
+--- view or switch the harness profile and individual feature blocks for this session.
 ---@param arg string?
 ---@return boolean ok
 function M.set_harness(arg)
   local c = M.controller()
+  local Harness = require('coagent.agent.harness')
   local Prompt = require('coagent.agent.prompt')
-  arg = vim.trim(tostring(arg or '')):lower()
+  arg = vim.trim(tostring(arg or ''))
+
+  local function measure_profile(prof, feat_override)
+    local fake_cfg = vim.tbl_deep_extend('force', {}, c.config, {
+      harness = { profile = prof, features = feat_override or {} },
+    })
+    local fake_session = { harness_profile = prof, harness_features = feat_override }
+    local f = Harness.features(fake_cfg, fake_session)
+    local mode = c.permissions:effective_mode()
+    local popts = {
+      root = c.ws.root,
+      mode = mode,
+      instruction_files = {},
+      todo = f.todo and require('coagent.agent.todo').enabled(fake_cfg),
+      monitor = f.experiments and require('coagent.agent.monitor').enabled(fake_cfg) and require('coagent.agent.monitor').cfg(fake_cfg) or nil,
+      features = f,
+    }
+    local ptext = f.prompt_style == 'compact' and Prompt.build_minimal(popts) or Prompt.build(popts)
+    local pm = Prompt.measure(ptext)
+    local schemas = c.registry:schemas(function(kind)
+      return c.permissions:offers(kind)
+    end, fake_cfg)
+    local tool_chars, tool_n = 0, 0
+    for _, s in ipairs(schemas) do
+      local tool = c.registry:get(s.name)
+      if tool and Harness.allows_tool(s.name, tool.kind, mode, fake_cfg, { session = fake_session }) then
+        tool_chars = tool_chars + #vim.json.encode(s)
+        tool_n = tool_n + 1
+      end
+    end
+    local tool_tok = math.ceil(tool_chars / 3.5)
+    return { prompt_tok = pm.est_tokens, prompt_words = pm.words, tool_n = tool_n, tool_tok = tool_tok, total_tok = pm.est_tokens + tool_tok }
+  end
+
   if arg == '' then
     local cur = c:harness_profile()
     local def = (c.config.harness or {}).profile or 'standard'
-    local mode = c.permissions:effective_mode()
-    local std_m = Prompt.measure(Prompt.build({ root = c.ws.root, mode = mode, instruction_files = {} }))
-    local min_m = Prompt.measure(Prompt.build_minimal({ root = c.ws.root, mode = mode, instruction_files = {} }))
-    c:notice('info', string.format(
-      'Harness profile: %s (config default: %s).\nPrompt size (without project notes/skills): standard = %d words (~%d tokens), minimal = %d words (~%d tokens).\nUsage: /harness standard | minimal | default',
-      cur, def, std_m.words, std_m.est_tokens, min_m.words, min_m.est_tokens
-    ))
+    local f = c:harness_features()
+    local on_list, off_list = {}, {}
+    for _, k in ipairs(Harness.BOOL_FEATURES) do
+      table.insert(f[k] and on_list or off_list, k)
+    end
+    local cur_m = measure_profile(cur, c.session.harness_features)
+    local std_m = measure_profile('standard', {})
+    local cmp_m = measure_profile('compact', {})
+    local min_m = measure_profile('minimal', {})
+    local diffs = Harness.diff_from_preset(c.config, c.session)
+    local lines = {
+      string.format('Harness: %s%s (config default: %s) · prompt_style=%s',
+        cur, #diffs > 0 and (' [' .. table.concat(diffs, ' ') .. ']') or '', def, tostring(f.prompt_style)),
+      '  ON : ' .. (#on_list > 0 and table.concat(on_list, ', ') or '(none)'),
+      '  OFF: ' .. (#off_list > 0 and table.concat(off_list, ', ') or '(none)'),
+      string.format('  Current overhead (est): prompt ~%d tok (%d words) + %d tools ~%d tok = ~%d tok/req',
+        cur_m.prompt_tok, cur_m.prompt_words, cur_m.tool_n, cur_m.tool_tok, cur_m.total_tok),
+      string.format('  Presets (est total/req): standard ~%d tok (%d tools) | compact ~%d tok (%d tools) | minimal ~%d tok (%d tools)',
+        std_m.total_tok, std_m.tool_n, cmp_m.total_tok, cmp_m.tool_n, min_m.total_tok, min_m.tool_n),
+      'Usage: /harness standard|compact|minimal|default | +<feature> | -<feature> | prompt_style full|compact',
+    }
+    c:notice('info', table.concat(lines, '\n'))
     return true
   end
-  local target = arg == 'default' and nil or arg
-  local ok, err = c:set_harness(target)
-  if not ok then
-    c:notice('error', '/harness: ' .. tostring(err))
-    return false
+
+  local low = arg:lower()
+  if low == 'default' then
+    c:set_harness(nil, { reset_features = true })
+    c:notice('info', 'Harness reset to config default (' .. c:harness_profile() .. ').')
+    return true
   end
-  local active = c:harness_profile()
-  c:notice('info', string.format('Harness profile set to %s for this session%s.',
-    active, arg == 'default' and ' (reverted to config default)' or ''))
+  if Harness.valid(low) then
+    local ok, err = c:set_harness(low)
+    if not ok then
+      c:notice('error', '/harness: ' .. tostring(err))
+      return false
+    end
+    local diffs = Harness.diff_from_preset(c.config, c.session)
+    c:notice('info', string.format('Harness profile set to %s%s for this session.',
+      c:harness_profile(), #diffs > 0 and (' (overrides kept: ' .. table.concat(diffs, ' ') .. '; /harness default clears)') or ''))
+    return true
+  end
+
+  -- Support one or more tokens: `+lsp -todo` or `lsp on` / `prompt_style compact`
+  local tokens = vim.split(low, '%s+', { trimempty = true })
+  local changed = {}
+  local i = 1
+  while i <= #tokens do
+    local tok = tokens[i]
+    local sign, fname = tok:match('^([%+%-])([%w_]+)$')
+    if sign and fname then
+      if fname == 'prompt_style' then
+        c:notice('error', '/harness: use `prompt_style full|compact|default` (not +/-)')
+        return false
+      end
+      local ok, err = c:set_harness_feature(fname, sign == '+')
+      if not ok then
+        c:notice('error', '/harness: ' .. tostring(err))
+        return false
+      end
+      table.insert(changed, tok)
+      i = i + 1
+    elseif Harness.valid_feature(tok) and tokens[i + 1] then
+      local val_s = tokens[i + 1]
+      local val
+      if val_s == 'default' then
+        val = nil
+      elseif tok == 'prompt_style' then
+        val = val_s
+      elseif val_s == 'on' or val_s == 'true' or val_s == '1' then
+        val = true
+      elseif val_s == 'off' or val_s == 'false' or val_s == '0' then
+        val = false
+      else
+        c:notice('error', '/harness: expected on | off | default for ' .. tok)
+        return false
+      end
+      local ok, err = c:set_harness_feature(tok, val)
+      if not ok then
+        c:notice('error', '/harness: ' .. tostring(err))
+        return false
+      end
+      table.insert(changed, tok .. '=' .. val_s)
+      i = i + 2
+    else
+      c:notice('error', '/harness: unknown argument "' .. tok .. '". Usage: /harness standard|compact|minimal|default | +<feature> | -<feature>')
+      return false
+    end
+  end
+  c:notice('info', string.format('Harness (%s) updated: %s.', c:harness_profile(), table.concat(changed, ', ')))
   return true
 end
 

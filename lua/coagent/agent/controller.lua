@@ -172,19 +172,59 @@ function Controller:detach_terminal()
   return t ~= nil
 end
 
----@return 'standard'|'minimal'
+---@return 'standard'|'compact'|'minimal'
 function Controller:harness_profile()
   return require('coagent.agent.harness').profile(self.config, self.session)
 end
 
----@param profile 'standard'|'minimal'|nil nil = revert to config default
+---@return table<string, any>
+function Controller:harness_features()
+  return require('coagent.agent.harness').features(self.config, self.session)
+end
+
+---@param profile 'standard'|'compact'|'minimal'|nil nil = revert to config default
+---@param opts {reset_features:boolean?}?
 ---@return boolean ok, string? err
-function Controller:set_harness(profile)
+function Controller:set_harness(profile, opts)
   local Harness = require('coagent.agent.harness')
   if profile ~= nil and not Harness.valid(profile) then
-    return false, 'unknown harness profile "' .. tostring(profile) .. '" (standard | minimal | default)'
+    return false, 'unknown harness profile "' .. tostring(profile) .. '" (standard | compact | minimal | default)'
   end
   self.session.harness_profile = profile
+  if opts and opts.reset_features then
+    self.session.harness_features = nil
+  end
+  if self.task then
+    self.task.system_prompt = nil
+    self.task.system_mode = nil
+  end
+  self.events:emit('harness', self:harness_profile())
+  self:save(true)
+  return true
+end
+
+---@param key string
+---@param value boolean|string|nil nil = revert this feature to profile/config default
+---@return boolean ok, string? err
+function Controller:set_harness_feature(key, value)
+  local Harness = require('coagent.agent.harness')
+  if not Harness.valid_feature(key) then
+    return false, 'unknown harness feature "' .. tostring(key) .. '" (' .. table.concat(Harness.FEATURE_KEYS, ', ') .. ')'
+  end
+  if value ~= nil then
+    if key == 'prompt_style' then
+      if value ~= 'full' and value ~= 'compact' then
+        return false, 'prompt_style must be "full", "compact", or "default"'
+      end
+    elseif type(value) ~= 'boolean' then
+      return false, key .. ' must be on/off/default'
+    end
+  end
+  self.session.harness_features = self.session.harness_features or {}
+  self.session.harness_features[key] = value
+  if not next(self.session.harness_features) then
+    self.session.harness_features = nil
+  end
   if self.task then
     self.task.system_prompt = nil
     self.task.system_mode = nil
@@ -2164,7 +2204,7 @@ function Controller:_loop(gen)
         return self:_finish(gen, S.COMPLETED, { reason = 'plan_ready' })
       end
       local note = results_note
-      if not note and self:harness_profile() ~= 'minimal' then
+      if not note and self:harness_features().todo then
         -- open items on the todo list: go on instead of ending with a report
         note = self:_todo_nudge()
       end
@@ -3054,8 +3094,8 @@ function Controller:_request(gen)
   local model = self:active_model()
   local mode = self.permissions:effective_mode()
   local planning = self.task.planning and true or false
-  local profile = self:harness_profile()
-  local key = profile .. ':' .. (planning and 'plan' or mode)
+  local hfeatures = Harness.features(self.config, self.session)
+  local key = Harness.signature(self.config, self.session) .. ':' .. (planning and 'plan' or mode)
   if not self.task.system_prompt or self.task.system_mode ~= key then
     local prompt_opts = {
       root = self.ws.root,
@@ -3063,14 +3103,15 @@ function Controller:_request(gen)
       plan = planning,
       instruction_files = self.config.instruction_files,
       instructions_override = (self.config.instructions or {}).override,
-      skills = self.task.skills_section,
-      monitor = require('coagent.agent.monitor').enabled(self.config) and require('coagent.agent.monitor').cfg(self.config) or nil,
+      skills = hfeatures.skills and self.task.skills_section or nil,
+      monitor = hfeatures.experiments and require('coagent.agent.monitor').enabled(self.config) and require('coagent.agent.monitor').cfg(self.config) or nil,
       lead = self:roles().lead and not self.task.strong and not self.task.model_override,
       lead_hands = self:roles().lead_hands,
       lead_roles = self:roles(),
-      todo = not planning and profile ~= 'minimal' and require('coagent.agent.todo').enabled(self.config),
+      todo = not planning and hfeatures.todo and require('coagent.agent.todo').enabled(self.config),
+      features = hfeatures,
     }
-    self.task.system_prompt = profile == 'minimal' and prompt.build_minimal(prompt_opts) or prompt.build(prompt_opts)
+    self.task.system_prompt = hfeatures.prompt_style == 'compact' and prompt.build_minimal(prompt_opts) or prompt.build(prompt_opts)
     self.task.system_mode = key
   end
   local system_prompt = self.task.system_prompt

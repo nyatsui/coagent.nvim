@@ -17,7 +17,8 @@ local M = {}
 ---@field updated_at integer
 ---@field model string?
 ---@field mode string?
----@field harness_profile string? 'standard'|'minimal' override for this session
+---@field harness_profile string? 'standard'|'compact'|'minimal' override for this session
+---@field harness_features table<string, any>? per-feature overrides for this session
 ---@field messages table[]
 ---@field items table[]
 ---@field changes Coagent.Changes
@@ -59,6 +60,7 @@ function M.new(opts)
     model = opts.model,
     mode = opts.mode,
     harness_profile = opts.harness_profile,
+    harness_features = opts.harness_features,
     messages = {},
     items = {},
     changes = Changes.new(),
@@ -259,6 +261,7 @@ function Session:serialize(opts)
     model = self.model,
     mode = self.mode,
     harness_profile = self.harness_profile,
+    harness_features = self.harness_features and next(self.harness_features) and vim.deepcopy(self.harness_features) or nil,
     status = self.status,
     pause_reason = self.pause_reason,
     next_item = self.next_item,
@@ -304,7 +307,15 @@ end
 function M.deserialize(data)
   -- older versions could cut multi-byte titles in half
   local title = data.title and util.trim_partial(data.title) or nil
-  local s = M.new({ root = data.root, id = data.id, title = title, model = data.model, mode = data.mode, harness_profile = data.harness_profile })
+  local s = M.new({
+    root = data.root,
+    id = data.id,
+    title = title,
+    model = data.model,
+    mode = data.mode,
+    harness_profile = data.harness_profile,
+    harness_features = type(data.harness_features) == 'table' and data.harness_features or nil,
+  })
   s.created_at = data.created_at or s.created_at
   s.updated_at = data.updated_at or s.updated_at
   s.messages = data.messages or {}

@@ -1,25 +1,98 @@
---- Harness profile management (`standard` vs `minimal`).
+--- Harness profile and feature-toggle management (`standard` | `compact` | `minimal`).
 ---
 --- Inspired by Microsoft FreeHand (https://github.com/microsoft/FreeHand,
 --- MIT License; arXiv:2612.02442), adapted for coagent.nvim's permission,
 --- approval, workspace, and safety architecture:
----   - `standard` (default): full coagent.nvim toolset, structured workflow
----     prompt, LSP/todo/monitoring integrations (100% backward compatible).
----   - `minimal`: compact ~180-word system prompt, shell-centric toolset
----     (`run_command` + opt-in extra_tools such as `ledger`, `use_skill`,
----     `context`, `recall_output`), model-driven execution (no todo nudges),
----     and a compact per-turn `<meter>` appended to tool outputs (preserving
----     a byte-identical system prompt for prompt caching).
+---   - `standard` (default): all feature groups enabled (100% backward compatible).
+---   - `compact`: concise prompt + file/git tools (diff & hunk review) + shell +
+---     ledger/recall/skills + meter; omits LSP, background processes, experiments,
+---     todo, and delegate by default to sharply cut per-request token overhead.
+---   - `minimal`: concise prompt + shell-centric (`run_command`) + opt-in extras
+---     (`harness.minimal.*` or `harness.features.*`).
 ---
---- Safety invariant: in `readonly` or `plan` mode, `run_command` is NEVER
---- exposed; minimal mode falls back to a minimal read-only toolset
---- (`read_file`, `list_dir`, `glob`, `search` + read-only extra_tools).
+--- Individual feature blocks can be toggled on top of any profile via
+--- `harness.features` (config) or `/harness +<feature> | -<feature>` (session):
+---   prompt_style ('full'|'compact'), fs, lsp, background, experiments,
+---   todo, delegate, ledger, recall, skills, meter.
+---
+--- Safety invariant: in `readonly` or `plan` mode, `run_command` (and every
+--- non-read tool) is NEVER exposed; when `fs` is off, minimal read-only tools
+--- (`read_file`, `list_dir`, `glob`, `search`) remain available for investigation.
 local util = require('coagent.core.util')
 local Usage = require('coagent.agent.usage')
 
 local M = {}
 
-M.PROFILES = { 'standard', 'minimal' }
+M.PROFILES = { 'standard', 'compact', 'minimal' }
+
+M.FEATURE_KEYS = {
+  'prompt_style',
+  'fs',
+  'lsp',
+  'background',
+  'experiments',
+  'todo',
+  'delegate',
+  'ledger',
+  'recall',
+  'skills',
+  'meter',
+}
+
+M.BOOL_FEATURES = {
+  'fs',
+  'lsp',
+  'background',
+  'experiments',
+  'todo',
+  'delegate',
+  'ledger',
+  'recall',
+  'skills',
+  'meter',
+}
+
+M.PRESETS = {
+  standard = {
+    prompt_style = 'full',
+    fs = true,
+    lsp = true,
+    background = true,
+    experiments = true,
+    todo = true,
+    delegate = true,
+    ledger = true,
+    recall = true,
+    skills = true,
+    meter = false,
+  },
+  compact = {
+    prompt_style = 'compact',
+    fs = true,
+    lsp = false,
+    background = false,
+    experiments = false,
+    todo = false,
+    delegate = false,
+    ledger = true,
+    recall = true,
+    skills = true,
+    meter = true,
+  },
+  minimal = {
+    prompt_style = 'compact',
+    fs = false,
+    lsp = false,
+    background = false,
+    experiments = false,
+    todo = false,
+    delegate = false,
+    ledger = true,
+    recall = true,
+    skills = true,
+    meter = true,
+  },
+}
 
 M.MINIMAL_READONLY_TOOLS = {
   read_file = true,
@@ -28,6 +101,43 @@ M.MINIMAL_READONLY_TOOLS = {
   search = true,
 }
 
+M.TOOL_GROUPS = {
+  -- fs: file reading/editing & git inspection
+  list_dir = 'fs',
+  glob = 'fs',
+  search = 'fs',
+  read_file = 'fs',
+  read_symbol = 'fs',
+  diagnostics = 'fs',
+  git_status = 'fs',
+  git_diff = 'fs',
+  edit_file = 'fs',
+  write_file = 'fs',
+  delete_file = 'fs',
+  -- lsp: language server navigation & refactoring
+  lsp_definition = 'lsp',
+  lsp_references = 'lsp',
+  lsp_symbols = 'lsp',
+  lsp_hover = 'lsp',
+  lsp_code_actions = 'lsp',
+  lsp_rename = 'lsp',
+  lsp_code_action = 'lsp',
+  -- background: long-running process management
+  start_process = 'background',
+  wait_process = 'background',
+  read_process_output = 'background',
+  list_processes = 'background',
+  stop_process = 'background',
+  -- individual feature blocks
+  experiments = 'experiments',
+  todo = 'todo',
+  delegate = 'delegate',
+  ledger = 'ledger',
+  recall_output = 'recall',
+  use_skill = 'skills',
+}
+
+-- Keep legacy constants exported for callers/tests
 M.BACKGROUND_TOOLS = {
   start_process = true,
   read_process_output = true,
@@ -41,12 +151,18 @@ M.DEFAULT_EXTRA_TOOLS = { 'ledger', 'use_skill', 'context', 'recall_output' }
 ---@param name any
 ---@return boolean
 function M.valid(name)
-  return name == 'standard' or name == 'minimal'
+  return name == 'standard' or name == 'compact' or name == 'minimal'
+end
+
+---@param key string
+---@return boolean
+function M.valid_feature(key)
+  return M.PRESETS.standard[key] ~= nil
 end
 
 ---@param config table?
 ---@param session table?
----@return 'standard'|'minimal'
+---@return 'standard'|'compact'|'minimal'
 function M.profile(config, session)
   local s = session and session.harness_profile
   if M.valid(s) then
@@ -73,10 +189,9 @@ function M.minimal_cfg(config)
   return type(h) == 'table' and type(h.minimal) == 'table' and h.minimal or {}
 end
 
-local function extra_set(cfg)
-  local list = type(cfg.extra_tools) == 'table' and cfg.extra_tools or M.DEFAULT_EXTRA_TOOLS
+local function extra_set(list)
   local set = {}
-  for _, name in ipairs(list) do
+  for _, name in ipairs(list or {}) do
     if type(name) == 'string' and name ~= '' then
       set[name] = true
     end
@@ -84,9 +199,96 @@ local function extra_set(cfg)
   return set
 end
 
---- Decide whether a tool may be offered / executed under the active harness profile.
---- This NEVER overrides permissions (permissions:offers(kind) is checked independently);
---- it only narrows the surface in `minimal` mode.
+--- Resolve effective feature flags for the active profile + config overrides +
+--- session overrides (plus backward-compatible `harness.minimal.*` options).
+---@param config table?
+---@param session table?
+---@return table<string, any>
+function M.features(config, session)
+  local prof = M.profile(config, session)
+  local out = vim.deepcopy(M.PRESETS[prof] or M.PRESETS.standard)
+
+  local hcfg = config and config.harness
+  local cfeat = type(hcfg) == 'table' and type(hcfg.features) == 'table' and hcfg.features or {}
+  local sfeat = session and type(session.harness_features) == 'table' and session.harness_features or {}
+
+  -- Backward compatibility with `harness.minimal.{background, meter, extra_tools}`
+  if prof == 'minimal' then
+    local mcfg = M.minimal_cfg(config)
+    if type(mcfg.background) == 'boolean' then
+      out.background = mcfg.background
+    end
+    if type(mcfg.meter) == 'boolean' then
+      out.meter = mcfg.meter
+    end
+    if type(mcfg.extra_tools) == 'table' then
+      local extras = extra_set(mcfg.extra_tools)
+      out.ledger = extras.ledger == true
+      out.skills = extras.use_skill == true
+      out.recall = extras.recall_output == true
+      out._minimal_extra_tools = extras
+    end
+  end
+
+  local function apply_overrides(src)
+    for _, k in ipairs(M.FEATURE_KEYS) do
+      local v = src[k]
+      if v ~= nil then
+        if k == 'prompt_style' then
+          if v == 'full' or v == 'compact' then
+            out[k] = v
+          end
+        elseif type(v) == 'boolean' then
+          out[k] = v
+        end
+      end
+    end
+  end
+
+  apply_overrides(cfeat)
+  apply_overrides(sfeat)
+  return out
+end
+
+--- Compact deterministic signature of profile + features (used for prompt caching).
+---@param config table?
+---@param session table?
+---@return string
+function M.signature(config, session)
+  local prof = M.profile(config, session)
+  local f = M.features(config, session)
+  local parts = { prof, tostring(f.prompt_style) }
+  for _, k in ipairs(M.BOOL_FEATURES) do
+    table.insert(parts, k .. '=' .. (f[k] and '1' or '0'))
+  end
+  return table.concat(parts, ';')
+end
+
+--- Return list of feature overrides that differ from the active profile preset.
+---@param config table?
+---@param session table?
+---@return string[]
+function M.diff_from_preset(config, session)
+  local prof = M.profile(config, session)
+  local base = M.PRESETS[prof] or M.PRESETS.standard
+  local cur = M.features(config, session)
+  local out = {}
+  for _, k in ipairs(M.FEATURE_KEYS) do
+    if cur[k] ~= base[k] then
+      if k == 'prompt_style' then
+        table.insert(out, 'prompt_style=' .. tostring(cur[k]))
+      else
+        table.insert(out, (cur[k] and '+' or '-') .. k)
+      end
+    end
+  end
+  return out
+end
+
+--- Decide whether a tool may be offered / executed under the active harness
+--- profile and feature toggles.
+--- This NEVER overrides permissions (`permissions:offers(kind)` is checked
+--- independently); it only narrows the surface according to enabled features.
 ---@param name string
 ---@param kind string 'read'|'write'|'exec'
 ---@param mode string effective permission mode ('readonly'|'supervised'|'auto'|'judge')
@@ -95,66 +297,81 @@ end
 ---@return boolean
 function M.allows_tool(name, kind, mode, config, ctx)
   ctx = ctx or {}
-  if not M.is_minimal(config, ctx.session) then
+  local f = M.features(config, ctx.session)
+  local readonly = mode == 'readonly' or ctx.planning == true
+
+  -- Safety invariant: in readonly / plan mode, NEVER expose non-read tools.
+  if readonly and kind ~= 'read' then
+    return false
+  end
+
+  -- Orchestration tools follow their own explicit feature flags.
+  if name == 'worker' then
+    return ctx.lead == true
+  end
+  if name == 'explore' then
+    return ctx.explorer == true
+  end
+  if name == 'loop_control' then
+    return ctx.loop == true
+  end
+
+  -- Core shell tool (writable modes only; blocked above in readonly/plan).
+  if name == 'run_command' then
+    return not readonly
+  end
+
+  -- Self-managed context tool (gated by context.management ~= 'auto' and optional minimal extra_tools)
+  if name == 'context' then
+    if f._minimal_extra_tools and not f._minimal_extra_tools.context then
+      return false
+    end
     return true
   end
 
-  local readonly = mode == 'readonly' or ctx.planning == true
-  local mcfg = M.minimal_cfg(config)
-  local extras = extra_set(mcfg)
+  -- Read-only safety fallback when `fs = false` in readonly / plan mode:
+  -- since `run_command` is blocked, allow minimal read-only file tools so the
+  -- agent can still investigate the codebase.
+  if readonly and not f.fs and M.MINIMAL_READONLY_TOOLS[name] then
+    return true
+  end
 
-  -- In readonly / plan mode, NEVER expose run_command or any non-read tool.
-  if readonly then
-    if kind ~= 'read' then
-      return false
-    end
-    if M.MINIMAL_READONLY_TOOLS[name] then
+  local group = M.TOOL_GROUPS[name]
+  if group then
+    if f[group] == true then
       return true
     end
-    if extras[name] then
-      return true
-    end
-    if name == 'explore' and ctx.explorer then
+    -- Allow explicit inclusion via legacy `harness.minimal.extra_tools`
+    if f._minimal_extra_tools and f._minimal_extra_tools[name] then
       return true
     end
     return false
   end
 
-  -- Writable mode in minimal harness: shell-centric (`run_command`) + opt-in extras.
-  if name == 'run_command' then
-    return true
+  -- Optional document / image tools or user-registered custom tools:
+  -- keep enabled unless minimal mode explicitly omits non-extra tools.
+  if M.is_minimal(config, ctx.session) and not f.fs then
+    if f._minimal_extra_tools and f._minimal_extra_tools[name] then
+      return true
+    end
+    if name == 'read_images' or name == 'read_document' then
+      return false
+    end
   end
-  if mcfg.background == true and M.BACKGROUND_TOOLS[name] then
-    return true
-  end
-  if extras[name] then
-    return true
-  end
-  -- Keep Lead/Worker, explorer, and loop orchestration compatible when explicitly enabled.
-  if name == 'worker' and ctx.lead then
-    return true
-  end
-  if name == 'explore' and ctx.explorer then
-    return true
-  end
-  if name == 'loop_control' and ctx.loop then
-    return true
-  end
-  return false
+  return true
 end
 
---- Build a compact 1-line resource meter appended to tool outputs in minimal
---- harness mode. Strictly distinguishes API-reported vs estimated values and
---- never fabricates unmeasured metrics (such as cost or cached tokens when the
---- backend did not report them).
+--- Build a compact 1-line resource meter appended to tool outputs when
+--- `features.meter` is enabled. Strictly distinguishes API-reported vs
+--- estimated values and never fabricates unmeasured metrics.
 ---@param ctrl Coagent.Controller
 ---@return string?
 function M.meter(ctrl)
-  if not (ctrl and M.is_minimal(ctrl.config, ctrl.session)) then
+  if not ctrl then
     return nil
   end
-  local mcfg = M.minimal_cfg(ctrl.config)
-  if mcfg.meter == false then
+  local f = M.features(ctrl.config, ctrl.session)
+  if not f.meter then
     return nil
   end
 

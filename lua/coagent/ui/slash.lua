@@ -200,9 +200,15 @@ M.COMMANDS = {
   },
   {
     name = 'harness',
-    args = '[standard|minimal|default]',
-    desc = 'Harness profile for this session: standard (full tools) | minimal (compact prompt, shell-centric) | default',
-    complete = { 'standard', 'minimal', 'default' },
+    args = '[standard|compact|minimal|default|+feat|-feat ...]',
+    desc = 'Harness profile & feature toggles: standard | compact | minimal | default | +lsp | -todo | ...',
+    complete = {
+      'standard', 'compact', 'minimal', 'default',
+      '+fs', '-fs', '+lsp', '-lsp', '+background', '-background',
+      '+experiments', '-experiments', '+todo', '-todo', '+delegate', '-delegate',
+      '+ledger', '-ledger', '+recall', '-recall', '+skills', '-skills',
+      '+meter', '-meter', 'prompt_style',
+    },
     run = function(arg)
       return app().set_harness(arg)
     end,

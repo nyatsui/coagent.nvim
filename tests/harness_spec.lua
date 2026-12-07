@@ -205,4 +205,89 @@ describe('minimal harness profile', function()
     assert.is_true(Harness.allows_tool('worker', 'read', 'supervised', { harness = { profile = 'minimal' } }, { lead = true }))
     assert.is_false(Harness.allows_tool('worker', 'read', 'supervised', { harness = { profile = 'minimal' } }, { lead = false }))
   end)
+
+  it('provides a compact preset with file/git tools + concise prompt while omitting LSP, background, experiments, todo, and delegate', function()
+    local c_std = setup({ harness = { profile = 'standard' } })
+    assert.is_true(c_std:submit('inspect'))
+    idle(c_std)
+    local std_req = backend.requests[1]
+    local std_size = #(std_req.system_prompt or '') + #vim.json.encode(std_req.tools or {})
+
+    local c_cmp = setup({ harness = { profile = 'compact' } })
+    assert.is_true(c_cmp:submit('inspect'))
+    idle(c_cmp)
+    local cmp_req = backend.requests[1]
+    local cmp_size = #(cmp_req.system_prompt or '') + #vim.json.encode(cmp_req.tools or {})
+    local names = tool_names(cmp_req)
+
+    -- Keeps file editing (diff/hunk review), search, shell, ledger, recall_output
+    assert.is_true(names.read_file)
+    assert.is_true(names.edit_file)
+    assert.is_true(names.write_file)
+    assert.is_true(names.run_command)
+    assert.is_true(names.ledger)
+    assert.is_true(names.recall_output)
+    -- Omits heavy optional groups
+    assert.is_nil(names.lsp_definition)
+    assert.is_nil(names.lsp_rename)
+    assert.is_nil(names.start_process)
+    assert.is_nil(names.experiments)
+    assert.is_nil(names.todo)
+    assert.is_nil(names.delegate)
+    -- Combined prompt + schema payload is less than half of standard
+    assert.is_true(cmp_size < std_size * 0.5, string.format('compact (%d) should be <50%% of standard (%d)', cmp_size, std_size))
+  end)
+
+  it('supports granular feature toggles via config, /harness +/-<feature>, session persistence, /new carry, and winbar indicator', function()
+    -- Config overrides on top of minimal: add fs + lsp
+    local c = setup({
+      harness = {
+        profile = 'minimal',
+        features = { fs = true, lsp = true },
+      },
+    })
+    assert.is_true(c:submit('check'))
+    idle(c)
+    local names = tool_names(backend.requests[1])
+    assert.is_true(names.edit_file)
+    assert.is_true(names.lsp_definition)
+    assert.is_nil(names.start_process)
+    assert.is_nil(names.todo)
+
+    -- Session toggles via /harness
+    local c2 = setup({ harness = { profile = 'standard' } })
+    assert.is_true(agent.set_harness('-lsp -background -todo -delegate'))
+    assert.is_true(agent.set_harness('prompt_style compact'))
+    assert.is_false(agent.set_harness('+no_such_feature'))
+
+    assert.is_true(c2:submit('check again'))
+    idle(c2)
+    local names2 = tool_names(backend.requests[1])
+    assert.is_true(names2.edit_file)
+    assert.is_true(names2.run_command)
+    assert.is_nil(names2.lsp_definition)
+    assert.is_nil(names2.start_process)
+    assert.is_nil(names2.todo)
+    assert.is_nil(names2.delegate)
+    assert.is_nil(backend.requests[1].system_prompt:find('<workflow>', 1, true))
+
+    -- Winbar indicates customized standard (`standard*`) and compact
+    agent.open()
+    assert.is_truthy(agent.view():bar():find('standard*', 1, true))
+
+    -- /harness status prints overhead comparison without errors
+    assert.is_true(agent.set_harness(''))
+
+    -- Session serialization preserves harness_features
+    local ser = c2.session:serialize()
+    local restored = Session.deserialize(ser)
+    assert.is_false(restored.harness_features.lsp)
+    assert.are.equal('compact', restored.harness_features.prompt_style)
+
+    -- /new carries feature overrides; /new default clears them
+    assert.is_true(agent.new_session(''))
+    assert.is_false(agent.controller():harness_features().lsp)
+    assert.is_true(agent.new_session('default'))
+    assert.is_true(agent.controller():harness_features().lsp)
+  end)
 end)

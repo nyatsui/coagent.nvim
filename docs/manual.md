@@ -686,16 +686,19 @@ ssh で GPU サーバーに入り、conda / venv を有効化し、手元と共�
   - **Skills (`SKILL.md`)**: 繰り返し使う手順・コマンド・確認ステップを抽象化した再利用手順書。`/skills extract` は `capabilities.md` と `audit.md` も参照して手順を抽出します。
 - 無効化: `ledger = { repo_intelligence = { enabled = false } }`
 
-### 11.2 Minimal Harness プロファイル
+### 11.2 ハーネスプロファイルと機能ブロック ON/OFF（`standard` / `compact` / `minimal`）
 
 | コマンド | 動作 |
 |---|---|
-| `/harness` / `:CoagentHarness` | 現在のプロファイルと `standard` vs `minimal` のシステムプロンプトサイズ比較を表示 |
-| `/harness minimal` | セッションのハーネスを軽量プロファイルへ切替（winbar に `minimal` 表示、`/new` で引き継ぎ、`/new default` で既定へ戻す） |
-| `/harness standard` / `default` | 標準プロファイル / 設定既定へ戻す |
+| `/harness` / `:CoagentHarness` | 現在のプロファイル・ON/OFF 中の機能ブロック・`standard` / `compact` / `minimal` の 1 リクエストあたり推定トークン比較（プロンプト＋ツール定義）を表示 |
+| `/harness compact` | 簡潔プロンプト＋ファイル編集（`fs`・hunk レビュー可）・シェル・台帳のみに絞った中庸プロファイルへ切替 |
+| `/harness minimal` | 簡潔プロンプト＋シェル中心（`run_command`）の極小プロファイルへ切替 |
+| `/harness +lsp -todo` / `/harness prompt_style compact` | セッション内で機能ブロック（`prompt_style`, `fs`, `lsp`, `background`, `experiments`, `todo`, `delegate`, `ledger`, `recall`, `skills`, `meter`）を個別に ON/OFF |
+| `/harness standard` / `/harness default` | 標準プロファイルへ戻す / プロファイルと個別上書きを設定既定へリセット |
 
-- `minimal` では約 160 語の簡潔なシステムプロンプトと `run_command` 中心の最小ツール構成（＋ `harness.minimal.extra_tools`）を使い、ツール出力末尾に 1 行の `[meter: ...]` を付与します（システムプロンプト自体は不変のままのためプロンプトキャッシュに優しい）。
-- **安全性**: `readonly` / `plan` モードでは `run_command` は一切提供・実行されず、最小の読み取り専用ツール（`read_file`, `list_dir`, `glob`, `search`＋読み取り系 `extra_tools`）へ安全にフォールバックします。承認・権限・`judge` 固定ルールはすべて維持されます。
+- 変更はセッション保存・`/new` で引き継がれ、`/new default` で設定既定に戻ります。winbar には `compact` / `minimal` や上書きありを示す `standard*` / `compact*` が表示されます。
+- 設定ファイル側でも `harness.profile` と `harness.features = { lsp = false, background = false, ... }` で既定をカスタマイズできます。
+- **安全性**: `readonly` / `plan` モードでは `run_command` および書込み系ツールは一切提供・実行されず、`fs = false` 時でも読み取り専用最小ツール（`read_file`, `list_dir`, `glob`, `search`）へ安全にフォールバックします。承認・権限・`judge` 固定ルールはすべて維持されます。
 
 ### 11.3 Self-managed Context（モデルによるコンテキスト自己管理）
 
