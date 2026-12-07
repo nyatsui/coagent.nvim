@@ -76,6 +76,22 @@ M.run_command = {
     .. 'for runs that may take more than a few minutes use start_process + wait_process instead. '
     .. 'Do not background commands with `&` / `nohup` or stop your own background runs with `kill` / `pkill` here: '
     .. 'use start_process, list_processes and stop_process instead.',
+  describe = function(config, ctx)
+    local f = require('coagent.agent.harness').features(config, ctx and ctx.session or nil)
+    local base = 'Run a shell command in the workspace and return its exit code and output (stdout+stderr). '
+      .. 'Use it for tests, builds, linters, formatters and read-only inspection (git status, ls). '
+      .. 'Commands run non-interactively (no stdin) with a timeout (max commands.max_timeout_ms). Do not run destructive git commands. '
+      .. 'Set experiment = true for a training / evaluation run (any script or launcher) to record it in the experiment log.'
+    if f.background then
+      return base
+        .. ' For runs that may take more than a few minutes use start_process + wait_process instead. '
+        .. 'Do not background commands with `&` / `nohup` or stop your own background runs with `kill` / `pkill` here: '
+        .. 'use start_process, list_processes and stop_process instead.'
+    end
+    return base
+      .. ' Background process tools are disabled in the active harness: run commands directly here (increase timeout_ms up to commands.max_timeout_ms for longer runs; '
+      .. 'if unattended background monitoring is needed, tell the user they can enable it with /harness +background).'
+  end,
   schema = {
     type = 'object',
     required = { 'command' },

@@ -38,6 +38,30 @@ You are a WORKER for a lead engineer (a stronger model) who planned this work an
   4. anything left, uncertain or deviating from the assignment.
 </worker_role>]]
 
+--- Worker role prompt tailored to the active harness feature flags so workers
+--- are never instructed to call tools disabled in the current harness.
+---@param features table?
+---@return string
+function M.worker_role(features)
+  local text = M.ROLE
+  if type(features) ~= 'table' then
+    return text
+  end
+  if features.background == false then
+    text = text:gsub(
+      ', and stop background processes you started with stop_process %(not `kill`/`pkill`%)%. If a command is\n'
+        .. '  blocked by policy/judge due to phrasing %(e%.g%., `/tmp`, `rm`, `kill`%), adapt to a clean workspace%-local command or\n'
+        .. '  built%-in tool and continue instead of giving up%.',
+      '. If a command is blocked by policy/judge due to phrasing (e.g., `/tmp`, `rm`), adapt to a clean workspace-local command or built-in tool and continue instead of giving up.'
+    )
+  end
+  if features.fs == false then
+    text = text:gsub('; remove temporary files you created with\n  delete_file', '')
+    text = text:gsub(' %(read_file%)', '')
+  end
+  return text
+end
+
 M.LEAD = [[
 <lead_role>
 You LEAD this task with a worker (a cheaper model) at your disposal through the `worker` tool. You plan, decide
@@ -197,7 +221,7 @@ local function tools_for(ctrl, plan_only)
         return false
       end
       return ctrl.permissions:offers(kind)
-    end, ctrl.config))
+    end, ctrl.config, { session = ctrl.session }))
   do
     local tool = ctrl.registry:get(s.name)
     if
@@ -516,7 +540,7 @@ function M.run(ctrl, gen, args, item)
     terminal = ctrl:attached_terminal(),
   }
   local base_prompt = hfeatures.prompt_style == 'compact' and Prompt.build_minimal(prompt_opts) or Prompt.build(prompt_opts)
-  local system_parts = { base_prompt, M.ROLE }
+  local system_parts = { base_prompt, M.worker_role(hfeatures) }
   local ledger_digest = worker_ledger_digest(ctrl)
   if ledger_digest then
     table.insert(system_parts, ledger_digest)

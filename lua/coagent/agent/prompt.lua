@@ -160,7 +160,28 @@ end
 ---  monitor: experiments.monitor (with defaults) when monitored runs are on
 ---@return string
 function M.build(opts)
-  local parts = { vim.trim(BASE) }
+  local base = vim.trim(BASE)
+  if opts.features and opts.features.background == false then
+    -- Strip background-tool instructions when the active harness disables background processes
+    -- so the model does not attempt to call unavailable start_process / wait_process / stop_process.
+    base = base:gsub(
+      '   For long%-running programs %(dev servers, watchers%) use start_process, then read_process_output to inspect logs\n'
+        .. '   and stop_process when you no longer need them%. Never use run_command for commands that do not terminate%.\n'
+        .. '   For training / evaluation runs that may take more than a few minutes, call start_process and then wait_process\n'
+        .. '   %(it blocks until the process exits or a pattern appears, without model requests%); never poll\n'
+        .. '   read_process_output in a loop%. Pass experiment = true %(and a short name%) to run_command / start_process for\n'
+        .. '   every training / evaluation run, whatever the script is called, so it is recorded in the experiment log;\n'
+        .. '   report the metrics that wait_process returns%.\n',
+      '   Pass experiment = true (and a short name) to run_command for training / evaluation runs so they are recorded in the experiment log.\n'
+    )
+    base = base:gsub(
+      '%- Manage background processes with start_process, list_processes and stop_process, not `&` / `nohup` or `kill` / `pkill`\n'
+        .. '  in run_command: call list_processes before stopping a run, and use stop_process %(needs no approval%) for any process\n'
+        .. '  you started%.\n',
+      ''
+    )
+  end
+  local parts = { base }
   local mode_text = opts.plan and 'PLAN PHASE: read and search only until the user approves the plan (see <plan_mode>).' or ({
     readonly = 'READ-ONLY: you can only read and search. Do not attempt to modify files or run commands; '
       .. 'answer with analysis and concrete suggestions instead.',

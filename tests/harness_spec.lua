@@ -369,4 +369,60 @@ describe('minimal harness profile', function()
     assert.is_truthy(rm_msg and rm_msg:find('delete_file', 1, true), tostring(rm_msg))
     assert.is_truthy(kill_msg and kill_msg:find('stop_process', 1, true), tostring(kill_msg))
   end)
+
+  it('clears stale feature overrides on /harness <preset>, adapts run_command/prompts when background is off, and keeps harness state out of ledger prompts', function()
+    local Worker = require('coagent.agent.worker')
+    local Ledger = require('coagent.agent.ledger')
+
+    -- 1. Preset switch after `-background` + `/new` cleanly restores `background = true` in `standard`
+    local c = setup({ harness = { profile = 'standard' }, mode = 'supervised' })
+    assert.is_true(agent.set_harness('-background'))
+    assert.is_false(c:harness_features().background)
+    assert.is_true(agent.new_session(''))
+    assert.is_false(agent.controller():harness_features().background)
+    assert.is_true(agent.set_harness('standard'))
+    assert.is_true(agent.controller():harness_features().background)
+
+    -- 2. In `compact` (background = false), run_command schema does NOT tell model to call start_process
+    local c2 = setup({ harness = { profile = 'compact' }, mode = 'supervised' })
+    table.insert(script, function(_, n)
+      if n == 1 then
+        -- Even if a model hallucinates start_process, denial guides it cleanly to run_command / +background
+        return { tool_calls = { { id = 'tc_bg', name = 'start_process', arguments = { command = 'echo hi' } } } }
+      end
+      return { content = 'ok' }
+    end)
+    assert.is_true(c2:submit('run task'))
+    idle(c2)
+
+    local run_schema
+    for _, s in ipairs(backend.requests[1].tools or {}) do
+      if s.name == 'run_command' then
+        run_schema = s
+      end
+    end
+    assert.is_truthy(run_schema)
+    assert.is_nil(run_schema.description:find('use start_process', 1, true), run_schema.description)
+    assert.is_truthy(run_schema.description:find('/harness +background', 1, true), run_schema.description)
+
+    local deny_msg
+    for _, m in ipairs(c2.session.messages) do
+      if m.role == 'tool' and m.tool_call_id == 'tc_bg' then
+        deny_msg = m.content
+      end
+    end
+    assert.is_truthy(deny_msg and deny_msg:find('Use run_command instead', 1, true), tostring(deny_msg))
+    assert.is_truthy(deny_msg and deny_msg:find('/harness +background', 1, true), tostring(deny_msg))
+
+    -- 3. Prompt.build (full style) and Worker.worker_role omit start_process/stop_process when background = false
+    local p_no_bg = Prompt.build({ root = root, mode = 'judge', instruction_files = {}, features = { background = false } })
+    assert.is_nil(p_no_bg:find('start_process', 1, true))
+    assert.is_nil(p_no_bg:find('stop_process', 1, true))
+    local w_no_bg = Worker.worker_role({ background = false, fs = true })
+    assert.is_nil(w_no_bg:find('stop_process', 1, true))
+
+    -- 4. Ledger prompts explicitly forbid recording transient harness/tool-availability states
+    assert.is_truthy(Ledger.UPDATE_PROMPT:find('tool-availability states', 1, true))
+    assert.is_truthy(Ledger.CAPTURE_PROMPT:find('tool-availability states', 1, true))
+  end)
 end)

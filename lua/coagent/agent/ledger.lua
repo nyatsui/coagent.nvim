@@ -1906,6 +1906,7 @@ Rules:
 - status: rewrite every section completely as short Markdown bullets (at most ~8 per section). Keep still-valid content of the
   current status, including text the user wrote; drop what the event made obsolete. "Best results": the best metrics so far with
   their run (#id) or subtask (S-id). Never invent results, numbers or files.
+- Never record transient session/harness/UI/permission/tool-availability states (e.g., a tool such as start_process being disabled in a harness profile, harness switches, approval denials, or temporary API errors) as project findings, open issues, decisions, or current state — record only durable project facts (code, data, experiments, architecture).
 - No headers ("#") anywhere.
 ]]
 
@@ -2230,6 +2231,7 @@ Rules:
   15. Decisions are choices (approach, data handling, metric, hyperparameters); findings are what was learned (what
   worked, what did not and why, confirmed or rejected hypotheses, pitfalls).
 - status: only sections the material clearly updates; rewrite them completely as short bullets.
+- Never record transient session/harness/UI/permission/tool-availability states (e.g., a tool such as start_process being disabled in a harness profile, harness switches, approval denials, or temporary API errors) — record only durable project facts (code, data, experiments, architecture).
 - Markdown bullets inside the strings; no headers ("#").
 ]]
 

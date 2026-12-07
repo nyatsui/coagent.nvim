@@ -2552,7 +2552,7 @@ function M.set_harness(arg)
     local pm = Prompt.measure(ptext)
     local schemas = c.registry:schemas(function(kind)
       return c.permissions:offers(kind)
-    end, fake_cfg)
+    end, fake_cfg, { session = fake_session })
     local tool_chars, tool_n = 0, 0
     for _, s in ipairs(schemas) do
       local tool = c.registry:get(s.name)
@@ -2600,14 +2600,14 @@ function M.set_harness(arg)
     return true
   end
   if Harness.valid(low) then
-    local ok, err = c:set_harness(low)
+    local ok, err = c:set_harness(low, { reset_features = true })
     if not ok then
       c:notice('error', '/harness: ' .. tostring(err))
       return false
     end
     local diffs = Harness.diff_from_preset(c.config, c.session)
     c:notice('info', string.format('Harness profile set to %s%s for this session.',
-      c:harness_profile(), #diffs > 0 and (' (overrides kept: ' .. table.concat(diffs, ' ') .. '; /harness default clears)') or ''))
+      c:harness_profile(), #diffs > 0 and (' (config overrides: ' .. table.concat(diffs, ' ') .. ')') or ''))
     return true
   end
 

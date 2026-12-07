@@ -120,14 +120,16 @@ M.normalize_schema = normalize_schema
 --- each tool's `available(config)`.
 ---@param offers fun(kind:string):boolean
 ---@param config table? the agent's config (nil = the global options)
+---@param ctx table? optional runtime context (e.g. `{ session = session }`) for dynamic descriptions
 ---@return table[]
-function Registry:schemas(offers, config)
+function Registry:schemas(offers, config, ctx)
   local out = {}
   config = config or require('coagent.config').options
   for _, name in ipairs(self.order) do
     local t = self.tools[name]
     if offers(t.kind) and (type(t.available) ~= 'function' or t.available(config) ~= false) then
-      table.insert(out, { name = t.name, description = t.description, schema = normalize_schema(t.schema) })
+      local desc = type(t.describe) == 'function' and t.describe(config, ctx) or t.description
+      table.insert(out, { name = t.name, description = desc, schema = normalize_schema(t.schema) })
     end
   end
   return out

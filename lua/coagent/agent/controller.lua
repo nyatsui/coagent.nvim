@@ -3225,7 +3225,7 @@ function Controller:_request(gen)
     return not (forced and tool and tool.kind ~= 'read' and not forced[t.name])
   end, self.registry:schemas(function(kind)
     return self.permissions:offers(kind)
-  end, self.config))
+  end, self.config, { session = self.session }))
   local budget = self:_budget(model)
   async.main()
   local info = self.model_cache[model]
@@ -3681,7 +3681,14 @@ function Controller:_execute(gen, tc)
     explorer = self:roles().explorer,
     loop = self.loop and self.loop:active() or false,
   }) then
-    return fail('denied', 'DENIED: ' .. tc.name .. ' is not enabled in harness profile "' .. self:harness_profile() .. '".')
+    local group = Harness.TOOL_GROUPS[tc.name]
+    local hint = ''
+    if group == 'background' then
+      hint = ' Use run_command instead (increase timeout_ms if needed), or tell the user they can enable background process tools with /harness +background.'
+    elseif group then
+      hint = ' Use your currently available tools instead (the user can enable this group with /harness +' .. group .. ').'
+    end
+    return fail('denied', 'DENIED: ' .. tc.name .. ' is not enabled in harness profile "' .. self:harness_profile() .. '".' .. hint)
   end
   if not self:_lead_may_use(tool) then
     return fail('denied', 'DENIED: as the lead you do not edit files or run commands yourself (roles.lead_hands = false). '
