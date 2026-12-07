@@ -17,6 +17,7 @@ local M = {}
 ---@field updated_at integer
 ---@field model string?
 ---@field mode string?
+---@field harness_profile string? 'standard'|'minimal' override for this session
 ---@field messages table[]
 ---@field items table[]
 ---@field changes Coagent.Changes
@@ -57,6 +58,7 @@ function M.new(opts)
     updated_at = now,
     model = opts.model,
     mode = opts.mode,
+    harness_profile = opts.harness_profile,
     messages = {},
     items = {},
     changes = Changes.new(),
@@ -127,6 +129,7 @@ function Session:truncate(cp)
       self.compact_watermark = nil
     end
   end
+  require('coagent.agent.context_manager').prune(self)
   self.checkpoints = vim.tbl_filter(function(c)
     return c.id < cp.id
   end, self.checkpoints)
@@ -255,11 +258,17 @@ function Session:serialize(opts)
     updated_at = self.updated_at,
     model = self.model,
     mode = self.mode,
+    harness_profile = self.harness_profile,
     status = self.status,
     pause_reason = self.pause_reason,
     next_item = self.next_item,
     compact_watermark = self.compact_watermark,
     compact_summary = self.compact_summary and vim.tbl_extend('force', self.compact_summary, { content = clean(self.compact_summary.content) }) or nil,
+    context_ops = self.context_ops and vim.tbl_extend('force', self.context_ops, {
+      replacements = vim.tbl_map(function(r)
+        return vim.tbl_extend('force', r, { summary = clean(r.summary, 4000) })
+      end, self.context_ops.replacements or {}),
+    }) or nil,
     roles = self.roles,
     role_stats = self.role_stats,
     usage_totals = self.usage_totals,
@@ -295,7 +304,7 @@ end
 function M.deserialize(data)
   -- older versions could cut multi-byte titles in half
   local title = data.title and util.trim_partial(data.title) or nil
-  local s = M.new({ root = data.root, id = data.id, title = title, model = data.model, mode = data.mode })
+  local s = M.new({ root = data.root, id = data.id, title = title, model = data.model, mode = data.mode, harness_profile = data.harness_profile })
   s.created_at = data.created_at or s.created_at
   s.updated_at = data.updated_at or s.updated_at
   s.messages = data.messages or {}
@@ -305,6 +314,7 @@ function M.deserialize(data)
   s.next_item = data.next_item or #s.items
   s.compact_watermark = data.compact_watermark
   s.compact_summary = data.compact_summary
+  s.context_ops = data.context_ops
   s.roles = data.roles
   s.role_stats = data.role_stats
   s.usage_totals = data.usage_totals

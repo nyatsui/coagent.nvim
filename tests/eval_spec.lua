@@ -1,0 +1,59 @@
+-- Reproducible evaluation & comparison harness:
+-- verifies isolated execution across conditions Baseline..E and all 6 tasks,
+-- zero cross-condition state leakage, honest nil/n/a reporting for unmeasured
+-- API metrics, and valid JSON + Markdown report generation.
+local Eval = require('coagent.eval')
+local util = require('coagent.core.util')
+
+describe('evaluation harness', function()
+  it('runs all 6 conditions x 6 tasks in isolated workspaces and generates JSON + Markdown reports', function()
+    local out_dir = vim.fn.tempname()
+    local report = Eval.run({ mode = 'mock', out_dir = out_dir })
+
+    assert.are.equal('mock', report.mode)
+    assert.are.equal(6, #report.conditions)
+    assert.are.equal(36, #report.trials)
+
+    -- Every condition ran all 6 tasks cleanly with 0 errors
+    local by_id = {}
+    for _, c in ipairs(report.conditions) do
+      by_id[c.id] = c
+      assert.are.equal(6, c.total, c.id)
+      assert.are.equal(6, c.passed, c.id)
+      assert.are.equal(0, c.errors, c.id)
+    end
+
+    -- Minimal harness conditions (B, D, E) have dramatically smaller system prompts than Standard (Baseline, A, C)
+    assert.is_true(by_id.B.system_prompt_words < by_id.Baseline.system_prompt_words * 0.4)
+    assert.is_true(by_id.E.system_prompt_words < by_id.A.system_prompt_words * 0.4)
+
+    -- Repo intelligence conditions (A, E) reused capabilities in reuse_capability without unnecessary reimplementation
+    assert.are.equal(0, by_id.A.unnecessary_reimpl)
+    assert.are.equal(0, by_id.E.unnecessary_reimpl)
+    assert.is_true(by_id.Baseline.unnecessary_reimpl >= 1)
+
+    -- Self-managed context conditions (C, D, E) recorded real compactions & restores; auto conditions did not
+    assert.is_true(by_id.C.compactions >= 2)
+    assert.is_true(by_id.C.restores >= 1)
+    assert.is_true(by_id.D.compactions >= 2)
+    assert.is_true(by_id.E.compactions >= 2)
+    assert.are.equal(0, by_id.Baseline.restores)
+
+    -- Unreported backend breakdown tokens stay vim.NIL (JSON null, Markdown n/a) — never fabricated
+    assert.are.equal(vim.NIL, report.trials[1].cached_tokens)
+    assert.are.equal(vim.NIL, report.trials[1].input_tokens)
+
+    -- Reports written cleanly to disk
+    local json_raw = util.read_file(out_dir .. '/results.json')
+    local md_raw = util.read_file(out_dir .. '/report.md')
+    assert.is_truthy(json_raw)
+    assert.is_truthy(md_raw)
+    local decoded = vim.json.decode(json_raw)
+    assert.are.equal(36, #decoded.trials)
+    assert.is_truthy(md_raw:find('NOT real LLM benchmark quality', 1, true))
+    assert.is_truthy(md_raw:find('| E |', 1, true))
+    assert.is_truthy(md_raw:find('| n/a |', 1, true))
+
+    vim.fn.delete(out_dir, 'rf')
+  end)
+end)

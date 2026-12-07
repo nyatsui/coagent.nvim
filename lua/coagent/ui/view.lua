@@ -140,6 +140,9 @@ function View:attach(c)
   on('roles', function()
     self:refresh_bar()
   end)
+  on('harness', function()
+    self:refresh_bar()
+  end)
   on('plan', function()
     self:refresh_bar()
     self:input_statusline()
@@ -456,6 +459,9 @@ function View:bar()
     end
   end
   table.insert(segs, { 2, 1, mode_short })
+  if c.harness_profile and c:harness_profile() == 'minimal' then
+    table.insert(segs, { 2.5, 2, 'minimal' })
+  end
   local model_text = tostring(c:active_model())
   local resolved = c.session.resolved_model
   if resolved and resolved ~= '' and resolved ~= model_text then

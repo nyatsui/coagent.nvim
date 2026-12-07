@@ -65,13 +65,9 @@ I'll find the `add` implementation and its tests.
   traceback or a stall) with the metric trends and the best previous run at the same epoch, and the agent decides
   whether the run continues or stops — no fixed time limit. `/exp` shows a table with deltas vs the previous and the best run, `/exp compare` copies a
   Markdown comparison for a web chat, and the agent reads the log with the `experiments` tool. No requests are made
-- **Project ledger** — one Markdown record per project (overview, goals, status, methods, decisions, findings,
-  subtasks) that coagent keeps across sessions: `/ledger init` writes the overview with one request, `/ledger capture`
-  reads the chat, earlier sessions, the code, docs and notebooks and records how the experiments are done (data,
-  loading, preprocessing, training, evaluation, visualization), the decisions and what was learned; each finished task /
-  imported result / experiment updates it with one small request, local tasks get a compact digest, and
-  `ledger.bundle()` hands the whole picture to another chat. Your edits are never overwritten without a diff, and
-  `/ledger undo` reverts coagent's last write
+- **Project ledger & Repository Intelligence** — one Markdown record per project (`overview`, `goals`, `status`, `methods`, `capabilities`, `audit`, `decisions`, `findings`, `subtasks`) that coagent keeps across sessions: `/ledger init [--audit]` writes the overview (and optionally audits the repo), `/ledger audit [path]` runs a strictly read-only repository audit that builds `audit.md` and the intent-searchable **Capability Catalog** (`capabilities.md`), `/ledger search <query>` finds capabilities and decisions without external embeddings, `/ledger consolidate [path]` runs a plan-first refactoring workflow obeying your permissions, and `/ledger check [path]` locally checks capability integrity and incremental drift (git or non-git). Your edits are never overwritten without a diff, and `/ledger undo` reverts coagent's last write
+- **Minimal Harness profile (`/harness`)** — switchable `harness.profile = 'standard' | 'minimal'` (default `'standard'`). Inspired by Microsoft FreeHand, `minimal` shrinks the system prompt (~160 words vs ~1,070 words), uses a shell-centric toolset (`run_command` + opt-in `extra_tools`), disables automatic todo nudges, and appends a truthful per-turn resource meter to tool outputs while keeping the system prompt byte-identical for prompt caching. In `readonly` or `plan` mode, `run_command` is never exposed (safe fallback to minimal read-only tools)
+- **Self-managed Context (`context.management`)** — opt-in `'agent'` or `'hybrid'` modes (default `'auto'`) expose a structured `context` tool (`inspect`, `drop_outputs`, `replace`, `compact`, `restore`) operating on an overlay (`session.context_ops`) without mutating immutable `session.messages`. Every edit is atomically validated (protecting system prompt, original task, in-flight tool groups, tool-call pairing, and restore budget) with automatic rollback on invalid edits
 - **Loops (`/loop`)** — run a prompt or a slash command again and again: every interval (`/loop 30m check the training
   log`), or self-paced, the agent scheduling each next run (`loop_control`) until the goal is reached. Only when the
   agent is idle, at most `loop.max_iterations` times, within your token budgets
@@ -2307,6 +2303,12 @@ make test-file F=tests/controller_spec.lua
 ```
 
 ```bash
+make eval
+```
+
+`make eval` runs the reproducible 6-condition (`Baseline`, `A`–`E`) × 6-task evaluation harness in isolated temporary workspaces (`mock` mode by default, CI-safe; opt-in `EVAL_MODE=live` for CopilotChat).
+
+```bash
 nvim -l scripts/screenshot.lua 80 24
 ```
 
@@ -2315,6 +2317,7 @@ nvim -l scripts/screenshot.lua 80 24
 Design documents (in Japanese):
 
 - [docs/architecture.md](docs/architecture.md) — structure, events, state machine, safety model
+- [docs/extension-design.md](docs/extension-design.md) — design & evaluation of Repository Intelligence, Minimal Harness, and Self-managed Context
 - [docs/manual.md](docs/manual.md) — user manual
 - [docs/ml-workflow.md](docs/ml-workflow.md) — step-by-step guide for ML projects (existing repository / from data only)
 - [docs/compatibility.md](docs/compatibility.md) — compatibility with CopilotChat.nvim
@@ -2330,5 +2333,5 @@ The Vim help (`:help coagent`) is in English.
 
 ## Acknowledgments
 
-This plugin uses the authentication and API communication of [CopilotChat.nvim](https://github.com/CopilotC-Nvim/CopilotChat.nvim).
-Thanks to the CopilotChat.nvim maintainers and contributors.
+- This plugin uses the authentication and API communication of [CopilotChat.nvim](https://github.com/CopilotC-Nvim/CopilotChat.nvim). Thanks to the CopilotChat.nvim maintainers and contributors.
+- The **Minimal Harness** (`harness.profile = "minimal"`) and **Self-managed Context** (`context.management = "agent" | "hybrid"`) features were inspired by [Microsoft FreeHand](https://github.com/microsoft/FreeHand) (MIT License; *"Freehand: The Bitter Lesson Comes to Agent Harnesses"*, arXiv:2612.02442), implemented natively in Lua and adapted to `coagent.nvim`'s workspace, permission, approval, and immutable-history architecture.

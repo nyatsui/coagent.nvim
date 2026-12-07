@@ -172,6 +172,28 @@ function Controller:detach_terminal()
   return t ~= nil
 end
 
+---@return 'standard'|'minimal'
+function Controller:harness_profile()
+  return require('coagent.agent.harness').profile(self.config, self.session)
+end
+
+---@param profile 'standard'|'minimal'|nil nil = revert to config default
+---@return boolean ok, string? err
+function Controller:set_harness(profile)
+  local Harness = require('coagent.agent.harness')
+  if profile ~= nil and not Harness.valid(profile) then
+    return false, 'unknown harness profile "' .. tostring(profile) .. '" (standard | minimal | default)'
+  end
+  self.session.harness_profile = profile
+  if self.task then
+    self.task.system_prompt = nil
+    self.task.system_mode = nil
+  end
+  self.events:emit('harness', self:harness_profile())
+  self:save(true)
+  return true
+end
+
 ---@return string
 function Controller:state()
   return self.machine.current
@@ -2142,7 +2164,7 @@ function Controller:_loop(gen)
         return self:_finish(gen, S.COMPLETED, { reason = 'plan_ready' })
       end
       local note = results_note
-      if not note then
+      if not note and self:harness_profile() ~= 'minimal' then
         -- open items on the todo list: go on instead of ending with a report
         note = self:_todo_nudge()
       end
@@ -3028,12 +3050,14 @@ function Controller:_budget(model)
 end
 
 function Controller:_request(gen)
+  local Harness = require('coagent.agent.harness')
   local model = self:active_model()
   local mode = self.permissions:effective_mode()
   local planning = self.task.planning and true or false
-  local key = planning and 'plan' or mode
+  local profile = self:harness_profile()
+  local key = profile .. ':' .. (planning and 'plan' or mode)
   if not self.task.system_prompt or self.task.system_mode ~= key then
-    self.task.system_prompt = prompt.build({
+    local prompt_opts = {
       root = self.ws.root,
       mode = mode,
       plan = planning,
@@ -3044,8 +3068,9 @@ function Controller:_request(gen)
       lead = self:roles().lead and not self.task.strong and not self.task.model_override,
       lead_hands = self:roles().lead_hands,
       lead_roles = self:roles(),
-      todo = not planning and require('coagent.agent.todo').enabled(self.config),
-    })
+      todo = not planning and profile ~= 'minimal' and require('coagent.agent.todo').enabled(self.config),
+    }
+    self.task.system_prompt = profile == 'minimal' and prompt.build_minimal(prompt_opts) or prompt.build(prompt_opts)
     self.task.system_mode = key
   end
   local system_prompt = self.task.system_prompt
@@ -3083,6 +3108,15 @@ function Controller:_request(gen)
       return false
     end
     local tool = self.registry:get(t.name)
+    if tool and not Harness.allows_tool(t.name, tool.kind, mode, self.config, {
+      session = self.session,
+      planning = planning,
+      lead = roles.lead,
+      explorer = roles.explorer,
+      loop = self.loop and self.loop:active() or false,
+    }) then
+      return false
+    end
     if tool and not self:_lead_may_use(tool) then
       return false
     end
@@ -3101,27 +3135,30 @@ function Controller:_request(gen)
     return { cancelled = true }
   end
   local cfg_ctx = self.config.context or {}
+  local ContextManager = require('coagent.agent.context_manager')
+  local ctx_mgmt = ContextManager.mode(self.config)
   local archiver = self:_archiver()
   local function compact(lossless)
-    return context.compact(context.with_summary(self.session.messages, self.session.compact_summary), budget, {
+    local projected = ContextManager.project(self.session.messages, self.session.compact_summary, self.session.context_ops)
+    return context.compact(projected, budget, {
       system_prompt = system_prompt,
-      watermark = self.session.compact_watermark,
+      watermark = ctx_mgmt == 'agent' and 0 or self.session.compact_watermark,
       archive = archiver,
       lossless = lossless,
     })
   end
   local t = self.task
   -- a safety cap per task; each summary needs enough new turns (_auto_summary)
-  local can_summarize = cfg_ctx.auto_summary ~= false and (t.auto_summaries or 0) < 10
+  local can_summarize = ctx_mgmt ~= 'agent' and cfg_ctx.auto_summary ~= false and (t.auto_summaries or 0) < 10
   local messages, cinfo = compact(can_summarize)
   -- context.auto_compact_tokens: at a task's first request (between tasks,
   -- where the cache is the least likely to be warm), summarize a session that
   -- grew past it - to save tokens, long before the context budget forces it
-  local size_limit = tonumber(cfg_ctx.auto_compact_tokens)
+  local size_limit = ctx_mgmt ~= 'agent' and tonumber(cfg_ctx.auto_compact_tokens) or nil
   local first = not t.size_checked
   t.size_checked = true
   local summarize_for
-  if cinfo.over then
+  if cinfo.over and can_summarize then
     -- shortening old outputs is not enough: summarize older turns instead of
     -- truncating or dropping them
     summarize_for = 'The conversation is near the context budget'
@@ -3136,8 +3173,13 @@ function Controller:_request(gen)
       return { cancelled = true }
     end
     messages, cinfo = compact(false)
+  elseif cinfo.over then
+    -- Hard-budget safety net in 'agent' mode: never send an unbounded request
+    messages, cinfo = compact(false)
   end
-  self:_set_watermark(cinfo.watermark)
+  if ctx_mgmt ~= 'agent' then
+    self:_set_watermark(cinfo.watermark)
+  end
   if self:_lead_without_images() then
     messages = require('coagent.agent.images').as_names(messages, Controller.LEAD_IMAGE_NOTE)
   end
@@ -3208,6 +3250,9 @@ function Controller:_request(gen)
     flush()
 
     if res and not res.cancelled then
+      if ContextManager.enabled(self.config) then
+        ContextManager.ensure(self.session).last_sent_count = #self.session.messages
+      end
       self:_record_role('builder', model, res)
       -- keep this prefix in the prompt cache while the task waits
       require('coagent.agent.keepalive').arm(self, {
@@ -3230,6 +3275,9 @@ function Controller:_request(gen)
       self.task.last_item = item -- becomes the plan item when a planning task ends
       if res.usage then
         res.usage.requested_model = model
+        if self.task then
+          self.task.last_request_usage = res.usage
+        end
         if item then
           item.usage = res.usage
           self:_update(item)
@@ -3361,6 +3409,7 @@ function Controller:_tool_ctx(item, gen)
     archive = function()
       return self:archive()
     end,
+    ctrl = self,
     changes = self.session.changes,
     source = self.source,
     item = item,
@@ -3486,6 +3535,16 @@ function Controller:_execute(gen, tc)
   item.kind = tool.kind
   if not self.permissions:offers(tool.kind) then
     return fail('denied', 'DENIED: ' .. tc.name .. ' is not available in ' .. self.permissions:effective_mode() .. ' mode.')
+  end
+  local Harness = require('coagent.agent.harness')
+  if not Harness.allows_tool(tool.name, tool.kind, self.permissions:effective_mode(), self.config, {
+    session = self.session,
+    planning = self.task and self.task.planning or false,
+    lead = self:roles().lead,
+    explorer = self:roles().explorer,
+    loop = self.loop and self.loop:active() or false,
+  }) then
+    return fail('denied', 'DENIED: ' .. tc.name .. ' is not enabled in harness profile "' .. self:harness_profile() .. '".')
   end
   if not self:_lead_may_use(tool) then
     return fail('denied', 'DENIED: as the lead you do not edit files or run commands yourself (roles.lead_hands = false). '
@@ -3880,6 +3939,26 @@ function Controller:_execute(gen, tc)
     local ok_n, notes = pcall(require('coagent.agent.notes').for_path, self, touched)
     if ok_n and notes ~= '' then
       content = content .. notes
+    end
+  end
+  local meter = require('coagent.agent.harness').meter(self)
+  if meter then
+    content = (content ~= '' and content or '(no output)') .. meter
+  end
+  -- Hybrid context management: emit at most one concise advisory hint per task
+  -- when active context exceeds agent_hint_ratio of budget.
+  local ContextManager = require('coagent.agent.context_manager')
+  if ContextManager.mode(self.config) == 'hybrid' and self.task and not self.task.context_hint_shown and tool.name ~= 'context' then
+    local ctx_info = self.session.context
+    local ratio = tonumber((self.config.context or {}).agent_hint_ratio) or 0.65
+    if ctx_info and tonumber(ctx_info.budget) and ctx_info.budget > 0 then
+      local cur = tonumber(ctx_info.reported) or tonumber(ctx_info.estimate) or 0
+      if cur >= ctx_info.budget * ratio then
+        self.task.context_hint_shown = true
+        content = (content ~= '' and content or '(no output)')
+          .. string.format('\n[context hint: active context is at ~%d%% of budget (%d/%d tokens); use context(action="inspect"|"drop_outputs"|"replace") to trim stale turns if needed]',
+            math.floor(cur / ctx_info.budget * 100 + 0.5), cur, ctx_info.budget)
+      end
     end
   end
   return { content = content ~= '' and content or '(no output)', item = item, wait = res.ok and res.wait_external or nil, stop = res.stop }

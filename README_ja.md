@@ -58,12 +58,9 @@ I'll find the `add` implementation and its tests.
   過去のベストとの比較を返します。続けるか止めるかはエージェントが判断（固定の時間制限なし）。`/exp` で前回・ベストとの差分つきの表、
   `/exp compare` で Web チャットに貼る Markdown の比較をコピー。エージェントは `experiments` ツールで読める。
   リクエストは使わない
-- **プロジェクト台帳（ledger）** — プロジェクトごとに 1 つの Markdown の記録（概要・目標・状況・実験手法・決定・知見・
-  サブタスク）を coagent がセッションをまたいで保ちます。`/ledger init` で概要を 1 リクエストで作成。`/ledger capture` は
-  チャット・過去のセッション・コード・ドキュメント・ノートブックを読み、実験のやり方（データ・読み込み・前処理・学習・
-  評価・可視化）、決めたこと、分かったことを記録します。タスク完了・外部結果の取り込み・実験のたびに小さな 1 リクエストで
-  更新。ローカルのタスクには要約（digest）を渡し、`ledger.bundle()` で全体像を他のチャットへ渡せます。あなたが編集した
-  部分は差分を見せずに上書きせず、coagent の直前の書き込みは `/ledger undo` で戻せます
+- **プロジェクト台帳 & Repository Intelligence（`/ledger`）** — プロジェクトごとの Markdown 記録（`overview`, `goals`, `status`, `methods`, `capabilities`, `audit`, `decisions`, `findings`, `subtasks`）をセッション横断で保持します。`/ledger init [--audit]` に加え、ソースコードを変更しない読み取り専用の `/ledger audit [path]`（`audit.md` と目的検索できる機能カタログ `capabilities.md` を作成）、外部 Embedding 不要で日英の自然言語検索ができる `/ledger search <query>`、計画提示・承認ルール遵守の `/ledger consolidate [path]`、git / 非 git の両方で動くローカル整合性チェック `/ledger check [path]` を提供します。ユーザー編集箇所は差分確認（`/ledger review`）なしに上書きされず、`/ledger undo` で戻せます
+- **軽量ハーネスプロファイル（`/harness`）** — `harness.profile = 'standard' | 'minimal'`（既定 `'standard'`）を切替可能。Microsoft FreeHand に着想を得て、`minimal` ではシステムプロンプトを大幅に軽量化（約 160 語 vs 約 1,070 語）し、`run_command` 中心の最小ツール構成＋任意 `extra_tools`・ツール出力末尾への 1 行リソースメータ付与（プロンプトキャッシュを壊さない設計）を行います。`readonly` / `plan` モードでは `run_command` を一切露出せず安全な読み取り専用ツール集合へフォールバックします
+- **コンテキスト自己管理（`context.management`）** — オプトインの `'agent'` / `'hybrid'` モード（既定 `'auto'`）で `context` ツール（`inspect` / `drop_outputs` / `replace` / `compact` / `restore`）を提供。不変のセッション履歴（`session.messages`）と送信対象（Active Context）を分離し、システムプロンプト・元のタスク指示・進行中ツール呼び出し群・ツールペア整合性・復元時予算を原子的に検証し、不正操作はロールバックします
 - **繰り返し実行（`/loop`）** — プロンプトやスラッシュコマンドを繰り返し実行します。間隔を指定する（`/loop 30m 学習ログを
   確認して`）か、間隔なしでエージェントが次の実行時期を決めて（`loop_control`）目的を達するまで続けます。エージェントが
   空いているときだけ、最大 `loop.max_iterations` 回、トークン予算の範囲で動きます
@@ -2202,12 +2199,19 @@ make test-file F=tests/controller_spec.lua
 ```
 
 ```bash
+make eval
+```
+
+`make eval` は `Baseline` と条件 `A`〜`E` の 6 条件 × 6 タスクを分離された一時ワークスペースで比較実行します（既定はネットワーク不要の `mock` モード。実 LLM 比較は `EVAL_MODE=live` で明示オプトイン）。
+
+```bash
 nvim -l scripts/screenshot.lua 80 24
 ```
 
 `scripts/screenshot.lua` はデモを子 Neovim で動かし、UI プロトコル経由で実際の画面をテキストとして出力します。
 
 - [docs/architecture.md](docs/architecture.md) — 構成・イベント・状態機械・安全性モデル
+- [docs/extension-design.md](docs/extension-design.md) — Repository Intelligence / Minimal Harness / Self-managed Context 設計・評価ドキュメント
 - [docs/manual.md](docs/manual.md) — 操作マニュアル
 - [docs/ml-workflow.md](docs/ml-workflow.md) — 機械学習プロジェクトでの使い方（既存リポジトリへの適用 / データからの新規実装）
 - [docs/compatibility.md](docs/compatibility.md) — CopilotChat.nvim との互換性
@@ -2221,4 +2225,5 @@ nvim -l scripts/screenshot.lua 80 24
 
 ## Acknowledgments
 
-本プラグインは [CopilotChat.nvim](https://github.com/CopilotC-Nvim/CopilotChat.nvim) の認証・API 通信を利用しています。CopilotChat.nvim の開発者およびコントリビューターの皆様に感謝いたします。
+- 本プラグインは [CopilotChat.nvim](https://github.com/CopilotC-Nvim/CopilotChat.nvim) の認証・API 通信を利用しています。CopilotChat.nvim の開発者およびコントリビューターの皆様に感謝いたします。
+- **Minimal Harness**（`harness.profile = "minimal"`）および **Self-managed Context**（`context.management = "agent" | "hybrid"`）の設計思想は [Microsoft FreeHand](https://github.com/microsoft/FreeHand)（MIT License、論文 *"Freehand: The Bitter Lesson Comes to Agent Harnesses"*, arXiv:2612.02442）から着想を得て、`coagent.nvim` のワークスペース保護・権限/承認モデル・不変履歴アーキテクチャに合わせて Lua で独自実装したものです。

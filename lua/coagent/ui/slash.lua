@@ -126,8 +126,8 @@ M.COMMANDS = {
   },
   {
     name = 'ledger',
-    args = '[init|refresh|note|decision|update|review|log|open|bundle|info ...]',
-    desc = 'Project ledger: open the files; init / refresh the overview, notes, review your edits',
+    args = '[init|audit|search|consolidate|check|refresh|note|decision|update|review|log|open|bundle|info ...]',
+    desc = 'Project ledger & repository intelligence: open, init [--audit], audit, search, consolidate, check, refresh, notes',
     complete = function()
       return require('coagent').LEDGER_ARGS
     end,
@@ -196,6 +196,15 @@ M.COMMANDS = {
     complete = { 'supervised', 'readonly', 'auto', 'judge' },
     run = function(arg)
       app().set_mode(arg)
+    end,
+  },
+  {
+    name = 'harness',
+    args = '[standard|minimal|default]',
+    desc = 'Harness profile for this session: standard (full tools) | minimal (compact prompt, shell-centric) | default',
+    complete = { 'standard', 'minimal', 'default' },
+    run = function(arg)
+      return app().set_harness(arg)
     end,
   },
   {

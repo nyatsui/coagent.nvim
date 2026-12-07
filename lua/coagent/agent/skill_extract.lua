@@ -93,7 +93,7 @@ function M.extract(ctrl, opts, cb)
   local parts = {}
   local l = ctrl.ledger
   if l and l:enabled() and l:exists() then
-    table.insert(parts, '<project_ledger>\n' .. l:bundle({ include = { 'goals', 'methods', 'decisions', 'findings' }, recent = 20, experiments = false, max_bytes = 40 * 1024 }) .. '\n</project_ledger>')
+    table.insert(parts, '<project_ledger>\n' .. l:bundle({ include = { 'goals', 'methods', 'capabilities', 'audit', 'decisions', 'findings' }, recent = 20, experiments = false, max_bytes = 40 * 1024 }) .. '\n</project_ledger>')
     local exp = l:experiments_summary(10)
     if exp then
       table.insert(parts, '<experiment_log>\n' .. exp .. '\n</experiment_log>')

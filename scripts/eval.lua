@@ -1,0 +1,59 @@
+-- Headless reproducible evaluation runner for coagent.nvim.
+-- Usage:
+--   make eval                          # deterministic mock mode (default, CI-safe)
+--   EVAL_OUT_DIR=/tmp/out make eval    # write results.json and report.md
+--   EVAL_CONDITIONS=Baseline,E make eval
+--   EVAL_TASKS=reuse_capability,context_restore make eval
+--   EVAL_MODE=live make eval           # opt-in live CopilotChat evaluation (not CI)
+local root = vim.fn.getcwd()
+vim.opt.runtimepath:append(root)
+vim.opt.swapfile = false
+vim.opt.shadafile = 'NONE'
+
+for _, name in ipairs({ 'plenary.nvim', 'CopilotChat.nvim' }) do
+  local path = root .. '/.dependencies/' .. name
+  if vim.fn.isdirectory(path) == 1 then
+    vim.opt.runtimepath:append(path)
+  end
+end
+
+local state = vim.fn.tempname()
+vim.fn.mkdir(state, 'p')
+vim.env.XDG_STATE_HOME = state
+vim.env.XDG_DATA_HOME = state
+
+local function split_env(name)
+  local v = vim.env[name]
+  if not v or vim.trim(v) == '' then
+    return nil
+  end
+  local out = {}
+  for part in v:gmatch('[^,]+') do
+    part = vim.trim(part)
+    if part ~= '' then
+      table.insert(out, part)
+    end
+  end
+  return #out > 0 and out or nil
+end
+
+local Eval = require('coagent.eval')
+local mode = vim.env.EVAL_MODE == 'live' and 'live' or 'mock'
+local out_dir = vim.env.EVAL_OUT_DIR
+if not out_dir or vim.trim(out_dir) == '' then
+  out_dir = nil
+end
+
+local report = Eval.run({
+  mode = mode,
+  conditions = split_env('EVAL_CONDITIONS'),
+  tasks = split_env('EVAL_TASKS'),
+  out_dir = out_dir,
+  model = vim.env.EVAL_MODEL,
+})
+
+io.stdout:write(Eval.format_markdown(report))
+if out_dir then
+  io.stdout:write(string.format('\nWrote %s/results.json and %s/report.md\n', out_dir, out_dir))
+end
+vim.cmd('qall!')

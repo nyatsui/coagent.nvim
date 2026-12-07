@@ -31,6 +31,7 @@ local builtin = {
   require('coagent.agent.loop').tool,
   require('coagent.agent.todo').tool,
   require('coagent.agent.archive').tool,
+  require('coagent.agent.context_manager').tool,
   lsp.lsp_definition,
   lsp.lsp_references,
   lsp.lsp_symbols,

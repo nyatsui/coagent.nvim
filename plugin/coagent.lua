@@ -100,7 +100,7 @@ cmd('CoagentLedger', function(a)
   agent().ledger(a.args)
 end, {
   nargs = '*',
-  desc = 'Project ledger: open, init, refresh[!], capture, note, decision, finding, update, review, undo, log, open <file>, bundle, info',
+  desc = 'Project ledger: open, init [--audit], audit, search, consolidate, check, refresh[!], capture, note, decision, finding, update, review, undo, log, bundle, info',
   complete = function(_, line)
     if line:match('^%S+%s+%S+%s') then
       if line:match('^%S+%s+open%s+%S*$') then
@@ -195,6 +195,15 @@ end, {
   nargs = '?',
   complete = function()
     return { 'supervised', 'readonly', 'auto', 'judge' }
+  end,
+})
+cmd('CoagentHarness', function(a)
+  agent().set_harness(a.args)
+end, {
+  nargs = '?',
+  desc = 'Harness profile for this session: standard | minimal | default',
+  complete = function()
+    return { 'standard', 'minimal', 'default' }
   end,
 })
 cmd('CoagentJudge', function(a)

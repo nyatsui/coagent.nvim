@@ -1,4 +1,4 @@
-.PHONY: test test-file deps clean
+.PHONY: test test-file eval deps clean
 
 NVIM ?= nvim
 
@@ -9,6 +9,10 @@ test: deps
 # Run a single spec or directory: make test-file F=tests/controller_spec.lua
 test-file: deps
 	TEST_PATH=$(F) $(NVIM) --headless --clean -u scripts/test.lua
+
+# Run the reproducible comparison evaluation matrix (default: mock mode, no network).
+eval: deps
+	$(NVIM) --headless --clean -u scripts/eval.lua
 
 deps:
 	@test -d .dependencies/plenary.nvim || git clone --depth=1 https://github.com/nvim-lua/plenary.nvim .dependencies/plenary.nvim

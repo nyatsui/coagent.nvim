@@ -664,3 +664,53 @@ ssh で GPU サーバーに入り、conda / venv を有効化し、手元と共�
 | `the terminal is busy` | アタッチしたターミナルで前のコマンドが入力待ち・実行中、またはあなたが入力中。ターミナルで終わらせる（答える / Ctrl-C）と次から送れる |
 | ターミナルの出力が `(output truncated...)` | 出力が `terminal.scrollback`（既定 100000 行）を超えた。長い出力はファイルに書かせるか `start_process` を使う |
 | 通知（ベル）が来ない | tmux なら `set -g focus-events on`（フォーカス判定）と `monitor-bell on`。または `notify.only_when_unfocused = false` |
+
+## 11. Repository Intelligence・Minimal Harness・Self-managed Context
+
+長時間の開発・研究タスクで既存機能の再利用性と実行効率を高めるための 3 つの拡張機能です。いずれも既定で後方互換を保ち、独立して有効化・無効化できます。詳細は [docs/extension-design.md](extension-design.md) を参照してください。
+
+### 11.1 Ledger Repository Intelligence
+
+既存のプロジェクト台帳に `capabilities.md`（目的ベースの再利用機能カタログ）と `audit.md`（読み取り専用監査レポート）を追加します。
+
+| コマンド | 動作 |
+|---|---|
+| `/ledger init --audit [path]` | `overview.md` 生成後に続けて読み取り専用監査を実行 |
+| `/ledger audit [path]` | 対象範囲を 1 リクエストで読み取り専用監査し、`audit.md` と `capabilities.md` を更新（ソースコードは一切変更しない） |
+| `/ledger search <query>` | 外部 Embedding 不要で日英の意図・キーワード検索を実行（エージェント自身も `ledger(action="search", query=...)` を利用可能） |
+| `/ledger consolidate [path]` | `audit.md` / `capabilities.md` を根拠に計画フェーズ（`plan = true`）から統合リファクタリングを開始（権限・承認設定を遵守） |
+| `/ledger check [path]` | リクエスト 0 でローカル整合性チェックを実行（Capability のファイル/シンボル実在、`overview.md` 鮮度、git 差分または非 git 指紋による増分変化、未登録モジュール、重複ヒント） |
+
+- **Ledger と Skills の役割分担**:
+  - **Ledger (`capabilities.md`, `methods.md`, `decisions.md`, `findings.md`, `audit.md`)**: プロジェクト固有の知識・既存機能カタログ・設計判断・実験規約。
+  - **Skills (`SKILL.md`)**: 繰り返し使う手順・コマンド・確認ステップを抽象化した再利用手順書。`/skills extract` は `capabilities.md` と `audit.md` も参照して手順を抽出します。
+- 無効化: `ledger = { repo_intelligence = { enabled = false } }`
+
+### 11.2 Minimal Harness プロファイル
+
+| コマンド | 動作 |
+|---|---|
+| `/harness` / `:CoagentHarness` | 現在のプロファイルと `standard` vs `minimal` のシステムプロンプトサイズ比較を表示 |
+| `/harness minimal` | セッションのハーネスを軽量プロファイルへ切替（winbar に `minimal` 表示、`/new` で引き継ぎ、`/new default` で既定へ戻す） |
+| `/harness standard` / `default` | 標準プロファイル / 設定既定へ戻す |
+
+- `minimal` では約 160 語の簡潔なシステムプロンプトと `run_command` 中心の最小ツール構成（＋ `harness.minimal.extra_tools`）を使い、ツール出力末尾に 1 行の `[meter: ...]` を付与します（システムプロンプト自体は不変のままのためプロンプトキャッシュに優しい）。
+- **安全性**: `readonly` / `plan` モードでは `run_command` は一切提供・実行されず、最小の読み取り専用ツール（`read_file`, `list_dir`, `glob`, `search`＋読み取り系 `extra_tools`）へ安全にフォールバックします。承認・権限・`judge` 固定ルールはすべて維持されます。
+
+### 11.3 Self-managed Context（モデルによるコンテキスト自己管理）
+
+`context.management` でモードを選択します（既定 `'auto'` で既存挙動と完全互換）。
+
+- `'auto'`（既定）: 既存の自動圧縮（出力省略＋自動要約）のみ。`context` ツールは非公開。
+- `'agent'`: `context` ツール（`inspect`, `drop_outputs`, `replace`, `compact`, `restore`）を公開し、モデル自身が Active Context を管理。予防的な自動要約（`auto_compact_tokens` 等）は無効化され、ハード上限超過時のみ安全なフォールバックを実行。
+- `'hybrid'`: `context` ツールを公開しつつ、予算の `context.agent_hint_ratio`（既定 0.65）超過時に 1 度だけ軽量ヒントを出し、自動要約も安全網として維持。
+- **不変性と保護**: `session.messages`（セッション履歴）は一切書き換えず、`session.context_ops` オーバーレイのみを更新します。システムプロンプト、最初のユーザー指示（`m1`）、進行中ツール呼び出し群、権限・承認状態は保護され、ツール呼び出しペアを分断する編集や予算超過の復元は原子的に拒否・ロールバックされます。
+
+### 11.4 再現可能な比較評価
+
+```bash
+make eval                                         # 決定論的モック検証（CI 安全）
+EVAL_OUT_DIR=/tmp/coagent-eval make eval          # results.json / report.md を出力
+EVAL_MODE=live EVAL_CONDITIONS=Baseline,E make eval # 実 CopilotChat バックエンド（オプトイン）
+```
+

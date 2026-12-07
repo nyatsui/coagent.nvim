@@ -1637,8 +1637,8 @@ end
 -- Project ledger (/ledger)
 ------------------------------------------------------------------------------
 
-M.LEDGER_USAGE = '/ledger [init | refresh[!] | capture [chat|sessions|code|docs|all] [paths] | note <text> | decision <title> [-- reason [-- alternatives]] | finding <title> [-- evidence] | update | review | undo | log [decisions|findings|subtasks] | open <file> | bundle | info]'
-M.LEDGER_ARGS = { 'init', 'refresh', 'capture', 'note', 'decision', 'finding', 'update', 'review', 'undo', 'log', 'open', 'bundle', 'info' }
+M.LEDGER_USAGE = '/ledger [init [--audit [path]] | audit [path] | search <query> | consolidate [path] | check [path] | refresh[!] | capture [chat|sessions|code|docs|all] [paths] | note <text> | decision <title> [-- reason [-- alternatives]] | finding <title> [-- evidence] | update | review | undo | log [decisions|findings|subtasks] | open <file> | bundle | info]'
+M.LEDGER_ARGS = { 'init', 'audit', 'search', 'consolidate', 'check', 'refresh', 'capture', 'note', 'decision', 'finding', 'update', 'review', 'undo', 'log', 'open', 'bundle', 'info' }
 
 --- Conversations for /ledger capture: this session, and the newest saved
 --- sessions of the project (ledger.capture_sessions of them).
@@ -1703,11 +1703,57 @@ local function ledger_cmd(arg)
     end
     return true, ui.open(l, name)
   elseif verb == 'init' then
-    local ok, err = l:init()
+    local with_audit, audit_path = false, nil
+    if rest ~= '' then
+      local flag, after = rest:match('^(%S+)%s*(.-)$')
+      if flag == '--audit' or flag == 'audit' then
+        with_audit = true
+        audit_path = after ~= '' and after or nil
+      end
+    end
+    local ok, err = l:init({ audit = with_audit, path = audit_path })
     if not ok then
       notice('error', '/ledger init: ' .. tostring(err))
     end
     return ok
+  elseif verb == 'audit' then
+    local ok, err = l:audit({ path = rest ~= '' and rest or nil })
+    if not ok then
+      notice('error', '/ledger audit: ' .. tostring(err))
+    end
+    return ok
+  elseif verb == 'search' then
+    local ri = require('coagent.agent.repo_intel')
+    if not ri.enabled(l) then
+      notice('warn', '/ledger search: repository intelligence is disabled (ledger.repo_intelligence.enabled = false).')
+      return false
+    end
+    if rest == '' then
+      notice('error', '/ledger search: query is required (/ledger search <query>)')
+      return false
+    end
+    if not l:exists() then
+      notice('warn', '/ledger search: no ledger for this project yet (/ledger init or /ledger audit).')
+      return true, {}
+    end
+    local hits = l:search(rest, { limit = 15 })
+    notice('info', ri.format_search(rest, hits))
+    return true, hits
+  elseif verb == 'consolidate' then
+    local ri = require('coagent.agent.repo_intel')
+    local ok, err = ri.consolidate(c, rest ~= '' and rest or nil)
+    if not ok then
+      notice('error', '/ledger consolidate: ' .. tostring(err))
+    end
+    return ok
+  elseif verb == 'check' then
+    local report, err = l:check({ path = rest ~= '' and rest or nil })
+    if not report then
+      notice('error', '/ledger check: ' .. tostring(err))
+      return false
+    end
+    notice(report.ok and 'info' or 'warn', table.concat(report.summary_lines, '\n'))
+    return true, report
   elseif verb == 'refresh' or verb == 'refresh!' then
     local ok, err = l:refresh({ force = verb == 'refresh!' or rest == 'force' or rest == '!' })
     if not ok then
@@ -2103,6 +2149,7 @@ function M._carry(c)
     model = c.session.model,
     roles = roles and next(roles) and vim.deepcopy(roles) or nil,
     mode = c.permissions.mode,
+    harness_profile = c.session.harness_profile,
     root = c.ws.root,
     auto_enabled = c.permissions.auto_enabled,
     judge_enabled = c.permissions.judge_enabled,
@@ -2157,6 +2204,10 @@ function M._apply_carry(n, keep)
       n:notice('warn', string.format('Permission mode %s is not enabled for %s; this session uses %s (:CoagentMode).', keep.mode, n.ws.root, perms.mode))
     end
     n.session.mode = perms.mode
+  end
+  if keep.harness_profile and keep.harness_profile ~= ((cfg.harness or {}).profile or 'standard') then
+    n:set_harness(keep.harness_profile)
+    table.insert(kept, 'harness ' .. keep.harness_profile)
   end
   if #kept == 0 then
     return nil
@@ -2455,6 +2506,39 @@ function M._model_label(m, current, opts)
     label = label .. '  (legacy ' .. mult .. ')'
   end
   return label
+end
+
+--- `/harness [standard|minimal|default]`: view or switch the harness profile
+--- for this session (standard = full toolset; minimal = compact prompt and
+--- shell-centric toolset, read-only safe in readonly/plan mode).
+---@param arg string?
+---@return boolean ok
+function M.set_harness(arg)
+  local c = M.controller()
+  local Prompt = require('coagent.agent.prompt')
+  arg = vim.trim(tostring(arg or '')):lower()
+  if arg == '' then
+    local cur = c:harness_profile()
+    local def = (c.config.harness or {}).profile or 'standard'
+    local mode = c.permissions:effective_mode()
+    local std_m = Prompt.measure(Prompt.build({ root = c.ws.root, mode = mode, instruction_files = {} }))
+    local min_m = Prompt.measure(Prompt.build_minimal({ root = c.ws.root, mode = mode, instruction_files = {} }))
+    c:notice('info', string.format(
+      'Harness profile: %s (config default: %s).\nPrompt size (without project notes/skills): standard = %d words (~%d tokens), minimal = %d words (~%d tokens).\nUsage: /harness standard | minimal | default',
+      cur, def, std_m.words, std_m.est_tokens, min_m.words, min_m.est_tokens
+    ))
+    return true
+  end
+  local target = arg == 'default' and nil or arg
+  local ok, err = c:set_harness(target)
+  if not ok then
+    c:notice('error', '/harness: ' .. tostring(err))
+    return false
+  end
+  local active = c:harness_profile()
+  c:notice('info', string.format('Harness profile set to %s for this session%s.',
+    active, arg == 'default' and ' (reverted to config default)' or ''))
+  return true
 end
 
 --- Choose the model roles preset for this session.

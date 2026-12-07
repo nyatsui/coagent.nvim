@@ -167,6 +167,20 @@ local defaults = {
   --          enabled explicitly with `:CoagentMode judge`).
   mode = 'supervised',
 
+  -- Harness profile: 'standard' (default, full toolset and workflow prompt)
+  -- or 'minimal' (FreeHand-inspired lightweight prompt, shell-centric toolset,
+  -- model-driven execution, per-turn meter). `/harness [standard|minimal|default]`.
+  -- Safety: in readonly/plan mode, minimal never exposes run_command (falls back
+  -- to read_file, list_dir, glob, search + read-only extra_tools).
+  harness = {
+    profile = 'standard',
+    minimal = {
+      extra_tools = { 'ledger', 'use_skill', 'context', 'recall_output' },
+      background = false, -- true: also expose start_process/read_process_output/wait_process/stop_process/list_processes
+      meter = true, -- append a compact 1-line resource meter to tool outputs
+    },
+  },
+
   -- Plan phase (/plan <task>, :CoagentPlan): the agent first investigates with
   -- read/search tools only and writes a plan (steps, files, verification,
   -- risks) that you approve, revise or discard before anything changes.
@@ -191,6 +205,15 @@ local defaults = {
   },
 
   context = {
+    -- Context management mode:
+    --   'auto'   (default): coagent manages compaction automatically (100% backward compatible).
+    --   'agent': expose the `context` tool (inspect / drop_outputs / replace / compact / restore)
+    --            so the model manages its own active context; automatic proactive summarization
+    --            is off (a hard-budget safety net remains).
+    --   'hybrid': expose the `context` tool with an advisory hint at `agent_hint_ratio` of budget,
+    --             while keeping auto-compaction as a safety net.
+    management = 'auto',
+    agent_hint_ratio = 0.65,
     -- Tool outputs cut at limits.max_tool_output_bytes, or shortened when the
     -- conversation nears the context budget, are saved in full (redacted) in
     -- stdpath('state')/coagent/outputs/<project>/<session>/ (0600); the
@@ -745,6 +768,14 @@ local defaults = {
     init_max_bytes = 160 * 1024, -- core file text sent by /ledger init (quality first)
     max_file_bytes = 24 * 1024, -- per file
     tree_max_entries = 300, -- lines of the directory tree
+    -- Repository Intelligence: read-only /ledger audit, capabilities.md catalog,
+    -- /ledger search, /ledger consolidate (plan-first), and local /ledger check.
+    repo_intelligence = {
+      enabled = true,
+      digest_capabilities = 10, -- max capability entries in the task digest
+      digest_capability_bytes = 2000, -- byte cap for capabilities in the digest
+      audit_max_bytes = 180 * 1024, -- source bytes sent by /ledger audit (1 request)
+    },
   },
 
   -- The agent's step list (todo tool, like Claude Code's todo list): for a
