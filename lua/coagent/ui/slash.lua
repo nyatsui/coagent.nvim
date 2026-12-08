@@ -94,6 +94,15 @@ M.COMMANDS = {
     end,
   },
   {
+    name = 'learn',
+    args = '[sessions] [focus]',
+    desc = 'Distill durable lessons from this session (or recent sessions) into AGENTS.override.md/AGENTS.md, skills, ledger, or rules (1 request, reviewed before saving)',
+    complete = { 'sessions' },
+    run = function(arg)
+      return app().learn(arg)
+    end,
+  },
+  {
     name = 'skills',
     args = '[enable|disable <name>|reload|extract [user|repo] [focus]]',
     desc = 'List Agent Skills (user / repo); enable or disable one; extract drafts from how you work (1 request)',

@@ -1243,6 +1243,48 @@ function M.rules(arg)
   c:notice('info', table.concat(lines, '\n'))
 end
 
+--- `/learn [sessions] [focus]`: distill durable lessons from the conversation
+--- and review/apply them to AGENTS.override.md / AGENTS.md, SKILL.md, ledger,
+--- or /rules / judge.instructions / auto.deletable_globs.
+---@param arg string?
+---@return boolean?
+function M.learn(arg)
+  local c = M.controller()
+  if c:busy() then
+    c:notice('warn', '/learn: wait for the running task to finish first.')
+    return false
+  end
+  arg = vim.trim(tostring(arg or ''))
+  local include_sessions = false
+  local focus = arg
+  local first, rest = arg:match('^(%S+)%s*(.-)$')
+  if first == 'sessions' or first == '--sessions' then
+    include_sessions = true
+    focus = rest
+  end
+  local chat, earlier = M._capture_transcripts(c)
+  local sessions_text = (include_sessions or not chat or vim.trim(chat) == '') and earlier or nil
+  local Learn = require('coagent.agent.learn')
+  local LearnUI = require('coagent.ui.learn')
+  local SkillExtract = require('coagent.agent.skill_extract')
+  Learn.extract(c, { chat = chat, sessions = sessions_text, focus = focus }, function(lessons, err, reply)
+    if not lessons then
+      if reply then
+        SkillExtract.show_reply(reply)
+        err = tostring(err) .. ' -- the reply is open in a new tab'
+      end
+      c:notice('error', '/learn: ' .. tostring(err))
+      return
+    end
+    if #lessons == 0 then
+      c:notice('info', '/learn: no durable lessons found to save yet.')
+      return
+    end
+    LearnUI.open(c, lessons)
+  end)
+  return true
+end
+
 --- `/skills [enable|disable <name>|reload]`. Without arguments: list them
 --- and pick one to enable/disable for this session. Changes apply from the
 --- next task (the skills list in the system prompt is fixed per task).

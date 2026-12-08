@@ -126,6 +126,7 @@
 | `/judge [log [n]\|clear]` | judge モードの判定一覧 / キャッシュした判定を忘れる（`:CoagentJudge` と同じ。[6. モードとモデル](#6-モードとモデル)。ローカルのみ） |
 | `/usage [context\|billing]` `/changes` `/diff` `/stop` `/processes` | 同上（`/usage context` はトークン内訳バー表示、`/usage billing` は GitHub の請求ページを開く） |
 | `/context` `/tokens` | 現在のコンテキストウィンドウとトークン内訳（ユーザープロンプト・モデル出力・ツール出力・ハーネス・キャッシュヒット率・空き容量）をカラーバー付きフロートで可視化（`:CoagentContext` / `:CoagentTokens` と同じ） |
+| `/learn [sessions] [focus]` | 会話から再利用可能な学びを 1 リクエストで抽出し、内容に応じて `AGENTS.override.md` / `AGENTS.md`・`SKILL.md`・`ledger`・`/rules` / `judge.instructions` / `auto.deletable_globs` へ自動振り分けしてプレビュー＆選択適用（`:CoagentLearn` と同じ。`sessions` を付けると過去の保存済みセッションも対象） |
 | `/review [session\|uncommitted\|staged\|base <branch>\|commit <sha>] [焦点] [-- パス]` / `/review fix [番号 ...]` | diff のコードレビュー（1 リクエスト、指摘は quickfix にも）/ 指摘をエージェントに渡す。引数なしで編集が承認待ちならその hunk レビュー（[diff のコードレビュー](#diff-のコードレビューreview)） |
 | `/rules [add <語...>\|remove <番号>]` | コマンドの前方一致ルール（[前方一致ルール](#前方一致ルールrules)） |
 | `/terminal [attach\|detach\|status]` | コマンドを自分の `:terminal` で実行（`:CoagentTerminal` と同じ。[9. 自分のターミナルで実行](#9-自分のターミナルで実行coagentterminal)） |

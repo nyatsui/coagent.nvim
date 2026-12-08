@@ -294,6 +294,15 @@ cmd('CoagentTokens', function()
 end, {
   desc = 'Alias for :CoagentContext (visual token & prompt cache breakdown)',
 })
+cmd('CoagentLearn', function(a)
+  agent().learn(a.args)
+end, {
+  nargs = '*',
+  complete = function()
+    return { 'sessions' }
+  end,
+  desc = 'Distill durable lessons from the session into AGENTS.md, skills, ledger, or rules (reviewed before saving)',
+})
 cmd('CoagentTerminal', function(a)
   agent().terminal(a.args)
 end, {
