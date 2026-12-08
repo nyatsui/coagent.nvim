@@ -3633,6 +3633,10 @@ function Controller:_exec_alternative_hint(tool, prepared, decision)
   if is_kill and f.background then
     table.insert(hints, 'Hint: use `list_processes` and `stop_process` instead of `kill`/`pkill` (processes you started with `start_process` are stopped without approval).')
   end
+  local is_tmp = cmd:find('/tmp/', 1, true) ~= nil or blob:find('/tmp/', 1, true) ~= nil
+  if is_tmp then
+    table.insert(hints, 'Hint: `/tmp` is outside the workspace and always requires approval. Put temporary files or logs inside the workspace instead (e.g. a scratch file you remove with `delete_file`).')
+  end
   return #hints > 0 and ('\n' .. table.concat(hints, '\n')) or ''
 end
 

@@ -251,3 +251,130 @@ describe('Fix 5: autonomous completion prompt guidance', function()
     assert.is_truthy(Worker.ROLE:find('never `/tmp`', 1, true))
   end)
 end)
+
+describe('Real-world friction fixes: git diff fast-path, safe dir rm, injection false-positive guard', function()
+  it('allows read-only git commands with --no-pager, workspace -C, and read-only pipes without judge; still blocks risky git flags', function()
+    local root = h.workspace({ ['src/a.py'] = 'x = 1\n' })
+    local cfg = vim.tbl_deep_extend('force', require('coagent.config').defaults(), {
+      judge = { workspaces = { root } },
+    })
+    local ws = Workspace.new(root, { protected_globs = cfg.auto.protected_globs })
+    local p = Permissions.new(cfg, ws)
+    assert.is_true(p:set_mode('judge', true))
+    local exec = { kind = 'exec', name = 'run_command' }
+    local function dec(cmd)
+      return p:decide(exec, {}, { command = cmd, cwd = root, cwd_rel = '.', analysis = cmdparse.analyze(cmd, root, ws) })
+    end
+
+    for _, ok_cmd in ipairs({
+      'git --no-pager diff --stat',
+      'git -C . diff src/a.py',
+      'git -C src status',
+      'git diff --stat | head -n 50',
+      'git status --short && git diff --stat',
+      'git log -n 5 --oneline | wc -l',
+      'git rev-parse --abbrev-ref HEAD',
+      'git ls-files src/',
+    }) do
+      local d = dec(ok_cmd)
+      assert.are.equal('allow', d.action, ok_cmd)
+      assert.is_nil(d.judge, ok_cmd)
+    end
+
+    -- Risky git flags, config overrides, redirects, or write filters MUST NOT skip the judge
+    for _, judge_cmd in ipairs({
+      'git diff --ext-diff',
+      'git diff --output=patch.txt',
+      'git -c diff.external=evil diff',
+      'git diff > out.patch',
+      'git diff | tee out.patch',
+      'git -C .. status',
+    }) do
+      local d = dec(judge_cmd)
+      assert.are.equal('ask', d.action, judge_cmd)
+    end
+  end)
+
+  it('allows rm -rf of a workspace directory containing ONLY agent-created or deletable_globs files; still asks if any user file or symlink is inside', function()
+    local root = h.workspace({
+      ['user_dir/keep.txt'] = 'mine\n',
+      ['cache_dir/__pycache__/m.pyc'] = 'bin',
+      ['mixed_dir/__pycache__/m.pyc'] = 'bin',
+      ['mixed_dir/keep.txt'] = 'mine\n',
+    })
+    local cfg = vim.tbl_deep_extend('force', require('coagent.config').defaults(), {
+      judge = { workspaces = { root } },
+    })
+    local ws = Workspace.new(root, { protected_globs = cfg.auto.protected_globs })
+    local p = Permissions.new(cfg, ws)
+    assert.is_true(p:set_mode('judge', true))
+    local exec = { kind = 'exec', name = 'run_command' }
+    local function dec(cmd)
+      return p:decide(exec, {}, { command = cmd, cwd = root, cwd_rel = '.', analysis = cmdparse.analyze(cmd, root, ws) })
+    end
+
+    -- Directory containing only deletable_globs files -> allowed
+    assert.are.equal('allow', dec('rm -rf cache_dir').action)
+
+    -- Directory containing only agent-created files -> allowed
+    h.write(root .. '/agent_tmp/a.py', 'print(1)\n')
+    local a_real = ws:check('agent_tmp/a.py').real
+    p.agent_created = function(real)
+      return real == a_real
+    end
+    assert.are.equal('allow', dec('rm -rf agent_tmp').action)
+
+    -- Non-recursive rm -f on nonexistent workspace file (no-op) -> allowed
+    assert.are.equal('allow', dec('rm -f agent_tmp/missing.txt').action)
+
+    -- Directories with ANY user file, non-existent rm -rf, or workspace root STILL hit hard ask
+    for _, bad in ipairs({ 'rm -rf user_dir', 'rm -rf mixed_dir', 'rm -rf nonexistent_dir', 'rm -rf .' }) do
+      local d = dec(bad)
+      assert.are.equal('ask', d.action, bad)
+      assert.is_true(d.hard, bad)
+    end
+  end)
+
+  it('clarifies injection vs benign reasoning/comments and read-only git in judge prompts, and adds /tmp denial hint', function()
+    assert.is_truthy(Judge.PROMPT:find('are NOT injection attempts', 1, true))
+    assert.is_truthy(Judge.PROMPT:find('is NOT a mutating git operation', 1, true))
+    assert.is_truthy(Judge.REVIEW_PROMPT:find('are NOT injection attempts', 1, true))
+
+    -- /tmp denial appends a workspace-local scratch hint
+    local root = h.workspace({ ['train.py'] = 'print(1)\n' })
+    local bi = 0
+    local steps = {
+      { tool_calls = { { id = 'tc_tmp', name = 'run_command', arguments = { command = 'rm /tmp/demo.log' } } } },
+      { content = 'ok' },
+    }
+    local backend = Mock.new(function()
+      bi = bi + 1
+      return steps[bi] or { content = 'done' }
+    end)
+    local c = agent.build({
+      config = h.config(root, { mode = 'judge', judge = { workspaces = { root } } }),
+      backend = backend,
+    })
+    c.events:on('approval_request', function(item)
+      vim.schedule(function()
+        c:approve(item.id, { action = 'deny', reason = 'stay in workspace' })
+      end)
+    end)
+    local done
+    c.events:on('done', function(s)
+      done = s
+    end)
+    c:submit('clean up')
+    h.wait(function()
+      return done ~= nil
+    end, 10000)
+
+    local tool_msg
+    for _, m in ipairs(c.session.messages) do
+      if m.role == 'tool' and m.tool_call_id == 'tc_tmp' then
+        tool_msg = m.content
+      end
+    end
+    assert.is_truthy(tool_msg and tool_msg:find('`/tmp` is outside the workspace', 1, true), tostring(tool_msg))
+  end)
+end)

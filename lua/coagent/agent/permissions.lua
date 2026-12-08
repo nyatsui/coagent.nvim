@@ -469,13 +469,206 @@ function Permissions:decide(tool, args, prepared)
 end
 
 -- git subcommands that only read the repository
-local READONLY_GIT = { status = true, diff = true, log = true, show = true }
+local READONLY_GIT = {
+  status = true,
+  diff = true,
+  log = true,
+  show = true,
+  ['ls-files'] = true,
+  ['rev-parse'] = true,
+  ['merge-base'] = true,
+  blame = true,
+}
 
---- Check whether a simple, non-recursive `rm <file...>` targets ONLY regular
---- files inside the workspace that `safe_delete` already proves cannot lose
---- user data (created by the agent in this session and unchanged, or matching
---- auto.deletable_globs). Never allows `-r`/`-R`, globs, directories, symlinks,
---- outside/protected paths, or shell chaining.
+-- pure read-only display filters allowed downstream of a read-only git command
+local READONLY_FILTERS = {
+  head = true,
+  tail = true,
+  wc = true,
+  grep = true,
+  sort = true,
+  uniq = true,
+  cut = true,
+  tr = true,
+}
+
+--- Check whether a single argv is a plain read-only git command (allowing safe
+--- leading flags like `--no-pager` and workspace-local `-C <dir>`, while
+--- rejecting `-c`, `--ext-diff`, `--textconv`, `--output`, etc.).
+---@param argv string[]
+---@param cwd string
+---@return boolean
+function Permissions:_is_readonly_git_argv(argv, cwd)
+  if type(argv) ~= 'table' or argv[1] ~= 'git' or #argv < 2 then
+    return false
+  end
+  local i = 2
+  while i <= #argv do
+    local tok = argv[i]
+    if tok == '--no-pager' or tok == '--paginate' or tok == '-P' or tok == '--no-optional-locks' then
+      i = i + 1
+    elseif tok == '-C' then
+      local dir = argv[i + 1]
+      if not dir then
+        return false
+      end
+      local p = self.ws:check(dir, cwd)
+      if not (p and p.inside and not p.protected) then
+        return false
+      end
+      i = i + 2
+    elseif vim.startswith(tok, '-C') and #tok > 2 then
+      local p = self.ws:check(tok:sub(3), cwd)
+      if not (p and p.inside and not p.protected) then
+        return false
+      end
+      i = i + 1
+    elseif tok:sub(1, 1) == '-' then
+      -- Reject `-c`, `--git-dir`, `--work-tree`, `--exec-path`, etc.
+      return false
+    else
+      break
+    end
+  end
+  local sub = argv[i]
+  if not (sub and READONLY_GIT[sub]) then
+    return false
+  end
+  for j = i + 1, #argv do
+    local arg = argv[j]
+    if
+      arg:match('^%-%-ext%-diff')
+      or arg:match('^%-%-textconv')
+      or arg == '--output'
+      or vim.startswith(arg, '--output=')
+      or arg == '-o'
+      or arg:match('^%-%-exec')
+    then
+      return false
+    end
+  end
+  return true
+end
+
+--- Check whether a command consists solely of read-only git inspection
+--- (optionally piped into pure read-only filters like head/tail/wc/grep) with
+--- no redirects, no outside/protected paths, and no shell substitutions.
+---@param command string
+---@param insp table
+---@param cwd string
+---@return boolean
+function Permissions:_is_readonly_git_command(command, insp, cwd)
+  if #(insp.redirects or {}) > 0 or #(insp.outside_paths or {}) > 0 or #(insp.protected_paths or {}) > 0 then
+    return false
+  end
+  local Rules = require('coagent.agent.rules')
+  local parts = Rules.split(command, {})
+  if not parts or #parts == 0 then
+    return false
+  end
+  if not self:_is_readonly_git_argv(parts[1], cwd) then
+    return false
+  end
+  for idx = 2, #parts do
+    local argv = parts[idx]
+    if not self:_is_readonly_git_argv(argv, cwd) then
+      local prog = argv[1]
+      if not (prog and READONLY_FILTERS[prog]) then
+        return false
+      end
+      for j = 2, #argv do
+        local arg = argv[j]
+        if prog == 'sort' and (arg == '-o' or arg == '--output' or vim.startswith(arg, '--output=')) then
+          return false
+        end
+        if arg == '--exec' or vim.startswith(arg, '--exec=') or arg == '-e' and prog == 'sed' then
+          return false
+        end
+      end
+    end
+  end
+  return true
+end
+
+--- Recursively verify that a real workspace directory contains ONLY safe-to-delete
+--- regular files (created by the agent in this session and unchanged, or matching
+--- auto.deletable_globs), with zero symlinks, zero protected paths, and within
+--- a bounded entry count.
+---@param dir_raw string
+---@return string? reason
+function Permissions:_safe_delete_dir(dir_raw)
+  local pdir = self.ws:check(dir_raw)
+  if not (pdir and pdir.inside and not pdir.protected and pdir.writable and pdir.exists and pdir.is_dir and pdir.rel ~= '.') then
+    return nil
+  end
+  local seen_entries = 0
+  local file_count = 0
+  local first_reason
+  local MAX_ENTRIES = 200
+  local MAX_DEPTH = 10
+  local function walk(cur, depth)
+    if depth > MAX_DEPTH then
+      return false
+    end
+    local fs = vim.uv.fs_scandir(cur)
+    if not fs then
+      return false
+    end
+    while true do
+      local name, ftype = vim.uv.fs_scandir_next(fs)
+      if not name then
+        break
+      end
+      seen_entries = seen_entries + 1
+      if seen_entries > MAX_ENTRIES then
+        return false
+      end
+      local child = cur .. '/' .. name
+      local lst = vim.uv.fs_lstat(child)
+      if not lst or lst.type == 'link' then
+        return false
+      end
+      local cp = self.ws:check(child)
+      if not (cp and cp.inside and not cp.protected and cp.writable) then
+        return false
+      end
+      if lst.type == 'directory' then
+        if not walk(child, depth + 1) then
+          return false
+        end
+      elseif lst.type == 'file' then
+        local safe = self:safe_delete(cp)
+        if not safe then
+          return false
+        end
+        file_count = file_count + 1
+        first_reason = first_reason or safe
+      else
+        return false
+      end
+    end
+    return true
+  end
+  if not walk(dir_raw, 0) then
+    return nil
+  end
+  if file_count > 0 then
+    return first_reason
+  end
+  -- Empty directory: allow only if the directory itself matches auto.deletable_globs.
+  local Roles = require('coagent.agent.roles')
+  for _, g in ipairs(self.config.auto.deletable_globs or {}) do
+    if Roles.glob_match(g, pdir.rel) or Roles.glob_match(g, pdir.rel .. '/_') then
+      return 'matches auto.deletable_globs (' .. g .. ')'
+    end
+  end
+  return nil
+end
+
+--- Check whether a simple `rm` targets ONLY workspace files/directories that
+--- `safe_delete` already proves cannot lose user data (created by the agent in
+--- this session and unchanged, or matching auto.deletable_globs). Never allows
+--- globs, symlinks, outside/protected paths, user files, or shell chaining.
 ---@param a table cmdparse.analyze result
 ---@param cwd string
 ---@return string? reason
@@ -491,12 +684,21 @@ function Permissions:_safe_rm_command(a, cwd)
   end
   local targets = {}
   local end_opts = false
+  local recursive = false
+  local force = false
   for i = 2, #a.argv do
     local tok = a.argv[i]
     if not end_opts and tok == '--' then
       end_opts = true
     elseif not end_opts and tok:sub(1, 1) == '-' then
-      if tok ~= '-f' and tok ~= '--force' then
+      if tok == '-f' or tok == '--force' then
+        force = true
+      elseif tok == '-r' or tok == '-R' or tok == '--recursive' then
+        recursive = true
+      elseif tok == '-rf' or tok == '-fr' or tok == '-Rf' or tok == '-fR' then
+        recursive = true
+        force = true
+      else
         return nil
       end
     else
@@ -513,18 +715,37 @@ function Permissions:_safe_rm_command(a, cwd)
   for _, tok in ipairs(targets) do
     local raw = self.ws:abspath(tok, cwd)
     local lst = vim.uv.fs_lstat(raw)
-    if not lst or lst.type ~= 'file' then
+    if not lst then
+      -- `rm -f <nonexistent workspace file>` (non-recursive) is a no-op;
+      -- recursive `rm -rf <nonexistent>` still asks.
+      if force and not recursive then
+        local p = self.ws:check(raw)
+        if not (p and p.inside and not p.protected and p.writable) then
+          return nil
+        end
+        first_reason = first_reason or 'non-existent workspace file (no-op)'
+      else
+        return nil
+      end
+    elseif lst.type == 'file' then
+      local p = self.ws:check(raw)
+      if not (p and p.inside and not p.protected and p.writable and p.exists and not p.is_dir) then
+        return nil
+      end
+      local safe = self:safe_delete(p)
+      if not safe then
+        return nil
+      end
+      first_reason = first_reason or safe
+    elseif lst.type == 'directory' and recursive then
+      local safe = self:_safe_delete_dir(raw)
+      if not safe then
+        return nil
+      end
+      first_reason = first_reason or safe
+    else
       return nil
     end
-    local p = self.ws:check(raw)
-    if not (p and p.inside and not p.protected and p.writable and p.exists and not p.is_dir) then
-      return nil
-    end
-    local safe = self:safe_delete(p)
-    if not safe then
-      return nil
-    end
-    first_reason = first_reason or safe
   end
   return first_reason
 end
@@ -617,28 +838,19 @@ function Permissions:_judge_exec(prepared, args, a, key)
   if #hard > 0 then
     return decision('ask', 'judge mode: ' .. hard[1], { warnings = warnings, grant_key = key, can_always = true, hard = true, inspection = insp })
   end
-  -- read-only git (status / diff / log / show) and simple allowlisted workspace
-  -- commands (auto.allowed_commands when judge.allow_safe_commands ~= false):
-  -- no judge round-trip needed.
+  -- read-only git (status / diff / log / show / ls-files / rev-parse / blame,
+  -- including `--no-pager`, workspace `-C <dir>`, and pipes into read-only
+  -- filters like head/tail/wc/grep): no judge round-trip needed.
+  if #flagged == 0 and #a.denied_flags == 0 and self:_is_readonly_git_command(command, insp, prepared.cwd or self.ws.root) then
+    return decision('allow', 'judge mode: read-only git command', { sandbox = false })
+  end
+  -- simple allowlisted workspace commands (auto.allowed_commands when
+  -- judge.allow_safe_commands ~= false): no judge round-trip needed.
   if #flagged == 0 and a.simple and #a.denied_flags == 0 and #a.outside_paths == 0 and #(a.protected_paths or {}) == 0 and a.argv then
-    if a.argv[1] == 'git' and READONLY_GIT[a.argv[2] or ''] then
-      local plain = true
-      for i = 3, #a.argv do
-        if a.argv[i]:match('^%-%-ext%-diff') or a.argv[i]:match('^%-%-textconv') then
-          plain = false
-        end
-      end
-      if plain then
-        return decision('allow', 'judge mode: read-only git command', { sandbox = false })
-      end
-    elseif jcfg.allow_safe_commands ~= false and cmdparse.allowed(a.argv, self.config.auto.allowed_commands) then
+    if jcfg.allow_safe_commands ~= false and cmdparse.allowed(a.argv, self.config.auto.allowed_commands) then
       local plain = true
       if a.argv[1] == 'git' then
-        for i = 3, #a.argv do
-          if a.argv[i]:match('^%-%-ext%-diff') or a.argv[i]:match('^%-%-textconv') then
-            plain = false
-          end
-        end
+        plain = self:_is_readonly_git_argv(a.argv, prepared.cwd or self.ws.root)
       end
       if plain then
         return decision('allow', 'judge mode: allowlisted command', { sandbox = false })
