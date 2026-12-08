@@ -427,4 +427,58 @@ describe('Real-world friction fixes: git diff fast-path, safe dir rm, injection 
     assert.is_truthy(Worker.ROLE:find('do NOT call edit_file again', 1, true))
     assert.is_truthy(Worker.lead_prompt(false):find('already applied versus still needed', 1, true))
   end)
+
+  it('CoagentSessions falls back to other saved paths (prioritizing same basename) and supports "all"', function()
+    local app = require('coagent')
+    local Session = require('coagent.agent.session')
+    local sdir = vim.fn.tempname()
+    local store = Session.store(sdir)
+
+    local old_mount = '/nonexistent_mount_old/myproj'
+    local other_proj = h.workspace({ ['x.txt'] = 'x\n' })
+    local cur_mount = h.workspace({ ['train.py'] = 'print(1)\n' })
+    -- Give cur_mount the same basename `myproj` by creating a nested dir
+    local cur_proj = cur_mount .. '/myproj'
+    vim.fn.mkdir(cur_proj, 'p')
+
+    local s1 = Session.new({ root = old_mount, id = 'sess-old-mount', title = 'old cifs session' })
+    s1.updated_at = 1000
+    assert.is_true(store:save(s1))
+
+    local s2 = Session.new({ root = other_proj, id = 'sess-other', title = 'other project' })
+    s2.updated_at = 2000
+    assert.is_true(store:save(s2))
+
+    assert.are.equal(0, #store:list(cur_proj))
+    assert.are.equal(2, #store:list_all())
+
+    app._reset()
+    app.setup({ backend = Mock.new({}), root = cur_proj, session = { persist = true, dir = sdir } })
+
+    local orig_select = vim.ui.select
+    local shown_items, chosen_cb
+    vim.ui.select = function(items, _, on_choice)
+      shown_items = items
+      chosen_cb = on_choice
+    end
+    local ok, err = pcall(function()
+      -- No exact match for cur_proj -> falls back to all, putting same-basename `myproj` first
+      app.sessions()
+      assert.is_table(shown_items)
+      assert.are.equal(2, #shown_items)
+      assert.are.equal('sess-old-mount', shown_items[1].id)
+      assert.are.equal('sess-other', shown_items[2].id)
+
+      -- Selecting the remounted session loads it and adopts cur_proj because old_mount does not exist
+      chosen_cb(shown_items[1])
+      assert.are.equal('sess-old-mount', app.controller().session.id)
+      assert.are.equal(vim.uv.fs_realpath(cur_proj) or cur_proj, app.controller().ws.root)
+      vim.cmd('silent! tabonly | silent! only')
+    end)
+    vim.ui.select = orig_select
+    app._reset()
+    if not ok then
+      error(err)
+    end
+  end)
 end)

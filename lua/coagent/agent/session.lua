@@ -365,7 +365,11 @@ end
 ---@param root string
 ---@return string
 function Store:project_dir(root)
-  local key = vim.fs.basename(root):gsub('[^%w%-_%.]', '_') .. '-' .. vim.fn.sha256(root):sub(1, 12)
+  local norm = (vim.fs.normalize(root):gsub('/+$', ''))
+  if norm == '' then
+    norm = '/'
+  end
+  local key = vim.fs.basename(norm):gsub('[^%w%-_%.]', '_') .. '-' .. vim.fn.sha256(norm):sub(1, 12)
   return self.dir .. '/' .. key
 end
 
@@ -400,23 +404,53 @@ function Store:save(session, opts)
   return true
 end
 
----@param root string
----@return {id:string, title:string, updated_at:integer, status:string, path:string}[]
-function Store:list(root)
-  local dir = self:project_dir(root)
-  local out = {}
+---@param dir string
+---@param out table[]
+local function scan_dir(dir, out)
   if vim.fn.isdirectory(dir) == 0 then
-    return out
+    return
   end
   for name, typ in vim.fs.dir(dir) do
-    if typ == 'file' and name:match('%.json$') then
+    if (typ == 'file' or typ == nil) and name:match('%.json$') then
       local path = dir .. '/' .. name
       local raw = util.read_file(path)
       local ok, data = pcall(vim.json.decode, raw or '')
-      if ok and type(data) == 'table' then
+      if ok and type(data) == 'table' and data.id then
         local title = type(data.title) == 'string' and util.trim_partial(data.title) or data.title
-        table.insert(out, { id = data.id, title = title, updated_at = data.updated_at or 0, status = data.status, path = path })
+        table.insert(out, {
+          id = data.id,
+          title = title,
+          updated_at = data.updated_at or 0,
+          status = data.status,
+          root = data.root,
+          path = path,
+        })
       end
+    end
+  end
+end
+
+---@param root string
+---@return {id:string, title:string, updated_at:integer, status:string, root:string?, path:string}[]
+function Store:list(root)
+  local out = {}
+  scan_dir(self:project_dir(root), out)
+  table.sort(out, function(a, b)
+    return a.updated_at > b.updated_at
+  end)
+  return out
+end
+
+--- List saved sessions across all projects under `self.dir` (newest first).
+---@return {id:string, title:string, updated_at:integer, status:string, root:string?, path:string}[]
+function Store:list_all()
+  local out = {}
+  if vim.fn.isdirectory(self.dir) == 0 then
+    return out
+  end
+  for name, typ in vim.fs.dir(self.dir) do
+    if typ == 'directory' or (typ == nil and vim.fn.isdirectory(self.dir .. '/' .. name) == 1) then
+      scan_dir(self.dir .. '/' .. name, out)
     end
   end
   table.sort(out, function(a, b)
@@ -425,20 +459,31 @@ function Store:list(root)
   return out
 end
 
+--- Load a saved session directly from its JSON file path.
+---@param path string
+---@return Coagent.Session?, string?
+function Store:load_path(path)
+  local raw = util.read_file(path)
+  if not raw then
+    return nil, 'session file not found: ' .. tostring(path)
+  end
+  local ok, data = pcall(vim.json.decode, raw, { luanil = { object = true, array = true } })
+  if not ok or type(data) ~= 'table' then
+    return nil, 'corrupt session file: ' .. tostring(path)
+  end
+  return M.deserialize(data)
+end
+
 ---@param root string
 ---@param id string
 ---@return Coagent.Session?, string?
 function Store:load(root, id)
   local path = self:project_dir(root) .. '/' .. id .. '.json'
-  local raw = util.read_file(path)
-  if not raw then
+  local s, err = self:load_path(path)
+  if not s and err and err:find('session file not found', 1, true) then
     return nil, 'session not found: ' .. id
   end
-  local ok, data = pcall(vim.json.decode, raw, { luanil = { object = true, array = true } })
-  if not ok or type(data) ~= 'table' then
-    return nil, 'corrupt session file: ' .. path
-  end
-  return M.deserialize(data)
+  return s, err
 end
 
 ---@param root string

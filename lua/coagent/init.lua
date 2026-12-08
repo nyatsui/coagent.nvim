@@ -61,6 +61,7 @@ function M.setup(opts)
   config.setup(opts)
   state.setup_done = true
   state.backend = nil
+  state.store = nil
   require('coagent.ui.highlights').setup()
 
   local group = vim.api.nvim_create_augroup('coagent', { clear = true })
@@ -144,6 +145,7 @@ function M.backend()
 end
 
 function M.store()
+  ensure_setup()
   if not state.store then
     state.store = require('coagent.agent.session').store(config.options.session.dir)
   end
@@ -153,6 +155,13 @@ end
 local function root()
   local Workspace = require('coagent.tools.workspace')
   return config.options.root and (vim.uv.fs_realpath(vim.fs.normalize(config.options.root)) or config.options.root) or Workspace.detect_root(vim.fn.getcwd())
+end
+
+local function active_root()
+  if state.controller and state.controller.ws and state.controller.ws.root then
+    return state.controller.ws.root
+  end
+  return root()
 end
 
 local function build(session)
@@ -2265,16 +2274,27 @@ function M.new_session(arg)
   return true
 end
 
-function M.load_session(id)
+function M.load_session(id, opts)
+  opts = opts or {}
   local c = state.controller
   if c and c:busy() then
     notify('stop the running task first', vim.log.levels.WARN)
     return
   end
-  local s, err = M.store():load(root(), id)
+  local cur_root = active_root()
+  local s, err
+  if opts.path then
+    s, err = M.store():load_path(opts.path)
+  else
+    s, err = M.store():load(cur_root, id)
+  end
   if not s then
     notify(err, vim.log.levels.ERROR)
     return
+  end
+  if not s.root or vim.fn.isdirectory(s.root) == 0 then
+    -- e.g. CIFS/NFS remounted under a new path: adopt the current workspace root
+    s.root = cur_root
   end
   c = set_controller(build(s))
   M.open()
@@ -2292,20 +2312,45 @@ function M.load_session(id)
   end
 end
 
-function M.sessions()
-  local list = M.store():list(root())
-  if #list == 0 then
-    notify('no saved sessions for ' .. root())
+---@param arg string? 'all' lists saved sessions across every project
+function M.sessions(arg)
+  local show_all = type(arg) == 'string' and vim.trim(arg):lower() == 'all'
+  local cur_root = active_root()
+  local store = M.store()
+  local list = show_all and store:list_all() or store:list(cur_root)
+  local cross_project = show_all
+  if #list == 0 and not show_all then
+    local all = store:list_all()
+    if #all == 0 then
+      notify('no saved sessions for ' .. cur_root .. ' (0 saved in ' .. store.dir .. ')')
+      return
+    end
+    -- Prioritize sessions with the same project folder name (e.g. remounted CIFS/NFS paths)
+    local base = vim.fs.basename(cur_root)
+    table.sort(all, function(a, b)
+      local ma = a.root and vim.fs.basename(a.root) == base
+      local mb = b.root and vim.fs.basename(b.root) == base
+      if ma ~= mb then
+        return ma
+      end
+      return (a.updated_at or 0) > (b.updated_at or 0)
+    end)
+    notify(string.format('no saved sessions for %s; showing %d from other paths (:CoagentSessions all)', cur_root, #all))
+    list = all
+    cross_project = true
+  elseif #list == 0 then
+    notify('no saved sessions in ' .. store.dir)
     return
   end
   vim.ui.select(list, {
-    prompt = 'Coagent sessions',
+    prompt = cross_project and 'Coagent sessions (all projects)' or 'Coagent sessions',
     format_item = function(s)
-      return string.format('%s  %s  [%s]', os.date('%Y-%m-%d %H:%M', s.updated_at), s.title or s.id, (s.status or ''):lower())
+      local where = cross_project and s.root and ('  (' .. vim.fs.basename(s.root) .. ' · ' .. s.root .. ')') or ''
+      return string.format('%s  %s  [%s]%s', os.date('%Y-%m-%d %H:%M', s.updated_at), s.title or s.id, (s.status or ''):lower(), where)
     end,
   }, function(choice)
     if choice then
-      M.load_session(choice.id)
+      M.load_session(choice.id, { path = choice.path })
     end
   end)
 end

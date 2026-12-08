@@ -186,9 +186,15 @@ end, {
   end,
   desc = 'New session [default] [task] (keeps model, roles, final check, mode; default = from the config)',
 })
-cmd('CoagentSessions', function()
-  agent().sessions()
-end, {})
+cmd('CoagentSessions', function(a)
+  agent().sessions(a.args)
+end, {
+  nargs = '?',
+  complete = function()
+    return { 'all' }
+  end,
+  desc = 'Restore a saved session (pass "all" to list across all projects)',
+})
 cmd('CoagentMode', function(a)
   agent().set_mode(a.args)
 end, {
