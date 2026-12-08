@@ -2312,6 +2312,30 @@ function M.load_session(id, opts)
   end
 end
 
+--- Walk strict parent directories of `dir` (stopping before $HOME and /) to
+--- find saved sessions belonging to an enclosing workspace (e.g. opened in a
+--- subfolder or submodule `A/sub_a` when sessions were saved at `A`).
+--- Never returns sibling or unrelated repositories.
+---@param store table
+---@param dir string
+---@return table[] list, string? found_root
+local function find_ancestor_sessions(store, dir)
+  local home = vim.env.HOME and (vim.uv.fs_realpath(vim.env.HOME) or vim.fs.normalize(vim.env.HOME)):gsub('/+$', '') or nil
+  local cur = (vim.fs.normalize(dir):gsub('/+$', ''))
+  for _ = 1, 16 do
+    local parent = vim.fs.dirname(cur)
+    if not parent or parent == '' or parent == cur or parent == '/' or (home and parent == home) then
+      break
+    end
+    local list = store:list(parent)
+    if #list > 0 then
+      return list, parent
+    end
+    cur = parent
+  end
+  return {}, nil
+end
+
 ---@param arg string? 'all' lists saved sessions across every project
 function M.sessions(arg)
   local show_all = type(arg) == 'string' and vim.trim(arg):lower() == 'all'
@@ -2319,31 +2343,36 @@ function M.sessions(arg)
   local store = M.store()
   local list = show_all and store:list_all() or store:list(cur_root)
   local cross_project = show_all
+  local found_root = cur_root
   if #list == 0 and not show_all then
-    local all = store:list_all()
-    if #all == 0 then
-      notify('no saved sessions for ' .. cur_root .. ' (0 saved in ' .. store.dir .. ')')
+    local ancestor_list, ancestor_root = find_ancestor_sessions(store, cur_root)
+    if #ancestor_list > 0 then
+      list = ancestor_list
+      found_root = ancestor_root
+      notify(string.format('no saved sessions for %s; showing %d from parent root %s', cur_root, #list, ancestor_root))
+    else
+      local total = #store:list_all()
+      if total > 0 then
+        notify(string.format('no saved sessions for %s (%d saved in other projects; run :CoagentSessions all to browse)', cur_root, total))
+      else
+        notify('no saved sessions for ' .. cur_root .. ' (0 saved in ' .. store.dir .. ')')
+      end
       return
     end
-    -- Prioritize sessions with the same project folder name (e.g. remounted CIFS/NFS paths)
-    local base = vim.fs.basename(cur_root)
-    table.sort(all, function(a, b)
-      local ma = a.root and vim.fs.basename(a.root) == base
-      local mb = b.root and vim.fs.basename(b.root) == base
-      if ma ~= mb then
-        return ma
-      end
-      return (a.updated_at or 0) > (b.updated_at or 0)
-    end)
-    notify(string.format('no saved sessions for %s; showing %d from other paths (:CoagentSessions all)', cur_root, #all))
-    list = all
-    cross_project = true
   elseif #list == 0 then
     notify('no saved sessions in ' .. store.dir)
     return
   end
+  local prompt
+  if cross_project then
+    prompt = 'Coagent sessions (all projects)'
+  elseif found_root ~= cur_root then
+    prompt = 'Coagent sessions (' .. vim.fs.basename(found_root) .. ')'
+  else
+    prompt = 'Coagent sessions'
+  end
   vim.ui.select(list, {
-    prompt = cross_project and 'Coagent sessions (all projects)' or 'Coagent sessions',
+    prompt = prompt,
     format_item = function(s)
       local where = cross_project and s.root and ('  (' .. vim.fs.basename(s.root) .. ' · ' .. s.root .. ')') or ''
       return string.format('%s  %s  [%s]%s', os.date('%Y-%m-%d %H:%M', s.updated_at), s.title or s.id, (s.status or ''):lower(), where)

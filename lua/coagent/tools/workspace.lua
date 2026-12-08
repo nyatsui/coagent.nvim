@@ -38,6 +38,12 @@ end
 function Workspace.detect_root(dir)
   dir = dir or vim.fn.getcwd()
   local git = vim.fs.find('.git', { path = dir, upward = true })[1]
+  if not git then
+    local real = vim.uv.fs_realpath(dir)
+    if real and real ~= dir then
+      git = vim.fs.find('.git', { path = real, upward = true })[1]
+    end
+  end
   local root = git and vim.fs.dirname(git) or dir
   return vim.uv.fs_realpath(root) or root
 end

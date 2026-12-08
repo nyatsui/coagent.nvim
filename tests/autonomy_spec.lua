@@ -428,32 +428,37 @@ describe('Real-world friction fixes: git diff fast-path, safe dir rm, injection 
     assert.is_truthy(Worker.lead_prompt(false):find('already applied versus still needed', 1, true))
   end)
 
-  it('CoagentSessions falls back to other saved paths (prioritizing same basename) and supports "all"', function()
+  it('CoagentSessions walks strict ancestor roots only (never leaks sibling repos) and requires "all" for cross-project listing', function()
     local app = require('coagent')
     local Session = require('coagent.agent.session')
     local sdir = vim.fn.tempname()
     local store = Session.store(sdir)
 
-    local old_mount = '/nonexistent_mount_old/myproj'
-    local other_proj = h.workspace({ ['x.txt'] = 'x\n' })
-    local cur_mount = h.workspace({ ['train.py'] = 'print(1)\n' })
-    -- Give cur_mount the same basename `myproj` by creating a nested dir
-    local cur_proj = cur_mount .. '/myproj'
-    vim.fn.mkdir(cur_proj, 'p')
+    local ws_parent = h.workspace({})
+    local repo_a = ws_parent .. '/A'
+    local sub_a = repo_a .. '/sub_a'
+    local repo_b = ws_parent .. '/B'
+    local repo_c = ws_parent .. '/C'
+    vim.fn.mkdir(repo_a .. '/.git', 'p')
+    vim.fn.mkdir(sub_a, 'p')
+    vim.fn.mkdir(repo_b .. '/.git', 'p')
+    vim.fn.mkdir(repo_c .. '/.git', 'p')
 
-    local s1 = Session.new({ root = old_mount, id = 'sess-old-mount', title = 'old cifs session' })
-    s1.updated_at = 1000
-    assert.is_true(store:save(s1))
+    -- Symlink pointing to sub_a still detects repo_a as git root
+    local link_sub = ws_parent .. '/link_sub_a'
+    vim.uv.fs_symlink(sub_a, link_sub)
+    assert.are.equal(vim.uv.fs_realpath(repo_a), Workspace.detect_root(link_sub))
 
-    local s2 = Session.new({ root = other_proj, id = 'sess-other', title = 'other project' })
-    s2.updated_at = 2000
-    assert.is_true(store:save(s2))
+    local real_a = vim.uv.fs_realpath(repo_a) or repo_a
+    local real_b = vim.uv.fs_realpath(repo_b) or repo_b
 
-    assert.are.equal(0, #store:list(cur_proj))
-    assert.are.equal(2, #store:list_all())
+    local sa = Session.new({ root = real_a, id = 'sess-a', title = 'repo A task' })
+    sa.updated_at = 1000
+    assert.is_true(store:save(sa))
 
-    app._reset()
-    app.setup({ backend = Mock.new({}), root = cur_proj, session = { persist = true, dir = sdir } })
+    local sb = Session.new({ root = real_b, id = 'sess-b', title = 'repo B task' })
+    sb.updated_at = 2000
+    assert.is_true(store:save(sb))
 
     local orig_select = vim.ui.select
     local shown_items, chosen_cb
@@ -461,19 +466,35 @@ describe('Real-world friction fixes: git diff fast-path, safe dir rm, injection 
       shown_items = items
       chosen_cb = on_choice
     end
+
     local ok, err = pcall(function()
-      -- No exact match for cur_proj -> falls back to all, putting same-basename `myproj` first
+      -- 1. Opened at sub_a (explicit root = sub_a, e.g. nested .git / submodule):
+      --    finds parent repo A's session ONLY, NEVER sibling repo B
+      app._reset()
+      app.setup({ backend = Mock.new({}), root = sub_a, session = { persist = true, dir = sdir } })
+      shown_items, chosen_cb = nil, nil
       app.sessions()
       assert.is_table(shown_items)
-      assert.are.equal(2, #shown_items)
-      assert.are.equal('sess-old-mount', shown_items[1].id)
-      assert.are.equal('sess-other', shown_items[2].id)
-
-      -- Selecting the remounted session loads it and adopts cur_proj because old_mount does not exist
+      assert.are.equal(1, #shown_items)
+      assert.are.equal('sess-a', shown_items[1].id)
       chosen_cb(shown_items[1])
-      assert.are.equal('sess-old-mount', app.controller().session.id)
-      assert.are.equal(vim.uv.fs_realpath(cur_proj) or cur_proj, app.controller().ws.root)
+      assert.are.equal('sess-a', app.controller().session.id)
       vim.cmd('silent! tabonly | silent! only')
+
+      -- 2. Opened at repo C (0 sessions in C or its parents):
+      --    MUST NOT open picker or leak repo A / B sessions
+      app._reset()
+      app.setup({ backend = Mock.new({}), root = repo_c, session = { persist = true, dir = sdir } })
+      shown_items, chosen_cb = nil, nil
+      app.sessions()
+      assert.is_nil(shown_items)
+
+      -- 3. Explicit `:CoagentSessions all` lists both A and B
+      app.sessions('all')
+      assert.is_table(shown_items)
+      assert.are.equal(2, #shown_items)
+      assert.are.equal('sess-b', shown_items[1].id)
+      assert.are.equal('sess-a', shown_items[2].id)
     end)
     vim.ui.select = orig_select
     app._reset()
