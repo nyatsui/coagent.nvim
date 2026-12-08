@@ -377,4 +377,54 @@ describe('Real-world friction fixes: git diff fast-path, safe dir rm, injection 
     end
     assert.is_truthy(tool_msg and tool_msg:find('`/tmp` is outside the workspace', 1, true), tostring(tool_msg))
   end)
+
+  it('skips no-op entries in multi-edit batches and gives actionable guidance on all-identical edit_file calls', function()
+    local fs = require('coagent.tools.fs')
+    local root = h.workspace({ ['app.py'] = 'alpha = 1\nbeta = 2\n' })
+    local ws = Workspace.new(root)
+    local cfg = h.config(root)
+    local ctx = { ws = ws, config = cfg, changes = require('coagent.agent.changes').new(root) }
+
+    -- Multi-edit batch with one identical no-op + one real edit succeeds and reports the skipped no-op
+    local prep = assert(fs.edit_file.prepare({
+      path = 'app.py',
+      edits = {
+        { old_string = 'alpha = 1', new_string = 'alpha = 1' },
+        { old_string = 'beta = 2', new_string = 'beta = 3' },
+      },
+    }, ctx))
+    local res
+    require('coagent.core.async').run(function()
+      res = fs.edit_file.run({}, ctx, prep)
+    end)
+    h.wait(function()
+      return res ~= nil
+    end, 5000)
+    assert.is_true(res.ok)
+    assert.is_truthy(res.output:find('skipped 1 no-op edit', 1, true), res.output)
+    assert.are.equal('alpha = 1\nbeta = 3\n', h.read(root .. '/app.py'))
+
+    -- All-identical edit where text is ALREADY in the file tells the model to skip and verify
+    local p_already, err_already = fs.edit_file.prepare({
+      path = 'app.py',
+      old_string = 'beta = 3',
+      new_string = 'beta = 3',
+    }, ctx)
+    assert.is_nil(p_already)
+    assert.is_truthy(err_already:find('already in app.py', 1, true), err_already)
+    assert.is_truthy(err_already:find('proceed to verification', 1, true), err_already)
+
+    -- All-identical edit where text is NOT in the file tells the model to re-read
+    local p_missing, err_missing = fs.edit_file.prepare({
+      path = 'app.py',
+      old_string = 'gamma = 9',
+      new_string = 'gamma = 9',
+    }, ctx)
+    assert.is_nil(p_missing)
+    assert.is_truthy(err_missing:find('was not found in app.py', 1, true), err_missing)
+
+    -- Worker and Lead prompts include anti-reapply guidance
+    assert.is_truthy(Worker.ROLE:find('do NOT call edit_file again', 1, true))
+    assert.is_truthy(Worker.lead_prompt(false):find('already applied versus still needed', 1, true))
+  end)
 end)

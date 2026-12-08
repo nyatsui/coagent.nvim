@@ -904,6 +904,7 @@ M.edit_file = {
   kind = 'write',
   description = 'Edit an existing file by exact string replacement. old_string must match the file content exactly '
     .. '(including indentation, without line-number prefixes) and be unique unless replace_all is true. '
+    .. 'new_string must differ from old_string; if the file already has the desired text (e.g. from an earlier edit), skip edit_file and proceed directly to verification. '
     .. 'Keep old_string SHORT: the smallest unique piece, copied from a read_file output you got in this task (for long '
     .. 'Markdown or prose lines, a distinctive part of the line is enough). Read the part you edit again if your view of '
     .. 'it is old or was shortened. Use `edits` to apply several replacements to the same file in one call.',
@@ -965,6 +966,9 @@ M.edit_file = {
     local crlf = old:find('\r\n', 1, true) ~= nil
     local normalized = false
     local fuzzy -- level of tolerant matching used (1-3)
+    local skipped_noop = 0
+    local first_noop_idx, first_noop_old
+    local applied_count = 0
     local new = old
     for i, e in ipairs(edits) do
       local o, n = e.old_string, e.new_string
@@ -975,106 +979,139 @@ M.edit_file = {
         return nil, string.format('edit %d: new_string must be a string', i)
       end
       if o == n then
-        return nil, string.format('edit %d: old_string and new_string are identical', i)
-      end
-      local c = count_plain(new, o)
-      if c == 0 and crlf then
-        o, n = o:gsub('\r?\n', '\r\n'), n:gsub('\r?\n', '\r\n')
-        c = count_plain(new, o)
-      end
-      if c == 0 then
-        -- tolerate copied read_file prefixes, but only when that yields a unique match
-        for _, pat in ipairs({ '^%s*%d+\t', '^\t' }) do
-          local o2 = strip_prefix(o, pat)
-          if o2 and o2 ~= '' and count_plain(new, o2) == 1 then
-            o = o2
-            if all_prefixed(n, pat) then
-              n = strip_prefix(n, pat) or n
+        skipped_noop = skipped_noop + 1
+        if not first_noop_idx then
+          first_noop_idx, first_noop_old = i, o
+        end
+      else
+        local c = count_plain(new, o)
+        if c == 0 and crlf then
+          o, n = o:gsub('\r?\n', '\r\n'), n:gsub('\r?\n', '\r\n')
+          c = count_plain(new, o)
+        end
+        if c == 0 then
+          -- tolerate copied read_file prefixes, but only when that yields a unique match
+          for _, pat in ipairs({ '^%s*%d+\t', '^\t' }) do
+            local o2 = strip_prefix(o, pat)
+            if o2 and o2 ~= '' and count_plain(new, o2) == 1 then
+              o = o2
+              if all_prefixed(n, pat) then
+                n = strip_prefix(n, pat) or n
+              end
+              c = 1
+              normalized = true
+              break
             end
+          end
+        end
+        local fs_, fe
+        if c == 0 and not e.replace_all then
+          -- whitespace / indentation only, and only a unique match
+          local level, f_ind, o_ind
+          fs_, fe, level, f_ind, o_ind = fuzzy_find(new, o)
+          if fs_ then
+            if level == 3 then
+              n = reindent(n, o_ind, f_ind)
+            end
+            if crlf then
+              n = n:gsub('\r?\n', '\r\n')
+            end
+            fuzzy = math.max(fuzzy or 0, level)
             c = 1
-            normalized = true
-            break
           end
         end
-      end
-      local fs_, fe
-      if c == 0 and not e.replace_all then
-        -- whitespace / indentation only, and only a unique match
-        local level, f_ind, o_ind
-        fs_, fe, level, f_ind, o_ind = fuzzy_find(new, o)
+        if c == 0 then
+          local region, from, to = closest_region(new, e.old_string)
+          local msg = string.format(
+            'edit %d: old_string not found in %s. It must match exactly, including whitespace, and must not contain line-number prefixes.',
+            i,
+            info.rel
+          )
+          if region then
+            msg = msg .. string.format('\nThe closest text in the file now (lines %d-%d; copy old_string from it WITHOUT the line numbers):\n%s', from, to, region)
+          else
+            msg = msg .. ' Re-read the part of the file you edit (read_file with start_line / end_line) and retry.'
+          end
+          if i > 1 then
+            msg = msg .. '\n(Edits are applied in order: edit ' .. i .. ' sees the text after edits 1-' .. (i - 1) .. '.)'
+          end
+          return nil, msg
+        end
+        if c > 1 and not e.replace_all then
+          return nil, string.format('edit %d: old_string occurs %d times in %s; add surrounding context to make it unique or set replace_all.', i, c, info.rel)
+        end
+        if flags then
+          -- every line this edit changes must have been read in this form
+          local ranges = {}
+          if fs_ then
+            ranges[1] = { fs_, fe }
+          else
+            local init = 1
+            while true do
+              local a, b = new:find(o, init, true)
+              if not a then
+                break
+              end
+              table.insert(ranges, { a, b })
+              init = b + 1
+              if not e.replace_all then
+                break
+              end
+            end
+          end
+          for _, r in ipairs(ranges) do
+            local ls, le = Seen.line_at(new, r[1]), Seen.line_at(new, math.max(r[1], r[2]))
+            local miss = Seen.missing(flags, ls, le)
+            if miss then
+              return nil, string.format('edit %d: it changes lines %d-%d of %s, but you have not read line%s %s in its current form. '
+                .. 'Read them first (read_file start_line=%d end_line=%d) and copy old_string from that output: edits are never based on unread text.',
+                i, ls, le, info.rel, miss:find('[-,]') and 's' or '', miss, ls, le)
+            end
+          end
+        end
+        local before = new
         if fs_ then
-          if level == 3 then
-            n = reindent(n, o_ind, f_ind)
+          new = new:sub(1, fs_ - 1) .. n .. new:sub(fe + 1)
+        else
+          new = replace_plain(new, o, n, e.replace_all)
+        end
+        if new ~= before then
+          applied_count = applied_count + 1
+        else
+          skipped_noop = skipped_noop + 1
+          if not first_noop_idx then
+            first_noop_idx, first_noop_old = i, o
           end
-          if crlf then
-            n = n:gsub('\r?\n', '\r\n')
-          end
-          fuzzy = math.max(fuzzy or 0, level)
-          c = 1
+        end
+        if flags then
+          flags = Seen.carry(flags, before, new, true)
         end
       end
-      if c == 0 then
-        local region, from, to = closest_region(new, e.old_string)
-        local msg = string.format(
-          'edit %d: old_string not found in %s. It must match exactly, including whitespace, and must not contain line-number prefixes.',
-          i,
+    end
+    if applied_count == 0 or new == old then
+      local idx = first_noop_idx or 1
+      local probe = first_noop_old or ''
+      local present = probe ~= '' and (count_plain(old, probe) > 0 or (crlf and count_plain(old, probe:gsub('\r?\n', '\r\n')) > 0))
+      if present then
+        return nil, string.format(
+          'edit %d: old_string and new_string are identical, and this text is already in %s. '
+            .. 'No edit is needed if the change was already applied (skip edit_file and proceed to verification); '
+            .. 'otherwise make new_string different from old_string.',
+          idx,
           info.rel
         )
-        if region then
-          msg = msg .. string.format('\nThe closest text in the file now (lines %d-%d; copy old_string from it WITHOUT the line numbers):\n%s', from, to, region)
-        else
-          msg = msg .. ' Re-read the part of the file you edit (read_file with start_line / end_line) and retry.'
-        end
-        if i > 1 then
-          msg = msg .. '\n(Edits are applied in order: edit ' .. i .. ' sees the text after edits 1-' .. (i - 1) .. '.)'
-        end
-        return nil, msg
       end
-      if c > 1 and not e.replace_all then
-        return nil, string.format('edit %d: old_string occurs %d times in %s; add surrounding context to make it unique or set replace_all.', i, c, info.rel)
-      end
-      if flags then
-        -- every line this edit changes must have been read in this form
-        local ranges = {}
-        if fs_ then
-          ranges[1] = { fs_, fe }
-        else
-          local init = 1
-          while true do
-            local a, b = new:find(o, init, true)
-            if not a then
-              break
-            end
-            table.insert(ranges, { a, b })
-            init = b + 1
-            if not e.replace_all then
-              break
-            end
-          end
-        end
-        for _, r in ipairs(ranges) do
-          local ls, le = Seen.line_at(new, r[1]), Seen.line_at(new, math.max(r[1], r[2]))
-          local miss = Seen.missing(flags, ls, le)
-          if miss then
-            return nil, string.format('edit %d: it changes lines %d-%d of %s, but you have not read line%s %s in its current form. '
-              .. 'Read them first (read_file start_line=%d end_line=%d) and copy old_string from that output: edits are never based on unread text.',
-              i, ls, le, info.rel, miss:find('[-,]') and 's' or '', miss, ls, le)
-          end
-        end
-      end
-      local before = new
-      if fs_ then
-        new = new:sub(1, fs_ - 1) .. n .. new:sub(fe + 1)
-      else
-        new = replace_plain(new, o, n, e.replace_all)
-      end
-      if flags then
-        flags = Seen.carry(flags, before, new, true)
-      end
+      return nil, string.format(
+        'edit %d: old_string and new_string are identical (and this text was not found in %s). '
+          .. 'Re-read the target lines with read_file and provide a distinct new_string.',
+        idx,
+        info.rel
+      )
     end
     local pv = preview(info, old, new, 'modify')
     pv.normalized = normalized
     pv.fuzzy = fuzzy
+    pv.skipped_noop = skipped_noop
     return pv
   end,
   run = function(_, ctx, prepared, approved)
@@ -1094,6 +1131,7 @@ M.edit_file = {
         .. (prepared.fuzzy and ('\nNOTE: old_string did not match exactly; it matched one place after ignoring '
           .. ({ 'trailing whitespace', 'runs of spaces', 'spaces and indentation' })[prepared.fuzzy]
           .. '. Copy old_string exactly from read_file next time.') or '')
+        .. ((prepared.skipped_noop or 0) > 0 and string.format('\nNOTE: skipped %d no-op edit(s) where old_string and new_string were identical.', prepared.skipped_noop) or '')
         .. partial_note(prepared, content)
         .. fmt
         .. dnote,
