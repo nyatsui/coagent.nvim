@@ -251,11 +251,25 @@ M.COMMANDS = {
   },
   {
     name = 'usage',
-    args = '[billing]',
-    desc = 'Copilot quota, token usage and context (billing: GitHub billing page)',
-    complete = { 'billing' },
+    args = '[context|billing]',
+    desc = 'Copilot quota, token usage and context (context: visual token breakdown; billing: GitHub billing page)',
+    complete = { 'context', 'tokens', 'billing' },
     run = function(arg)
       app().usage(arg)
+    end,
+  },
+  {
+    name = 'context',
+    desc = 'Visual context window & token breakdown (user prompts, model output, tools, harness, prompt cache)',
+    run = function()
+      app().context_breakdown()
+    end,
+  },
+  {
+    name = 'tokens',
+    desc = 'Alias for /context: visual token & prompt cache breakdown',
+    run = function()
+      app().context_breakdown()
     end,
   },
   {

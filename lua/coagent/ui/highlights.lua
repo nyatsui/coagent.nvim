@@ -29,6 +29,20 @@ M.groups = {
   CoagentInlineAdd = { link = 'DiffAdd' },
   CoagentInlineDelete = { link = 'DiffDelete' },
   CoagentInlinePending = { link = 'Visual' },
+  -- token / context breakdown visualizer (:CoagentContext / /context)
+  CoagentTokUser = { link = 'DiagnosticInfo' },
+  CoagentTokAssistant = { link = 'DiagnosticOk' },
+  CoagentTokTool = { link = 'Special' },
+  CoagentTokSummary = { link = 'Type' },
+  CoagentTokHarness = { link = 'DiagnosticWarn' },
+  CoagentTokToolsSchema = { link = 'String' },
+  CoagentTokMcp = { link = 'DiagnosticError' },
+  CoagentTokMemory = { link = 'Title' },
+  CoagentTokCache = { link = 'Added' },
+  CoagentTokCacheWrite = { link = 'Changed' },
+  CoagentTokUncached = { link = 'DiagnosticInfo' },
+  CoagentTokBuffer = { link = 'Comment' },
+  CoagentTokFree = { link = 'NonText' },
 }
 
 function M.setup()

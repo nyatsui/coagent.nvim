@@ -279,10 +279,20 @@ cmd('CoagentUsage', function(a)
   agent().usage(a.args)
 end, {
   nargs = '?',
-  desc = 'Show Copilot usage / remaining quota and token usage (billing: open the GitHub billing page)',
+  desc = 'Show Copilot usage / remaining quota and token usage (context: visual breakdown; billing: GitHub billing page)',
   complete = function()
-    return { 'billing' }
+    return { 'context', 'tokens', 'billing' }
   end,
+})
+cmd('CoagentContext', function()
+  agent().context_breakdown()
+end, {
+  desc = 'Visual context window & token breakdown (user prompts, model output, tools, harness, prompt cache)',
+})
+cmd('CoagentTokens', function()
+  agent().context_breakdown()
+end, {
+  desc = 'Alias for :CoagentContext (visual token & prompt cache breakdown)',
 })
 cmd('CoagentTerminal', function(a)
   agent().terminal(a.args)

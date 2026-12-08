@@ -3396,15 +3396,30 @@ local function token_lines()
   return lines
 end
 
+--- Open the visual context window & token breakdown float (:CoagentContext / /context).
+function M.context_breakdown()
+  local c = M.controller()
+  return require('coagent.ui.tokens').open(c, {
+    on_usage = function()
+      M.usage('')
+    end,
+    icons = (config.options.ui or {}).icons,
+  })
+end
+M.tokens = M.context_breakdown
+
 --- Show Copilot usage / remaining quota in a float.
 --- `:CoagentUsage billing` opens GitHub's billing page instead.
+--- `:CoagentUsage context` (or `tokens`) opens the color-coded token breakdown.
 ---@param arg string?
 function M.usage(arg)
   arg = vim.trim(arg or '')
   if arg == 'billing' then
     return M.open_billing()
+  elseif arg == 'context' or arg == 'tokens' then
+    return M.context_breakdown()
   elseif arg ~= '' then
-    notify('unknown argument: ' .. arg .. ' (expected: billing)', vim.log.levels.WARN)
+    notify('unknown argument: ' .. arg .. ' (expected: context, tokens, billing)', vim.log.levels.WARN)
     return
   end
   M.refresh_usage(function(usage, err)
@@ -3468,20 +3483,25 @@ function M.usage(arg)
       table.insert(lines, '    higher effort uses more reasoning tokens; ignored with the "auto" model (/effort)')
     end
     local ctx = state.controller and state.controller.session.context
-    if ctx and ctx.max then
-      local used = ctx.reported or ctx.estimate or 0
+    if state.controller then
+      local bd = require('coagent.agent.token_breakdown').compute(state.controller)
+      local fmt = require('coagent.ui.tokens').fmt_tok
       table.insert(lines, '')
-      table.insert(lines, '  Context (last request)')
-      table.insert(lines, string.format('    used     %d tokens%s', used, ctx.reported and '' or ' (estimated)'))
-      table.insert(lines, string.format('    window   %d tokens (%.0f%% used)', ctx.max, used / ctx.max * 100))
-      table.insert(lines, string.format('    compact  above %d tokens', ctx.budget or 0))
-      if (ctx.elided or 0) + (ctx.dropped or 0) > 0 then
+      table.insert(lines, string.format('  Context breakdown (%s · %s)', tostring(bd.model), tostring(bd.harness_profile)))
+      table.insert(lines, string.format('    window   %s / %s tokens (%.1f%% used%s)', fmt(bd.used), fmt(bd.window), bd.used_pct, bd.calibrated and ', API-calibrated' or ', estimated'))
+      table.insert(lines, string.format('    messages %s (user %s · model %s · tools %s)', fmt(bd.messages_total), fmt(bd.segments.user_prompts), fmt(bd.segments.assistant_output), fmt(bd.segments.tool_outputs)))
+      table.insert(lines, string.format('    harness  %s (prompt %s · tools %s · skills/mem %s)', fmt(bd.harness_total), fmt(bd.segments.system_prompt), fmt(bd.segments.builtin_tools + bd.segments.mcp_tools), fmt(bd.segments.skills + bd.segments.memory_files)))
+      table.insert(lines, string.format('    reserve  %s compact buffer · %s free  (compact > %s)', fmt(bd.buffer), fmt(bd.free), fmt(bd.budget)))
+      if bd.cache.last.available then
+        table.insert(lines, string.format('    cache    %.1f%% hit (cached %s · write %s · uncached %s · out %s)', bd.cache.last.hit_pct, fmt(bd.cache.last.cached_tokens), fmt(bd.cache.last.cache_write_tokens), fmt(bd.cache.last.uncached_input), fmt(bd.cache.last.output_tokens)))
+      end
+      if ctx and ((ctx.elided or 0) + (ctx.dropped or 0) > 0) then
         table.insert(lines, string.format('    history  %d tokens in session; %d outputs shortened, %d old messages summarized', ctx.full or 0, ctx.elided or 0, ctx.dropped or 0))
       end
     end
     table.insert(lines, '')
     table.insert(lines, '  Exact billing: :CoagentUsage billing (' .. Usage.BILLING_URL .. ')')
-    table.insert(lines, '  (cached up to 5 minutes; q to close)')
+    table.insert(lines, '  (cached up to 5 minutes; t visual breakdown · q to close)')
     local buf = vim.api.nvim_create_buf(false, true)
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
     vim.bo[buf].bufhidden = 'wipe'
@@ -3506,6 +3526,10 @@ function M.usage(arg)
         pcall(vim.api.nvim_win_close, win, true)
       end, { buffer = buf, nowait = true })
     end
+    vim.keymap.set('n', 't', function()
+      pcall(vim.api.nvim_win_close, win, true)
+      M.context_breakdown()
+    end, { buffer = buf, nowait = true, desc = 'Open visual token breakdown' })
   end)
 end
 
