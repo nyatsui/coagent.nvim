@@ -87,7 +87,20 @@ local defaults = {
     gate_model = nil, -- nil = strong_model, else the lead's
     critic_model = nil, -- nil = strong_model, else the lead's, else the author's own (fresh context); best another family
     gate = { max_brief_bytes = 24000, answer_min_chars = 400 }, -- shorter answers without changes are not checked
-    critic = { max_brief_bytes = 24000, answer_min_chars = 400, tools = 'read', max_tool_steps = 4, max_tool_result_bytes = 4000 },
+    critic = { max_brief_bytes = 24000, tools = 'read', max_tool_steps = 4, max_tool_result_bytes = 4000 },
+    -- Unified trigger gate shared by `critic` and `supervisor` (no answer-length
+    -- heuristics). When files were edited, both run immediately (0 extra calls).
+    -- When no files were edited, decides whether review/supervision is needed:
+    -- skips pure dialogue/consultations and ambiguous tasks where the agent is
+    -- legitimately asking the user to clarify/confirm.
+    --   'auto'       (default): lightweight check on a cheap model
+    --   'edits_only' : only trigger critic & supervisor when files were edited
+    --   'always'     : always run critic & supervisor
+    review_gate = {
+      mode = 'auto', -- 'auto' | 'edits_only' | 'always'
+      model = nil, -- nil = judge.model, else worker_model, else builder_model
+      timeout_ms = 10000,
+    },
     -- Autonomous supervisor (`/supervise [on|off|default|<task>]`, `:CoagentSupervise`):
     -- acts on your behalf toward the overall goal (continues premature stops,
     -- re-reviews lightweight judge blocks on supervisor_model, and guides
@@ -101,7 +114,7 @@ local defaults = {
       allow_judge_override = true, -- re-review lightweight judge blocks on supervisor_model
       auto_resume = true, -- use supervisor_model + ledger goal context for step/tool/time limit auto-resume
       max_extensions = 5, -- max limit extensions when supervisor is active
-      tools = 'read', -- read-only verification tools for goal checks ('read' | 'none')
+      tools = 'none', -- 'none' (default: 1 request per round, no tool schema overhead) | 'read'
       max_tool_steps = 4,
       max_tool_result_bytes = 4000,
       max_brief_bytes = 24000,
@@ -1085,6 +1098,10 @@ function M.setup(opts)
   local fc = (M.options.roles or {}).final_check
   if not require('coagent.agent.roles').valid_final_check(fc) then
     vim.notify(string.format("[coagent] roles.final_check = %q is not 'off' | 'gate' | 'critic'; 'off' is used", tostring(fc)), vim.log.levels.WARN)
+  end
+  local rgm = ((M.options.roles or {}).review_gate or {}).mode
+  if not require('coagent.agent.review_gate').valid_mode(rgm) then
+    vim.notify(string.format("[coagent] roles.review_gate.mode = %q is not 'auto' | 'edits_only' | 'always'; 'auto' is used", tostring(rgm)), vim.log.levels.WARN)
   end
   if opts and opts.auto and opts.auto.protected_globs then
     M.options.auto.protected_globs = opts.auto.protected_globs

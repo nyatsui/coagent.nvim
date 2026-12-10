@@ -5,6 +5,7 @@ local agent = require('coagent.agent')
 local Roles = require('coagent.agent.roles')
 local FinalCheck = require('coagent.agent.final_check')
 local Supervisor = require('coagent.agent.supervisor')
+local ReviewGate = require('coagent.agent.review_gate')
 local Judge = require('coagent.agent.judge')
 
 local function build(root, handler, cfg)
@@ -125,36 +126,45 @@ describe('big-picture critic upgrade', function()
     root = h.workspace({ ['src/train.py'] = 'print("ok")\n' })
   end)
 
-  it('passes ledger goals/status and overall session request to critic and catches short premature stops after tool calls', function()
+  it('passes ledger goals/status and overall session request to critic and skips dialogue while catching short premature stops via unified review_gate', function()
     local builder_turn = 0
+    local gate_turn = 0
     local r = build(root, function(_, _, req)
-      if req.role == 'critic' then
+      if req.role == 'review_gate' then
+        gate_turn = gate_turn + 1
+        if gate_turn == 1 then
+          return { content = '{"decision":"skip","category":"dialogue","reason":"user is just sharing context"}' }
+        end
+        return { content = '{"decision":"review","category":"premature_stop","reason":"clear execution request stopped early"}' }
+      elseif req.role == 'critic' then
         return { content = '1. You only inspected src/train.py and stopped early; implement the validation split required by the project goal.' }
       elseif req.role ~= 'builder' then
         return { content = '{}' }
       end
       builder_turn = builder_turn + 1
       if builder_turn == 1 then
-        return { content = 'Noted.' }
+        return { content = string.rep('Noted, happy to discuss the architecture in detail. ', 12) } -- even a long dialogue skips!
       elseif builder_turn == 2 then
         return { tool_calls = { { name = 'read_file', arguments = { path = 'src/train.py' } } } }
       elseif builder_turn == 3 then
-        -- Short premature stop after a tool call (< 400 chars, no edits): must still be reviewed by critic
+        -- Short premature stop: still reviewed by critic via review_gate!
         return { content = 'I read src/train.py. Should I continue?' }
       end
       return { content = 'Completed the follow-up.' }
     end, {
       ledger = { auto_update = false },
-      roles = { final_check = 'critic', critic_model = 'opus-5.5' },
+      roles = { final_check = 'critic', critic_model = 'opus-5.5', review_gate = { mode = 'auto', model = 'cheap-gate' } },
     })
 
     seed_ledger(r.c, 'Reach 90% validation accuracy with a proper train/val split.', 'Still missing train/val split.')
 
-    -- Turn 1: short pure Q&A with 0 tool calls -> skipped
-    run(r, 'remember this goal')
+    -- Turn 1: long pure dialogue -> review_gate skips critic (0 Opus calls!)
+    local d1 = run(r, 'let us discuss this goal')
     assert.are.equal(0, #by_role(r, 'critic'))
+    assert.is_truthy(d1.final_check:find('skipped (dialogue)', 1, true))
+    assert.are.equal('cheap-gate', by_role(r, 'review_gate')[1].model)
 
-    -- Turn 2: tool call + short premature stop -> reviewed by critic with ledger + earlier session request!
+    -- Turn 2: short premature stop -> review_gate triggers critic with ledger + earlier session request!
     local d = run(r, 'go ahead and implement it')
     assert.are.equal('COMPLETED', d.state)
     local critics = by_role(r, 'critic')
@@ -163,9 +173,122 @@ describe('big-picture critic upgrade', function()
     assert.is_truthy(brief:find('Project goals & status', 1, true))
     assert.is_truthy(brief:find('Reach 90% validation accuracy', 1, true))
     assert.is_truthy(brief:find('Overall session request', 1, true))
-    assert.is_truthy(brief:find('remember this goal', 1, true))
+    assert.is_truthy(brief:find('let us discuss this goal', 1, true))
     assert.is_truthy(critics[1].system_prompt:find('Goal alignment', 1, true))
     assert.is_truthy(critics[1].system_prompt:find('consultations', 1, true))
+  end)
+end)
+
+describe('unified review_gate shared by critic and supervisor', function()
+  local root
+
+  before_each(function()
+    root = h.workspace({ ['src/app.py'] = 'x = 1\n' })
+  end)
+
+  it('skips BOTH critic and supervisor with ONE cheap gate call on dialogue and ambiguous clarification (regardless of length)', function()
+    local r = build(root, function(_, _, req)
+      if req.role == 'review_gate' then
+        return { content = '{"decision":"skip","category":"clarify","reason":"goal is ambiguous and agent asks user to choose"}' }
+      elseif req.role == 'critic' or req.role == 'supervisor' then
+        error('critic/supervisor must not run when review_gate returns skip')
+      end
+      return { content = string.rep('Before editing, could you clarify whether we should optimize latency or accuracy? ', 10) }
+    end, {
+      judge = { model = 'cheap-luna' },
+      roles = {
+        preset = 'lead',
+        lead_model = 'gpt-6.1',
+        worker_model = 'cheap-luna',
+        final_check = 'critic',
+        critic_model = 'opus-5.5',
+        supervisor = true,
+        review_gate = { mode = 'auto' },
+      },
+    })
+
+    local d = run(r, 'improve the model')
+    assert.are.equal('COMPLETED', d.state)
+    -- Only 1 cheap review_gate call shared by both critic & supervisor; 0 Opus calls!
+    local gates = by_role(r, 'review_gate')
+    assert.are.equal(1, #gates)
+    assert.are.equal('cheap-luna', gates[1].model)
+    assert.are.equal(0, #by_role(r, 'critic'))
+    assert.are.equal(0, #by_role(r, 'supervisor'))
+    assert.is_truthy(d.final_check:find('skipped (clarify)', 1, true))
+  end)
+
+  it('triggers BOTH critic and supervisor with ONE shared gate call even on a very short premature stop', function()
+    local b_step = 0
+    local r = build(root, function(_, _, req)
+      if req.role == 'review_gate' then
+        return { content = '{"decision":"review","category":"premature_stop","reason":"unambiguous task stopped prematurely"}' }
+      elseif req.role == 'critic' then
+        return { content = 'LGTM' }
+      elseif req.role == 'supervisor' then
+        return { content = 'DONE: checked' }
+      end
+      b_step = b_step + 1
+      return { content = 'Ready. Proceed?' } -- 15 chars, 0 tool calls, 0 edits -> still triggers!
+    end, {
+      roles = {
+        final_check = 'critic',
+        critic_model = 'opus-5.5',
+        supervisor = true,
+        review_gate = { mode = 'auto', model = 'cheap-luna' },
+      },
+    })
+
+    local d = run(r, 'implement feature X now')
+    assert.are.equal('COMPLETED', d.state)
+    assert.are.equal(1, #by_role(r, 'review_gate'))
+    assert.are.equal(1, #by_role(r, 'critic'))
+    assert.are.equal(1, #by_role(r, 'supervisor'))
+  end)
+
+  it('bypasses review_gate (0 extra calls) when files were edited, and supports edits_only mode', function()
+    -- 1. With edits in mode = 'auto': 0 review_gate calls
+    local b_step = 0
+    local r_edit = build(root, function(_, _, req)
+      if req.role == 'review_gate' then
+        error('review_gate should not be called when files were edited')
+      elseif req.role == 'critic' then
+        return { content = 'LGTM' }
+      elseif req.role == 'supervisor' then
+        return { content = 'DONE: ok' }
+      end
+      b_step = b_step + 1
+      if b_step == 1 then
+        return { tool_calls = { { name = 'edit_file', arguments = { path = 'src/app.py', old_string = 'x = 1', new_string = 'x = 2' } } } }
+      end
+      return { content = 'Done.' }
+    end, {
+      roles = { final_check = 'critic', critic_model = 'opus-5.5', supervisor = true, review_gate = { mode = 'auto' } },
+    })
+    run(r_edit, 'change x')
+    assert.are.equal(0, #by_role(r_edit, 'review_gate'))
+    assert.are.equal(1, #by_role(r_edit, 'critic'))
+    assert.are.equal(1, #by_role(r_edit, 'supervisor'))
+
+    -- 2. mode = 'edits_only' with no edits: skips both with 0 gate calls
+    local r_eo = build(root, function(_, _, req)
+      if req.role == 'review_gate' or req.role == 'critic' or req.role == 'supervisor' then
+        error('should skip without calling review_gate/critic/supervisor')
+      end
+      return { content = string.rep('Detailed explanation. ', 30) }
+    end, {
+      roles = { final_check = 'critic', critic_model = 'opus-5.5', supervisor = true, review_gate = { mode = 'edits_only' } },
+    })
+    run(r_eo, 'explain how it works')
+    assert.are.equal(0, #by_role(r_eo, 'review_gate'))
+    assert.are.equal(0, #by_role(r_eo, 'critic'))
+    assert.are.equal(0, #by_role(r_eo, 'supervisor'))
+
+    -- 3. ReviewGate.parse handles valid and invalid JSON
+    local pv = ReviewGate.parse('{"decision":"skip","category":"clarify","reason":"needs user choice"}')
+    assert.are.equal('skip', pv.decision)
+    assert.are.equal('clarify', pv.category)
+    assert.is_nil(ReviewGate.parse('garbage'))
   end)
 end)
 
@@ -208,10 +331,49 @@ describe('autonomous supervisor: goal-driven continuation', function()
     local sups = by_role(r, 'supervisor')
     assert.are.equal(2, #sups)
     assert.are.equal('opus-5.5', sups[1].model)
-    assert.is_truthy(sups[1].messages[1].content:find('Upgrade x from 1 to 2', 1, true))
+    -- Optimization 2: tools default to 'none' (no tool schemas sent)
+    assert.are.same({}, sups[1].tools)
+    -- Optimization 1: Round 1 has full goal context; Round 2 sends incremental delta only
+    local r1 = sups[1].messages[1].content
+    assert.is_truthy(r1:find('Overall session request', 1, true))
+    assert.is_truthy(r1:find('Upgrade x from 1 to 2', 1, true))
+    local r2 = sups[2].messages[#sups[2].messages].content
+    assert.is_falsy(r2:find('Overall session request', 1, true))
+    assert.is_falsy(r2:find('Project goals & status', 1, true))
+    assert.is_falsy(r2:find('Current diff:', 1, true))
+    assert.is_truthy(r2:find('New actions since the last supervisor check', 1, true))
+    assert.is_truthy(r2:find('Changed files so far', 1, true))
+    assert.is_truthy(r2:find('src/app.py', 1, true))
     assert.are.equal('x = 2\n', table.concat(vim.fn.readfile(root .. '/src/app.py'), '\n') .. '\n')
     assert.is_truthy(d.supervisor:find('continued 1x, done', 1, true))
     assert.is_truthy(r.c.session.usage_totals.roles.supervisor)
+  end)
+
+  it('skips full diff in supervisor when critic already reviewed the current diff', function()
+    local b_step = 0
+    local r = build(root, function(_, _, req)
+      if req.role == 'critic' then
+        return { content = 'LGTM' }
+      elseif req.role == 'supervisor' then
+        return { content = 'DONE: all good.' }
+      end
+      b_step = b_step + 1
+      if b_step == 1 then
+        return { tool_calls = { { name = 'edit_file', arguments = { path = 'src/app.py', old_string = 'x = 1', new_string = 'x = 2' } } } }
+      end
+      return { content = 'Updated x to 2.' }
+    end, {
+      roles = { final_check = 'critic', critic_model = 'opus-5.5', supervisor = true },
+    })
+
+    local d = run(r, 'update x')
+    assert.are.equal('COMPLETED', d.state)
+    local sups = by_role(r, 'supervisor')
+    assert.are.equal(1, #sups)
+    local brief = sups[1].messages[1].content
+    assert.is_truthy(brief:find('diff already reviewed by final check', 1, true))
+    assert.is_falsy(brief:find('Current diff:', 1, true))
+    assert.is_truthy(brief:find('src/app.py', 1, true))
   end)
 
   it('respects NEED_USER and consultation DONE without forcing execution', function()
@@ -219,7 +381,7 @@ describe('autonomous supervisor: goal-driven continuation', function()
       if req.role == 'supervisor' then
         return { content = 'NEED_USER: The user should pick between option A and option B.' }
       end
-      return { content = 'There are two options: A (fast) and B (accurate). Which do you prefer?' }
+      return { content = string.rep('There are two options: A (fast) and B (accurate). Which do you prefer? ', 7) }
     end, {
       roles = { supervisor = true, supervisor_model = 'opus-5.5' },
     })
@@ -503,7 +665,7 @@ describe('autonomous supervisor: limit auto-resume and spending/stop boundaries'
         end)
         return { hang = true }
       end
-      return { content = 'Draft answer.' }
+      return { content = string.rep('Draft answer with details. ', 20) }
     end, {
       roles = { supervisor = true, supervisor_model = 'opus-5.5' },
     })
@@ -528,7 +690,7 @@ describe('/supervise slash command and /new carry', function()
       if req.role == 'supervisor' then
         return { content = 'DONE: ok' }
       end
-      return { content = 'Task done.' }
+      return { content = string.rep('Task done with full summary. ', 18) }
     end)
     app.setup({
       backend = backend,

@@ -85,6 +85,11 @@ function M.config(root, extra)
   if not (extra and extra.ledger and extra.ledger.auto_create ~= nil) then
     cfg.ledger.auto_create = false
   end
+  -- review_gate makes a lightweight request on non-edit turns; supervisor_spec
+  -- tests mode = 'auto' / 'edits_only' explicitly
+  if not (extra and extra.roles and extra.roles.review_gate ~= nil) then
+    cfg.roles.review_gate.mode = 'always'
+  end
   -- never pick up the developer's own ~/.config/coagent/skills (lists replace)
   cfg.skills.paths = extra and extra.skills and extra.skills.paths or {}
   return cfg

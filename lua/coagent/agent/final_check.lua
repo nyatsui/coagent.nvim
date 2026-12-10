@@ -283,6 +283,7 @@ local function gate(ctrl, gen, answer, roles)
   local verdict, reason = M.parse_gate(text)
   if verdict == 'accept' then
     t.final_check_result = 'gate: accepted by ' .. roles.gate_model
+    t.final_check_reviewed_edit_seq = t.edit_seq
     return nil
   elseif verdict == nil then
     t.final_check_result = 'gate: unclear answer, the draft stands'
@@ -313,7 +314,13 @@ local function critic(ctrl, gen, answer, roles)
   if not model then
     return nil
   end
-  if not t.edit_seq and (t.tool_calls or 0) == 0 and #vim.trim(answer or '') < (tonumber(opts.answer_min_chars) or 400) then
+  local ReviewGate = require('coagent.agent.review_gate')
+  local gate_v, stopped = ReviewGate.check(ctrl, gen, answer)
+  if stopped or ctrl.gen ~= gen then
+    return nil, true
+  end
+  if gate_v and gate_v.decision == 'skip' then
+    t.final_check_result = 'critic: skipped (' .. tostring(gate_v.category) .. ')'
     return nil
   end
   if M.family(model) == M.family(author) and not ctrl.critic_family_noted then
@@ -337,6 +344,7 @@ local function critic(ctrl, gen, answer, roles)
   end
   if Advisor.is_lgtm(text) then
     t.final_check_result = 'critic: no issues found by ' .. model
+    t.final_check_reviewed_edit_seq = t.edit_seq
     return nil
   end
   t.final_check_result = 'critic: revised after points from ' .. model

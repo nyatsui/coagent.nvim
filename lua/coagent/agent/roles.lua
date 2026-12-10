@@ -144,6 +144,7 @@ end
 ---@field critic_model string? the critic the user chose (final_check.critic_for picks one)
 ---@field gate_opts table
 ---@field critic_opts table
+---@field review_gate table
 ---@field supervisor boolean
 ---@field supervisor_model string?
 ---@field supervisor_opts table
@@ -290,7 +291,8 @@ function M.resolve(config, session, builder_model)
     gate_model = r.gate_model or strong or lead_model,
     critic_model = r.critic_model,
     gate_opts = vim.tbl_extend('force', { max_brief_bytes = 24000, answer_min_chars = 400 }, r.gate or {}),
-    critic_opts = vim.tbl_extend('force', { max_brief_bytes = 24000, answer_min_chars = 400, tools = 'read', max_tool_steps = 4, max_tool_result_bytes = 4000 }, r.critic or {}),
+    critic_opts = vim.tbl_extend('force', { max_brief_bytes = 24000, tools = 'read', max_tool_steps = 4, max_tool_result_bytes = 4000 }, r.critic or {}),
+    review_gate = vim.tbl_extend('force', { mode = 'auto', model = nil, timeout_ms = 10000 }, r.review_gate or {}),
     supervisor = sup_enabled,
     supervisor_model = supervisor_model,
     supervisor_opts = vim.tbl_extend('force', {
@@ -299,7 +301,7 @@ function M.resolve(config, session, builder_model)
       allow_judge_override = true,
       auto_resume = true,
       max_extensions = 5,
-      tools = 'read',
+      tools = 'none',
       max_tool_steps = 4,
       max_tool_result_bytes = 4000,
       max_brief_bytes = 24000,

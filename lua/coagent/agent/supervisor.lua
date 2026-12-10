@@ -199,7 +199,28 @@ local function changes_diff(ctrl)
   return table.concat(parts, '\n')
 end
 
+--- Compact changed-files list (1 line per changed file) used when the full diff
+--- was already reviewed by critic/gate or in Round 2+ incremental briefs.
+---@param ctrl Coagent.Controller
+---@return string
+local function changed_files_summary(ctrl)
+  local lines = {}
+  for _, ch in ipairs(ctrl.session.changes:list()) do
+    if ch.status ~= 'unchanged' then
+      local mark = ({ added = 'A', modified = 'M', deleted = 'D' })[ch.status] or '?'
+      table.insert(lines, string.format('- %s %s (+%d/-%d)', mark, ch.rel, ch.added or 0, ch.removed or 0))
+    end
+  end
+  return table.concat(lines, '\n')
+end
+
 --- Build the big-picture brief for Supervisor's end-of-turn check.
+--- Round 1 sends the full goal context (session request + project ledger), which
+--- stays prompt-cached in `t.supervisor_advisor.history`. Round 2+ sends only
+--- the incremental delta (new actions since the last check, changed-file list,
+--- verification, and the agent's latest message) to keep token cost minimal.
+--- When critic/gate already reviewed the exact current diff, sends only the
+--- compact changed-files summary instead of duplicating the full diff.
 ---@param ctrl Coagent.Controller
 ---@param answer string?
 ---@param opts table
@@ -209,30 +230,52 @@ end
 local function build_brief(ctrl, answer, opts, round, max_rounds)
   local Judge = require('coagent.agent.judge')
   local t = ctrl.task
-  local parts = {
-    string.format('Supervisor checkpoint (round %d of at most %d).', round, max_rounds),
-    'Overall session request:\n' .. util.clip(Judge.user_request(ctrl, 4000), 4000),
-  }
-  local goal_ctx = FinalCheck.ledger_goal_context(ctrl, 3000)
-  if goal_ctx then
-    table.insert(parts, 'Project goals & status (ledger):\n' .. goal_ctx)
+  local parts = {}
+  if round == 1 then
+    table.insert(parts, string.format('Supervisor checkpoint (round %d of at most %d).', round, max_rounds))
+    table.insert(parts, 'Overall session request:\n' .. util.clip(Judge.user_request(ctrl, 4000), 4000))
+    local goal_ctx = FinalCheck.ledger_goal_context(ctrl, 3000)
+    if goal_ctx then
+      table.insert(parts, 'Project goals & status (ledger):\n' .. goal_ctx)
+    end
+  else
+    table.insert(parts, string.format('Supervisor checkpoint (round %d of at most %d). Overall request and project ledger from round 1 still apply.', round, max_rounds))
   end
-  local digest = ctrl:_progress_digest(t.item_start)
+
+  local from_item = round == 1 and t.item_start or (t.supervisor_last_item or t.item_start)
+  local digest = ctrl:_progress_digest(from_item)
   if digest and digest ~= '' then
-    table.insert(parts, 'Actions taken in this task:\n' .. util.clip(digest, 5000))
+    local label = round == 1 and 'Actions taken in this task:\n' or 'New actions since the last supervisor check:\n'
+    table.insert(parts, label .. util.clip(digest, round == 1 and 5000 or 3000))
   end
+
+  if t.final_check_result then
+    table.insert(parts, 'Final check: ' .. tostring(t.final_check_result))
+  end
+
   local v = ctrl:_verification()
   if t.edit_seq then
     table.insert(parts, 'Verification: ' .. v.status .. (v.command and (' (' .. v.command .. ' -> ' .. tostring(v.summary) .. ')') or ''))
   end
+
   table.insert(parts, 'Latest message from the agent:\n' .. util.clip(vim.trim(answer or ''), 4000))
+
   if t.edit_seq then
-    local max_bytes = tonumber(opts.max_brief_bytes) or 24000
-    local room = max_bytes - #table.concat(parts, '\n\n') - 200
-    if room > 1000 then
-      local diff = changes_diff(ctrl)
-      if diff ~= '' then
-        table.insert(parts, 'Current diff:\n' .. util.truncate_middle(diff, room))
+    local already_reviewed = t.final_check_ran and t.final_check_reviewed_edit_seq ~= nil and t.final_check_reviewed_edit_seq == t.edit_seq
+    if round > 1 or already_reviewed then
+      local summary = changed_files_summary(ctrl)
+      if summary ~= '' then
+        local heading = already_reviewed and 'Changed files (diff already reviewed by final check):\n' or 'Changed files so far:\n'
+        table.insert(parts, heading .. util.clip(summary, 2000))
+      end
+    else
+      local max_bytes = tonumber(opts.max_brief_bytes) or 24000
+      local room = max_bytes - #table.concat(parts, '\n\n') - 200
+      if room > 1000 then
+        local diff = changes_diff(ctrl)
+        if diff ~= '' then
+          table.insert(parts, 'Current diff:\n' .. util.truncate_middle(diff, room))
+        end
       end
     end
   end
@@ -280,6 +323,18 @@ function M.after_turn(ctrl, gen, answer)
   local opts = roles.supervisor_opts or {}
   local max_rounds = math.max(0, tonumber(opts.max_rounds) or 5)
   local rounds = t.supervisor_rounds or 0
+
+  -- Unified trigger gate shared with `critic` (cached per turn): skips pure
+  -- dialogue / consultations and ambiguous tasks where the agent is asking the
+  -- user to clarify/confirm, without relying on answer length.
+  local ReviewGate = require('coagent.agent.review_gate')
+  local gate_v, stopped = ReviewGate.check(ctrl, gen, answer)
+  if stopped or ctrl.gen ~= gen then
+    return nil, true
+  end
+  if gate_v and gate_v.decision == 'skip' then
+    return nil
+  end
 
   -- No-progress brake: if Supervisor already nudged and the agent took zero
   -- actions and made zero edits in the following turn, stop and hand back.
@@ -343,6 +398,7 @@ function M.after_turn(ctrl, gen, answer)
     t.supervisor_rounds = rounds + 1
     t.supervisor_last_tools = t.tool_calls or 0
     t.supervisor_last_edits = t.edit_seq or 0
+    t.supervisor_last_item = #ctrl.session.items + 1
     if item then
       item.verdict = 'continue'
       item.lgtm = false

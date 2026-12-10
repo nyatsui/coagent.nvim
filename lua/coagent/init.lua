@@ -3584,7 +3584,7 @@ function M.usage(arg)
       table.insert(lines, '')
       table.insert(lines, '  Requests by role (this session)')
       -- known roles in this order, then any other (summary, skills, ...)
-      local order = { 'builder', 'worker', 'explorer', 'advisor', 'gate', 'critic', 'supervisor', 'judge', 'judge_review', 'progress', 'keepalive', 'ledger' }
+      local order = { 'builder', 'worker', 'explorer', 'advisor', 'gate', 'critic', 'supervisor', 'review_gate', 'judge', 'judge_review', 'progress', 'keepalive', 'ledger' }
       local listed = {}
       for _, r in ipairs(order) do
         listed[r] = true

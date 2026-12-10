@@ -600,12 +600,18 @@ Neovim にフォーカスが無いとき、承認待ち・完了・失敗・上�
 
 - **最後の確認** — `roles.preset` はタスクの間の体制、`roles.final_check`（`/finalcheck`）はタスクを終える前の確認を決める。どの preset とも組み合わせられる
   - `gate`: 品質ゲートが下書きを 1 リクエストで確認。`ESCALATE` なら強いモデルが引き継いで修正（`lead` と `/strong` は自分で修正）。同じチェックが 2 回続けて失敗しても引き継ぐ
-  - `critic`: 批評役が読み取り専用でレビューし、書いたモデルが 1 回だけ修正。セッション全体の依頼とプロジェクト台帳（goals / status / 実験ログ）も参照し、局所的なバグだけでなく全体目標とのずれや途中停止も指摘（質問や設計相談では不要な編集を求めない）
+  - `critic`: 批評役が読み取り専用でレビューし、書いたモデルが 1 回だけ修正。セッション全体の依頼とプロジェクト台帳（goals / status / 実験ログ）も参照し、局所的なバグだけでなく全体目標とのずれや途中停止も指摘
   - どちらも 1 タスク最大 1 回。計画は対象外で、アドバイザーの最終レビューの代わりに動く（途中の節目はそのまま）。権限は変わらない
   - 詳細とトークンの目安は README_ja.md の「最後の確認」
 
+- **共通の起動判定（`roles.review_gate`）** — `critic` と `supervisor` で文字数ではなく意図ベースの共通判定を使用
+  - ファイル編集があるターンは即起動（追加リクエストなし）
+  - 編集がないターンは安価なモデル（`roles.review_gate.model` → `judge.model` → `worker_model` → `builder_model`）で 1 回だけ判定し、**対話・設計相談（`dialogue`）** や **目標・手段が曖昧でユーザーへ確認を求めている状態（`clarify`）** なら `critic` も `supervisor` も起動せずにスキップ（高単価モデルの消費ゼロ）
+  - 編集なしでも明確な分析・検証結果の提出（`work`）や、明確な実行指示に対する途中停止（`premature_stop`）なら起動。`roles.review_gate.mode` は `'auto'`（既定）/ `'edits_only'` / `'always'` を選択可
+
 - **自律監督役（Supervisor）** — `roles.supervisor = true` または `/supervise [on|off|default|<task>]`（`:CoagentSupervise`）で有効化。`roles.supervisor_model`（未設定時は `critic_model` → `strong_model` → `lead_model` → `advisor_model`）が人間に代わって全体目標に向けた進行を監督する（`critic` との併用可）
   - **目標達成までの自動継続**: ターン終了時（`critic` の後）に全体依頼・台帳・進捗を見て `DONE` / `CONTINUE: <次の具体指示>` / `NEED_USER: <確認事項>` を判定。設計相談・方針確認・質問・`/plan` 承認待ちは妨げず、`max_rounds` と無行動ブレーキで暴走を防ぐ
+  - **省クレジット設計**: 既定で `supervisor_opts.tools = 'none'`（ツール定義分のトークン削減・1 ラウンド 1 リクエスト）、2 ラウンド目以降は全体依頼・台帳・全 diff を再送せず前回からの差分のみ送信（1 ラウンド目がプロンプトキャッシュ対象）、`critic` 確認済み diff の重複送信を省略、対話中や曖昧な指示の確認待ちは `review_gate` で `critic` ごと自動スキップ
   - **軽量 judge ブロックの再審査**: ハード安全ルールを通過したうえで軽量 judge が止めたコマンドを Supervisor が全体目標と照合して再審査し、安全な低〜中リスク操作だけ許可できる（`supervisor_opts.max_judge_overrides` 上限あり。ユーザーファイル削除・`rm -rf`・ワークスペース外書き込み・認証情報・`ssh`・force push などのハードルールは一切上書き不可）
   - **上限到達時の自動再開支援**: `max_steps` / `max_tool_calls` / `max_duration_ms` 到達時の進捗判定を Supervisor モデル＋台帳目標文脈で実行（手動 `/stop` やトークン/クレジット予算上限は常に人間判断のまま）
 
