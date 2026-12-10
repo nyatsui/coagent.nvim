@@ -400,6 +400,9 @@ local function summary(b, item, o)
   if item.final_check then
     b.line('  Final check: ' .. item.final_check, 'CoagentDim')
   end
+  if item.supervisor then
+    b.line('  Supervisor: ' .. item.supervisor, 'CoagentDim')
+  end
   if item.supervision and #item.supervision > 0 then
     -- every advisor checkpoint of the task and its result
     local parts = {}
@@ -493,7 +496,13 @@ function M.item(item, o)
   elseif item.type == 'advisor' then
     -- one item per checkpoint (name, verdict, the advisor's points)
     local label = require('coagent.agent.advisor').LABEL[item.kind] or 'review'
-    local verdict = item.verdict == 'block' and ' · BLOCK' or (item.verdict == 'points' and ' · points' or (item.verdict == 'lgtm' and ' · LGTM' or (item.verdict == 'escalate' and ' · escalate' or '')))
+    local verdict = item.verdict == 'block' and ' · BLOCK'
+      or (item.verdict == 'points' and ' · points'
+      or (item.verdict == 'lgtm' and ' · LGTM'
+      or (item.verdict == 'escalate' and ' · escalate'
+      or (item.verdict == 'done' and ' · DONE'
+      or (item.verdict == 'continue' and ' · CONTINUE'
+      or (item.verdict == 'need_user' and ' · NEED_USER' or ''))))))
     local head = string.format('%s %s · %s (%s)%s · %s', i.advisor or '#', item.who or 'Advisor', tostring(item.kind or ''), label, verdict, tostring(item.model or ''))
     local r = b.line(head)
     b.hl(r, 0, -1, item.failed and 'CoagentWarn' or (item.verdict == 'block' and 'CoagentError' or 'CoagentSummary'))

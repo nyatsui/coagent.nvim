@@ -958,6 +958,91 @@ function M._finalcheck_text(c)
   return 'Final check: off. ' .. require('coagent.agent.roles').FINAL_CHECK_DESCRIPTION.off .. '.'
 end
 
+--- One line describing the effective autonomous supervisor state.
+---@param c Coagent.Controller
+---@return string
+function M._supervisor_text(c)
+  local r = c:roles()
+  local Supervisor = require('coagent.agent.supervisor')
+  local why = Supervisor.problem(r)
+  if not r.supervisor then
+    return 'Supervisor: off. /supervise on (or /supervise <task>) enables goal-driven supervision.'
+  end
+  if why then
+    return string.format('Supervisor: on, NOT RUNNING: %s.', why)
+  end
+  local opts = r.supervisor_opts or {}
+  local caps = {}
+  table.insert(caps, string.format('up to %d continuation rounds', tonumber(opts.max_rounds) or 5))
+  if opts.allow_judge_override ~= false then
+    table.insert(caps, string.format('judge re-review (max %d overrides; never hard rules)', tonumber(opts.max_judge_overrides) or 3))
+  end
+  if opts.auto_resume ~= false then
+    table.insert(caps, string.format('limit auto-resume (max %d extensions; never budgets or /stop)', tonumber(opts.max_extensions) or 5))
+  end
+  return string.format('Supervisor: on (%s). %s.', tostring(r.supervisor_model), table.concat(caps, '; '))
+end
+
+--- `/supervise [on|off|default|<task>]`: enable/disable autonomous goal
+--- supervision for this session, or run one task supervised. No argument: pick.
+---@param arg string?
+---@param opts {range:integer[]?, open:boolean?}?
+---@return boolean ok
+function M.supervise(arg, opts)
+  opts = opts or {}
+  local c = M.controller()
+  local function apply(choice)
+    local val = choice == 'on' and true or (choice == 'off' and false or nil)
+    local ok, err = c:set_supervisor(val)
+    if not ok then
+      c:notice('error', '/supervise: ' .. tostring(err))
+      return false
+    end
+    c:notice('info', M._supervisor_text(c))
+    return true
+  end
+  local trimmed = vim.trim(arg or '')
+  if trimmed == 'on' or trimmed == 'off' or trimmed == 'default' then
+    return apply(trimmed)
+  end
+  if trimmed ~= '' then
+    if opts.open then
+      track_editor()
+      capture_selection(opts.range)
+      M.view():open()
+    end
+    c.source = source()
+    local sel = state.selection
+    state.selection = nil
+    local text = trimmed
+    if sel and opts.range and not text:find('#selection', 1, true) then
+      text = text .. ' #selection'
+    end
+    local ok, err = c:submit(text, { supervisor = true, skip_plan = true, source = c.source, selection = sel, input = '/supervise ' .. trimmed })
+    if not ok then
+      c:notice('warn', '/supervise: ' .. tostring(err))
+    end
+    return ok
+  end
+  local cur = c:roles().supervisor and 'on' or 'off'
+  vim.ui.select({ 'on', 'off', 'default' }, {
+    prompt = 'Autonomous supervisor (current: ' .. cur .. ')',
+    format_item = function(choice)
+      local desc = ({
+        on = 'supervise toward the overall goal, re-review judge blocks, guide limit auto-resumes',
+        off = 'disable autonomous supervisor for this session',
+        default = 'back to the config',
+      })[choice]
+      return string.format('%-8s %s', choice, desc)
+    end,
+  }, function(choice)
+    if choice then
+      apply(choice)
+    end
+  end)
+  return true
+end
+
 --- `/finalcheck [name|default] [task]`: how a result is checked before a task
 --- finishes. With a task: for that task only. No argument: show / pick.
 ---@param arg string?
@@ -2209,7 +2294,7 @@ function M._carry(c)
   }
 end
 
-local ROLE_LABELS = { preset = 'roles', final_check = 'final check', supervision = 'supervision', reasoning_effort = 'effort' }
+local ROLE_LABELS = { preset = 'roles', final_check = 'final check', supervisor = 'supervisor', supervision = 'supervision', reasoning_effort = 'effort' }
 
 --- Apply what M._carry kept to a fresh controller; one line naming what
 --- differs from the config (nil when nothing does).
@@ -2228,7 +2313,7 @@ function M._apply_carry(n, keep)
     local croles = cfg.roles or {}
     local keys = vim.tbl_keys(keep.roles)
     table.sort(keys, function(a, b)
-      local order = { preset = 1, final_check = 2, supervision = 3, reasoning_effort = 4 }
+      local order = { preset = 1, final_check = 2, supervisor = 3, supervision = 4, reasoning_effort = 5 }
       local oa, ob = order[a] or 9, order[b] or 9
       if oa ~= ob then
         return oa < ob
@@ -2544,14 +2629,14 @@ end
 
 --- Pick a model. With a roles preset other than 'single' you first choose
 --- which role (builder / explorer / advisor) to configure.
----@param role 'builder'|'explorer'|'advisor'|'lead'|'worker_strong'|'strong'|'gate'|'critic'|nil
+---@param role 'builder'|'explorer'|'advisor'|'lead'|'worker_strong'|'strong'|'gate'|'critic'|'supervisor'|nil
 function M.select_model(role)
   local c = M.controller()
   local roles = c:roles()
   local function current_of(r)
-    return ({ builder = roles.builder_model, explorer = roles.explorer_model, advisor = roles.advisor_model, lead = roles.lead_model, worker_strong = roles.worker_strong_model, strong = roles.strong_model, gate = roles.gate_model, critic = roles.critic_model })[r]
+    return ({ builder = roles.builder_model, explorer = roles.explorer_model, advisor = roles.advisor_model, lead = roles.lead_model, worker_strong = roles.worker_strong_model, strong = roles.strong_model, gate = roles.gate_model, critic = roles.critic_model, supervisor = roles.supervisor_model })[r]
   end
-  if not role and (roles.preset ~= 'single' or roles.final_check ~= 'off') then
+  if not role and (roles.preset ~= 'single' or roles.final_check ~= 'off' or roles.supervisor) then
     local choices = { 'builder' }
     if roles.lead_wanted then
       table.insert(choices, 1, 'lead')
@@ -2567,6 +2652,9 @@ function M.select_model(role)
       vim.list_extend(choices, { 'strong', 'gate' })
     elseif roles.final_check == 'critic' then
       table.insert(choices, 'critic')
+    end
+    if roles.supervisor then
+      table.insert(choices, 'supervisor')
     end
     vim.ui.select(choices, {
       prompt = 'Model for which role?',
@@ -2808,7 +2896,8 @@ function M.set_roles(preset)
     end
     c:notice('info', 'Model roles: ' .. p .. ' (' .. table.concat(parts, ', ') .. '). Change a role\'s model with :CoagentModel.'
       .. (r.advisor and ('\n' .. M._supervision_text(r) .. ' /supervision changes the level.') or '')
-      .. (r.final_check ~= 'off' and ('\n' .. M._finalcheck_text(c)) or ''))
+      .. (r.final_check ~= 'off' and ('\n' .. M._finalcheck_text(c)) or '')
+      .. (r.supervisor and ('\n' .. M._supervisor_text(c)) or ''))
   end
   if preset and preset ~= '' then
     return apply(preset)
@@ -3495,7 +3584,7 @@ function M.usage(arg)
       table.insert(lines, '')
       table.insert(lines, '  Requests by role (this session)')
       -- known roles in this order, then any other (summary, skills, ...)
-      local order = { 'builder', 'worker', 'explorer', 'advisor', 'gate', 'critic', 'judge', 'judge_review', 'progress', 'keepalive', 'ledger' }
+      local order = { 'builder', 'worker', 'explorer', 'advisor', 'gate', 'critic', 'supervisor', 'judge', 'judge_review', 'progress', 'keepalive', 'ledger' }
       local listed = {}
       for _, r in ipairs(order) do
         listed[r] = true

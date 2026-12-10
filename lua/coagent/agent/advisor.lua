@@ -40,6 +40,7 @@ M.LABEL = {
   PLAN = 'plan review', REPEATED_FAILURE = 'repeated failure', BEFORE_DONE = 'final review', ANSWER = 'answer review',
   BEFORE_RUN = 'before run', RESULTS = 'results review', FAILURE = 'check failed', CRITICAL_EDIT = 'critical edit',
   EVERY_EDIT = 'edit review', PROGRESS = 'progress check', GATE = 'quality gate', CRITIC = 'independent review',
+  SUPERVISOR = 'goal supervision',
 }
 
 -- checkpoints reviewed at most once per task

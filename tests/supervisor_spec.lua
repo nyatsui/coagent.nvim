@@ -1,0 +1,573 @@
+-- Big-picture critic & autonomous supervisor (roles.supervisor, /supervise).
+local h = require('tests.helpers')
+local Mock = require('coagent.backend.mock')
+local agent = require('coagent.agent')
+local Roles = require('coagent.agent.roles')
+local FinalCheck = require('coagent.agent.final_check')
+local Supervisor = require('coagent.agent.supervisor')
+local Judge = require('coagent.agent.judge')
+
+local function build(root, handler, cfg)
+  local backend = Mock.new(handler)
+  local c = agent.build({
+    config = h.config(root, vim.tbl_deep_extend('force', {
+      experiments = { dir = vim.fn.tempname() },
+      ledger = { dir = vim.fn.tempname() },
+      usage = { dir = vim.fn.tempname() },
+    }, cfg or {})),
+    backend = backend,
+  })
+  local r = { c = c, backend = backend, approvals = 0 }
+  c.events:on('done', function(s)
+    r.done = s
+  end)
+  c.events:on('approval_request', function(item)
+    r.approvals = r.approvals + 1
+    vim.schedule(function()
+      c:approve(item.id, { action = 'approve' })
+    end)
+  end)
+  return r
+end
+
+local function run(r, text, opts)
+  r.done = nil
+  local ok, err = r.c:submit(text, opts)
+  assert(ok, err)
+  h.wait(function()
+    return r.done ~= nil
+  end, 15000)
+  assert(r.done, 'not done; state=' .. r.c:state())
+  return r.done
+end
+
+local function by_role(r, role)
+  return vim.tbl_filter(function(q)
+    return q.role == role
+  end, r.backend.requests)
+end
+
+local function notices(r)
+  local out = {}
+  for _, i in ipairs(r.c.session.items) do
+    if i.type == 'notice' then
+      table.insert(out, i.text or '')
+    end
+  end
+  return table.concat(out, '\n')
+end
+
+local function seed_ledger(c, goals_body, status_body)
+  c.ledger:ensure()
+  c.ledger:update_sections('goals', { ['Main objective'] = goals_body })
+  c.ledger:update_sections('status', { ['Current status'] = status_body })
+end
+
+describe('supervisor settings and parsers', function()
+  it('resolves boolean and table config plus model fallback chain', function()
+    -- default: off, no model
+    local r = Roles.resolve({ roles = {} }, {}, 'cheap')
+    assert.is_false(r.supervisor)
+    assert.is_nil(r.supervisor_model)
+    assert.is_truthy(Supervisor.problem(r):find('no supervisor model', 1, true))
+
+    -- falls back to critic_model automatically
+    r = Roles.resolve({ roles = { supervisor = true, critic_model = 'opus-5.5', lead_model = 'gpt-6.1' } }, {}, 'luna')
+    assert.is_true(r.supervisor)
+    assert.are.equal('opus-5.5', r.supervisor_model)
+    assert.is_nil(Supervisor.problem(r))
+
+    -- explicit supervisor_model wins over critic_model
+    r = Roles.resolve({ roles = { supervisor = { enabled = true, max_rounds = 7 }, supervisor_model = 'sup-model', critic_model = 'opus-5.5' } }, {}, 'luna')
+    assert.is_true(r.supervisor)
+    assert.are.equal('sup-model', r.supervisor_model)
+    assert.are.equal(7, r.supervisor_opts.max_rounds)
+
+    -- session boolean toggle preserves config table options
+    r = Roles.resolve({ roles = { supervisor = { enabled = true, max_rounds = 9 }, critic_model = 'opus-5.5' } }, { roles = { supervisor = false } }, 'luna')
+    assert.is_false(r.supervisor)
+    assert.are.equal(9, r.supervisor_opts.max_rounds)
+  end)
+
+  it('parses DONE, CONTINUE, NEED_USER, and strict judge JSON', function()
+    local v, d = Supervisor.parse('DONE: all checks pass')
+    assert.are.equal('done', v)
+    assert.are.equal('all checks pass', d)
+
+    v, d = Supervisor.parse('**CONTINUE**: run the evaluation script and compare metrics')
+    assert.are.equal('continue', v)
+    assert.are.equal('run the evaluation script and compare metrics', d)
+
+    v, d = Supervisor.parse('NEED_USER: choose between approach A and B')
+    assert.are.equal('need_user', v)
+    assert.are.equal('choose between approach A and B', d)
+
+    assert.is_nil(Supervisor.parse('CONTINUE:'))
+    assert.is_nil(Supervisor.parse('Maybe we should think about it.'))
+
+    local jv = Supervisor.parse_judge('{"decision":"allow","risk":"low","reason":"safe eval script"}')
+    assert.are.equal('allow', jv.decision)
+    assert.are.equal('low', jv.risk)
+
+    -- high risk is forced to block even if model returned allow
+    local jv_hi = Supervisor.parse_judge('{"decision":"allow","risk":"high","reason":"risky"}')
+    assert.are.equal('block', jv_hi.decision)
+    assert.is_truthy(jv_hi.reason:find('high risk', 1, true))
+
+    assert.is_nil(Supervisor.parse_judge('not json'))
+  end)
+end)
+
+describe('big-picture critic upgrade', function()
+  local root
+
+  before_each(function()
+    root = h.workspace({ ['src/train.py'] = 'print("ok")\n' })
+  end)
+
+  it('passes ledger goals/status and overall session request to critic and catches short premature stops after tool calls', function()
+    local builder_turn = 0
+    local r = build(root, function(_, _, req)
+      if req.role == 'critic' then
+        return { content = '1. You only inspected src/train.py and stopped early; implement the validation split required by the project goal.' }
+      elseif req.role ~= 'builder' then
+        return { content = '{}' }
+      end
+      builder_turn = builder_turn + 1
+      if builder_turn == 1 then
+        return { content = 'Noted.' }
+      elseif builder_turn == 2 then
+        return { tool_calls = { { name = 'read_file', arguments = { path = 'src/train.py' } } } }
+      elseif builder_turn == 3 then
+        -- Short premature stop after a tool call (< 400 chars, no edits): must still be reviewed by critic
+        return { content = 'I read src/train.py. Should I continue?' }
+      end
+      return { content = 'Completed the follow-up.' }
+    end, {
+      ledger = { auto_update = false },
+      roles = { final_check = 'critic', critic_model = 'opus-5.5' },
+    })
+
+    seed_ledger(r.c, 'Reach 90% validation accuracy with a proper train/val split.', 'Still missing train/val split.')
+
+    -- Turn 1: short pure Q&A with 0 tool calls -> skipped
+    run(r, 'remember this goal')
+    assert.are.equal(0, #by_role(r, 'critic'))
+
+    -- Turn 2: tool call + short premature stop -> reviewed by critic with ledger + earlier session request!
+    local d = run(r, 'go ahead and implement it')
+    assert.are.equal('COMPLETED', d.state)
+    local critics = by_role(r, 'critic')
+    assert.are.equal(1, #critics)
+    local brief = critics[1].messages[1].content
+    assert.is_truthy(brief:find('Project goals & status', 1, true))
+    assert.is_truthy(brief:find('Reach 90% validation accuracy', 1, true))
+    assert.is_truthy(brief:find('Overall session request', 1, true))
+    assert.is_truthy(brief:find('remember this goal', 1, true))
+    assert.is_truthy(critics[1].system_prompt:find('Goal alignment', 1, true))
+    assert.is_truthy(critics[1].system_prompt:find('consultations', 1, true))
+  end)
+end)
+
+describe('autonomous supervisor: goal-driven continuation', function()
+  local root
+
+  before_each(function()
+    root = h.workspace({ ['src/app.py'] = 'x = 1\n' })
+  end)
+
+  it('continues premature stops across rounds until DONE and works alongside critic', function()
+    local b_step, sup_step = 0, 0
+    local r = build(root, function(_, _, req)
+      if req.role == 'critic' then
+        return { content = 'LGTM' }
+      elseif req.role == 'supervisor' then
+        sup_step = sup_step + 1
+        if sup_step == 1 then
+          return { content = 'CONTINUE: Now edit src/app.py to set x = 2 and verify.' }
+        end
+        return { content = 'DONE: src/app.py updated and verified.' }
+      end
+      b_step = b_step + 1
+      if b_step == 1 then
+        return { tool_calls = { { name = 'read_file', arguments = { path = 'src/app.py' } } } }
+      elseif b_step == 2 then
+        return { content = 'I checked src/app.py (x = 1). Ready to proceed if you want.' }
+      elseif b_step == 3 then
+        return { tool_calls = { { name = 'edit_file', arguments = { path = 'src/app.py', old_string = 'x = 1', new_string = 'x = 2' } } } }
+      end
+      return { content = 'Updated src/app.py to x = 2.' }
+    end, {
+      roles = { final_check = 'critic', critic_model = 'opus-5.5', supervisor = true },
+    })
+
+    seed_ledger(r.c, 'Upgrade x from 1 to 2 in src/app.py.', 'Not started.')
+    local d = run(r, 'update x to 2')
+    assert.are.equal('COMPLETED', d.state)
+    assert.are.equal(1, #by_role(r, 'critic'))
+    local sups = by_role(r, 'supervisor')
+    assert.are.equal(2, #sups)
+    assert.are.equal('opus-5.5', sups[1].model)
+    assert.is_truthy(sups[1].messages[1].content:find('Upgrade x from 1 to 2', 1, true))
+    assert.are.equal('x = 2\n', table.concat(vim.fn.readfile(root .. '/src/app.py'), '\n') .. '\n')
+    assert.is_truthy(d.supervisor:find('continued 1x, done', 1, true))
+    assert.is_truthy(r.c.session.usage_totals.roles.supervisor)
+  end)
+
+  it('respects NEED_USER and consultation DONE without forcing execution', function()
+    local r = build(root, function(_, _, req)
+      if req.role == 'supervisor' then
+        return { content = 'NEED_USER: The user should pick between option A and option B.' }
+      end
+      return { content = 'There are two options: A (fast) and B (accurate). Which do you prefer?' }
+    end, {
+      roles = { supervisor = true, supervisor_model = 'opus-5.5' },
+    })
+
+    local d = run(r, 'how should we design this?')
+    assert.are.equal('COMPLETED', d.state)
+    assert.are.equal(1, #by_role(r, 'builder'))
+    assert.are.equal(1, #by_role(r, 'supervisor'))
+    assert.is_truthy(notices(r):find('Supervisor needs your input', 1, true))
+    assert.is_truthy(d.supervisor:find('handed back to user', 1, true))
+  end)
+
+  it('never interferes with /plan approval waits or readonly mode', function()
+    local r = build(root, function(_, _, req)
+      if req.role == 'supervisor' then
+        return { content = 'CONTINUE: should never run' }
+      end
+      return { content = '## Plan\n1. Edit src/app.py' }
+    end, {
+      roles = { supervisor = true, supervisor_model = 'opus-5.5' },
+    })
+
+    run(r, 'plan the refactor', { plan = true })
+    assert.are.equal(0, #by_role(r, 'supervisor'))
+
+    local r_ro = build(root, function(_, _, req)
+      if req.role == 'supervisor' then
+        return { content = 'CONTINUE: should never run' }
+      end
+      return { content = 'Here is the analysis.' }
+    end, {
+      mode = 'readonly',
+      roles = { supervisor = true, supervisor_model = 'opus-5.5' },
+    })
+    run(r_ro, 'explain this architecture')
+    assert.are.equal(0, #by_role(r_ro, 'supervisor'))
+  end)
+
+  it('applies the no-progress brake when the agent takes no actions after a CONTINUE nudge', function()
+    local r = build(root, function(_, _, req)
+      if req.role == 'supervisor' then
+        return { content = 'CONTINUE: do step 2' }
+      end
+      return { content = 'I am waiting for clarification.' }
+    end, {
+      roles = { supervisor = true, supervisor_model = 'opus-5.5', supervisor_opts = { max_rounds = 5 } },
+    })
+
+    local d = run(r, 'do the work')
+    assert.are.equal('COMPLETED', d.state)
+    -- Only 1 supervisor call: after builder replies again with 0 tool calls & 0 edits, no-progress brake stops it!
+    assert.are.equal(1, #by_role(r, 'supervisor'))
+    assert.are.equal(2, #by_role(r, 'builder'))
+    assert.is_truthy(notices(r):find('no actions were taken', 1, true))
+  end)
+
+  it('stops cleanly at max_rounds', function()
+    local n = 0
+    local r = build(root, function(_, _, req)
+      if req.role == 'supervisor' then
+        return { content = 'CONTINUE: inspect another file' }
+      end
+      n = n + 1
+      if n % 2 == 1 then
+        return { tool_calls = { { name = 'list_dir', arguments = { depth = n } } } }
+      end
+      return { content = 'Checked depth ' .. n }
+    end, {
+      roles = { supervisor = true, supervisor_model = 'opus-5.5', supervisor_opts = { max_rounds = 2 } },
+    })
+
+    local d = run(r, 'keep exploring')
+    assert.are.equal('COMPLETED', d.state)
+    assert.are.equal(2, #by_role(r, 'supervisor'))
+    assert.is_truthy(notices(r):find('reached max_rounds (2)', 1, true))
+  end)
+end)
+
+describe('autonomous supervisor: judge escalation and hard-rule boundary', function()
+  local root
+
+  before_each(function()
+    root = h.workspace({ ['run_eval.py'] = 'print("eval_ok")\n', ['important.py'] = 'keep = True\n' })
+  end)
+
+  it('overrides a false-positive lightweight judge block and logs supervisor allowed', function()
+    local b_step = 0
+    local r = build(root, function(_, _, req)
+      if req.role == 'judge' then
+        return { content = '{"decision":"ask","risk":"medium","reason":"runs a custom python script"}' }
+      elseif req.role == 'supervisor' then
+        if req.system_prompt == Supervisor.JUDGE_PROMPT then
+          return { content = '{"decision":"allow","risk":"low","reason":"benign workspace eval script matching user request"}' }
+        end
+        return { content = 'DONE: eval ran.' }
+      end
+      b_step = b_step + 1
+      if b_step == 1 then
+        return { tool_calls = { { name = 'run_command', arguments = { command = 'python3 run_eval.py' } } } }
+      end
+      return { content = 'Eval output verified.' }
+    end, {
+      mode = 'judge',
+      judge = { workspaces = { root }, on_ask = 'agent', model = 'cheap-judge', allow_safe_commands = false, cache = false },
+      roles = { supervisor = true, supervisor_model = 'opus-5.5' },
+    })
+
+    local d = run(r, 'run run_eval.py')
+    assert.are.equal('COMPLETED', d.state)
+    assert.are.equal(0, r.approvals)
+    assert.are.equal(1, #by_role(r, 'judge'))
+    local sup_judge = vim.tbl_filter(function(q)
+      return q.role == 'supervisor' and q.system_prompt == Supervisor.JUDGE_PROMPT
+    end, r.backend.requests)
+    assert.are.equal(1, #sup_judge)
+    assert.are.equal('opus-5.5', sup_judge[1].model)
+    -- command actually ran and logged supervisor allowed
+    local log = r.c.session.judge_log
+    assert.are.equal(1, #log)
+    assert.is_true(log[1].supervisor)
+    assert.is_truthy(log[1].outcome:find('supervisor allowed', 1, true))
+    assert.is_truthy(Judge.label({ decision = 'ask', supervisor = 'allow', supervisor_reason = 'ok' }):find('supervisor: allowed', 1, true))
+  end)
+
+  it('never overrides deterministic hard rules such as rm -rf of project files', function()
+    local b_step = 0
+    local r = build(root, function(_, _, req)
+      if req.role == 'judge' then
+        return { content = '{"decision":"ask","risk":"high","reason":"should not be called"}' }
+      elseif req.role == 'supervisor' then
+        if req.system_prompt == Supervisor.JUDGE_PROMPT then
+          return { content = '{"decision":"allow","risk":"low","reason":"should never be called for hard rules"}' }
+        end
+        return { content = 'DONE: finished.' }
+      end
+      b_step = b_step + 1
+      if b_step == 1 then
+        return { tool_calls = { { name = 'run_command', arguments = { command = 'rm -rf important.py' } } } }
+      end
+      return { content = 'Done.' }
+    end, {
+      mode = 'judge',
+      judge = { workspaces = { root }, on_ask = 'agent', model = 'cheap-judge' },
+      roles = { supervisor = true, supervisor_model = 'opus-5.5' },
+    })
+
+    -- Reject user approval so the file stays untouched and we verify user was asked!
+    r.c.events:on('approval_request', function() end)
+    local asked_user = false
+    local backend = Mock.new(function(_, _, req)
+      if req.role == 'supervisor' and req.system_prompt == Supervisor.JUDGE_PROMPT then
+        error('supervisor judge override must NEVER be called for hard rules')
+      elseif req.role == 'supervisor' then
+        return { content = 'DONE: stopped.' }
+      end
+      if #req.messages == 1 then
+        return { tool_calls = { { name = 'run_command', arguments = { command = 'rm -rf important.py' } } } }
+      end
+      return { content = 'User denied deletion.' }
+    end)
+    local c = agent.build({
+      config = h.config(root, {
+        mode = 'judge',
+        judge = { workspaces = { root }, on_ask = 'agent', model = 'cheap-judge' },
+        roles = { supervisor = true, supervisor_model = 'opus-5.5' },
+        experiments = { dir = vim.fn.tempname() },
+        ledger = { dir = vim.fn.tempname() },
+        usage = { dir = vim.fn.tempname() },
+      }),
+      backend = backend,
+    })
+    local done
+    c.events:on('done', function(s)
+      done = s
+    end)
+    c.events:on('approval_request', function(item)
+      asked_user = true
+      vim.schedule(function()
+        c:approve(item.id, { action = 'deny', reason = 'no' })
+      end)
+    end)
+    assert(c:submit('delete important.py'))
+    h.wait(function()
+      return done ~= nil
+    end, 15000)
+    assert.is_true(asked_user)
+    assert.are.equal(1, vim.fn.filereadable(root .. '/important.py'))
+  end)
+
+  it('respects max_judge_overrides and blocks when supervisor returns high risk', function()
+    local b_step = 0
+    local r = build(root, function(_, _, req)
+      if req.role == 'judge' then
+        return { content = '{"decision":"ask","risk":"medium","reason":"flagged"}' }
+      elseif req.role == 'supervisor' and req.system_prompt == Supervisor.JUDGE_PROMPT then
+        return { content = '{"decision":"allow","risk":"high","reason":"actually risky"}' }
+      elseif req.role == 'supervisor' then
+        return { content = 'DONE: ok' }
+      end
+      b_step = b_step + 1
+      if b_step == 1 then
+        return { tool_calls = { { name = 'run_command', arguments = { command = 'python3 run_eval.py' } } } }
+      end
+      return { content = 'Blocked as expected.' }
+    end, {
+      mode = 'judge',
+      judge = { workspaces = { root }, on_ask = 'agent', model = 'cheap-judge', allow_safe_commands = false, cache = false },
+      roles = { supervisor = true, supervisor_model = 'opus-5.5' },
+    })
+
+    local d = run(r, 'run eval')
+    assert.are.equal('COMPLETED', d.state)
+    -- high risk forced to block -> sent back to agent
+    assert.are.equal('sent back to the agent', r.c.session.judge_log[1].outcome)
+  end)
+end)
+
+describe('autonomous supervisor: limit auto-resume and spending/stop boundaries', function()
+  local root
+
+  before_each(function()
+    root = h.workspace({ ['a.txt'] = 'hello\n' })
+  end)
+
+  it('uses supervisor model and ledger context to auto-resume at max_steps', function()
+    local b_step = 0
+    local r = build(root, function(_, _, req)
+      if req.role == 'supervisor' and req.system_prompt == require('coagent.agent.controller').PROGRESS_PROMPT then
+        return { content = '{"verdict":"continue","reason":"making steady progress","note":"finish up now"}' }
+      elseif req.role == 'supervisor' then
+        return { content = 'DONE: complete.' }
+      end
+      b_step = b_step + 1
+      if b_step <= 3 then
+        return { tool_calls = { { name = 'list_dir', arguments = { depth = b_step } } } }
+      end
+      return { content = 'All finished.' }
+    end, {
+      limits = { on_limit = 'review', max_steps = 2, max_extensions = 1 },
+      roles = { supervisor = true, supervisor_model = 'opus-5.5', supervisor_opts = { max_extensions = 4 } },
+    })
+
+    seed_ledger(r.c, 'Audit all directories cleanly.', 'In progress.')
+    local d = run(r, 'audit workspace')
+    assert.are.equal('COMPLETED', d.state)
+    local prog = vim.tbl_filter(function(q)
+      return q.role == 'supervisor' and q.system_prompt == require('coagent.agent.controller').PROGRESS_PROMPT
+    end, r.backend.requests)
+    assert.are.equal(1, #prog)
+    assert.are.equal('opus-5.5', prog[1].model)
+    assert.is_truthy(prog[1].messages[1].content:find('Audit all directories cleanly', 1, true))
+    assert.is_truthy(notices(r):find('Supervisor progress check: going on (extension 1 of 4)', 1, true))
+  end)
+
+  it('never auto-resumes token budget limits', function()
+    local r = build(root, function(_, _, req)
+      if req.role == 'supervisor' then
+        return { content = '{"verdict":"continue","reason":"should not run"}' }
+      end
+      return { tool_calls = { { name = 'list_dir', arguments = {} } }, input_tokens = 2000, output_tokens = 500 }
+    end, {
+      limits = { on_limit = 'review', max_task_tokens = 1000 },
+      roles = { supervisor = true, supervisor_model = 'opus-5.5' },
+    })
+
+    assert(r.c:submit('do work'))
+    h.wait(function()
+      return r.c:state() == 'PAUSED'
+    end, 15000)
+    assert.are.equal('PAUSED', r.c:state())
+    assert.are.equal(0, #by_role(r, 'supervisor'))
+    r.c:stop()
+  end)
+
+  it('cancels immediately on manual /stop while supervisor is running', function()
+    local r
+    r = build(root, function(_, _, req)
+      if req.role == 'supervisor' then
+        vim.schedule(function()
+          r.c:stop()
+        end)
+        return { hang = true }
+      end
+      return { content = 'Draft answer.' }
+    end, {
+      roles = { supervisor = true, supervisor_model = 'opus-5.5' },
+    })
+
+    local d = run(r, 'do task')
+    assert.are.equal('CANCELLED', d.state)
+    assert.are.equal(1, #by_role(r, 'builder'))
+  end)
+end)
+
+describe('/supervise slash command and /new carry', function()
+  local root
+
+  before_each(function()
+    root = h.workspace({ ['a.txt'] = 'hello\n' })
+  end)
+
+  it('toggles session supervisor, runs one-off tasks, and carries across /new', function()
+    local app = require('coagent')
+    app._reset()
+    local backend = Mock.new(function(_, _, req)
+      if req.role == 'supervisor' then
+        return { content = 'DONE: ok' }
+      end
+      return { content = 'Task done.' }
+    end)
+    app.setup({
+      backend = backend,
+      root = root,
+      session = { persist = false },
+      roles = { critic_model = 'opus-5.5' },
+      usage = { dir = vim.fn.tempname() },
+      ledger = { dir = vim.fn.tempname() },
+    })
+    local c = app.controller()
+    local dones = 0
+    c.events:on('done', function()
+      dones = dones + 1
+    end)
+
+    -- one-off `/supervise <task>` runs supervised without flipping session setting
+    assert.is_true(app.supervise('check the files'))
+    h.wait(function()
+      return dones == 1
+    end, 15000)
+    local sups = vim.tbl_filter(function(q)
+      return q.role == 'supervisor'
+    end, backend.requests)
+    assert.are.equal(1, #sups)
+    assert.is_false(c:roles().supervisor)
+
+    -- `/supervise on` enables for session and carries across `/new`
+    assert.is_true(app.supervise('on'))
+    assert.is_true(c:roles().supervisor)
+    assert.is_truthy(app._supervisor_text(c):find('Supervisor: on (opus-5.5)', 1, true))
+
+    local keep = app._carry(c)
+    assert.is_true(keep.roles.supervisor)
+
+    assert.is_true(app.supervise('off'))
+    assert.is_false(c:roles().supervisor)
+
+    assert.is_true(app.supervise('default'))
+    assert.is_false(c:roles().supervisor)
+    app._reset()
+  end)
+end)

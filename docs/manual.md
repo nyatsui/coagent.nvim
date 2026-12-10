@@ -115,6 +115,7 @@
 | `/strong <task>` | 強いモデル（`roles.strong_model`、なければアドバイザーのモデル）を作業担当にして 1 タスクだけ実行（`:CoagentStrong` と同じ。[6. モードとモデル](#6-モードとモデル)） |
 | `/supervision [light\|standard\|strict\|default]` | アドバイザーの監督レベルをこのセッションだけ変更（`:CoagentSupervision` と同じ） |
 | `/finalcheck [off\|gate\|critic\|default] [task]` | タスクを終える前の確認を変更。タスクを付けるとそのタスクだけ（`:CoagentFinalCheck` と同じ。[6. モードとモデル](#6-モードとモデル)） |
+| `/supervise [on\|off\|default\|task]` | 自律監督役（Supervisor）の有効/無効を変更。タスクを付けるとそのタスクだけ監督付きで実行（`:CoagentSupervise` と同じ。[6. モードとモデル](#6-モードとモデル)） |
 | `/skills [enable\|disable <name>\|reload]` | Agent Skills の一覧 / このセッションだけ有効・無効（[Agent Skills](#agent-skills)） |
 | `/skill <name> [task]` | スキルを最初から読み込んでタスクを実行 |
 | `/exp [show\|diff\|note\|compare\|run ...]` | 実験ログ（[実験ログ](#実験ログexp)。ローカルのみ、リクエストなし） |
@@ -599,9 +600,14 @@ Neovim にフォーカスが無いとき、承認待ち・完了・失敗・上�
 
 - **最後の確認** — `roles.preset` はタスクの間の体制、`roles.final_check`（`/finalcheck`）はタスクを終える前の確認を決める。どの preset とも組み合わせられる
   - `gate`: 品質ゲートが下書きを 1 リクエストで確認。`ESCALATE` なら強いモデルが引き継いで修正（`lead` と `/strong` は自分で修正）。同じチェックが 2 回続けて失敗しても引き継ぐ
-  - `critic`: 批評役が読み取り専用でレビューし、書いたモデルが 1 回だけ修正
-  - どちらも 1 タスク最大 1 回。短い回答と計画は対象外で、アドバイザーの最終レビューの代わりに動く（途中の節目はそのまま）。権限は変わらない
+  - `critic`: 批評役が読み取り専用でレビューし、書いたモデルが 1 回だけ修正。セッション全体の依頼とプロジェクト台帳（goals / status / 実験ログ）も参照し、局所的なバグだけでなく全体目標とのずれや途中停止も指摘（質問や設計相談では不要な編集を求めない）
+  - どちらも 1 タスク最大 1 回。計画は対象外で、アドバイザーの最終レビューの代わりに動く（途中の節目はそのまま）。権限は変わらない
   - 詳細とトークンの目安は README_ja.md の「最後の確認」
+
+- **自律監督役（Supervisor）** — `roles.supervisor = true` または `/supervise [on|off|default|<task>]`（`:CoagentSupervise`）で有効化。`roles.supervisor_model`（未設定時は `critic_model` → `strong_model` → `lead_model` → `advisor_model`）が人間に代わって全体目標に向けた進行を監督する（`critic` との併用可）
+  - **目標達成までの自動継続**: ターン終了時（`critic` の後）に全体依頼・台帳・進捗を見て `DONE` / `CONTINUE: <次の具体指示>` / `NEED_USER: <確認事項>` を判定。設計相談・方針確認・質問・`/plan` 承認待ちは妨げず、`max_rounds` と無行動ブレーキで暴走を防ぐ
+  - **軽量 judge ブロックの再審査**: ハード安全ルールを通過したうえで軽量 judge が止めたコマンドを Supervisor が全体目標と照合して再審査し、安全な低〜中リスク操作だけ許可できる（`supervisor_opts.max_judge_overrides` 上限あり。ユーザーファイル削除・`rm -rf`・ワークスペース外書き込み・認証情報・`ssh`・force push などのハードルールは一切上書き不可）
+  - **上限到達時の自動再開支援**: `max_steps` / `max_tool_calls` / `max_duration_ms` 到達時の進捗判定を Supervisor モデル＋台帳目標文脈で実行（手動 `/stop` やトークン/クレジット予算上限は常に人間判断のまま）
 
 ## 7. セッション
 

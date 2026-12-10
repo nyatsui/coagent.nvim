@@ -72,6 +72,18 @@ end, {
     return { 'off', 'gate', 'critic', 'default' }
   end,
 })
+cmd('CoagentSupervise', function(a)
+  local trimmed = vim.trim(a.args or '')
+  local is_task = trimmed ~= '' and trimmed ~= 'on' and trimmed ~= 'off' and trimmed ~= 'default'
+  agent().supervise(a.args, { range = a.range > 0 and { a.line1, a.line2 } or nil, open = is_task })
+end, {
+  nargs = '*',
+  range = true,
+  desc = 'Autonomous goal supervisor: on | off | default, or <task> to supervise one task',
+  complete = function()
+    return { 'on', 'off', 'default' }
+  end,
+})
 cmd('CoagentSkills', function(a)
   agent().skills(a.args)
 end, {

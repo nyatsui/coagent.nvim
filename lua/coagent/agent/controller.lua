@@ -18,6 +18,7 @@ local Roles = require('coagent.agent.roles')
 local subagent = require('coagent.agent.subagent')
 local Advisor = require('coagent.agent.advisor')
 local FinalCheck = require('coagent.agent.final_check')
+local Supervisor = require('coagent.agent.supervisor')
 local Judge = require('coagent.agent.judge')
 local Usage = require('coagent.agent.usage')
 local Monthly = require('coagent.agent.monthly')
@@ -391,6 +392,27 @@ function Controller:set_final_check(name)
   return true
 end
 
+--- Autonomous supervisor for this session (`/supervise`): true | false | nil
+--- (back to the config).
+---@param enabled boolean?
+---@return boolean ok, string? err
+function Controller:set_supervisor(enabled)
+  if enabled ~= nil and type(enabled) ~= 'boolean' then
+    return false, 'expected on, off, or default'
+  end
+  if enabled == true then
+    local why = Supervisor.problem(self:roles())
+    if why then
+      return false, why
+    end
+  end
+  self.session.roles = self.session.roles or {}
+  self.session.roles.supervisor = enabled
+  self.events:emit('roles', self:roles())
+  self:save()
+  return true
+end
+
 --- Per-role request/token accounting (shown in :CoagentUsage), plus the
 --- running task's and the session's totals.
 function Controller:_record_role(role, model, res)
@@ -527,7 +549,7 @@ function Controller:submit(text, opts)
     end
   end
   if self:busy() then
-    if opts.plan or opts.plan_approved or opts.skill or opts.strong or opts.final_check then
+    if opts.plan or opts.plan_approved or opts.skill or opts.strong or opts.final_check or opts.supervisor ~= nil then
       return false, 'the agent is busy; wait for it or stop it first (<C-c>)'
     end
     -- Follow-up while the agent works: delivered at the next step boundary
@@ -546,6 +568,12 @@ function Controller:submit(text, opts)
       return false, 'unknown final check: ' .. tostring(opts.final_check)
     end
     local why = FinalCheck.problem(self:roles(), opts.final_check)
+    if why then
+      return false, why
+    end
+  end
+  if opts.supervisor == true then
+    local why = Supervisor.problem(self:roles())
     if why then
       return false, why
     end
@@ -680,6 +708,7 @@ function Controller:submit(text, opts)
     forced_tools = skill and skill.tools and vim.deepcopy(skill.tools) or nil,
     strong = strong,
     final_check = opts.final_check,
+    supervisor = opts.supervisor,
   })
 end
 
@@ -2094,7 +2123,8 @@ function Controller:_review_progress_at_limit(gen, kind, message)
   if l.on_limit == 'pause' or not REVIEWED_LIMITS[kind] then
     return nil
   end
-  local max = math.max(0, tonumber(l.max_extensions) or 3)
+  local sup_lim = Supervisor.limit_review_opts(self)
+  local max = sup_lim and sup_lim.max_extensions or math.max(0, tonumber(l.max_extensions) or 3)
   if (t.extensions or 0) >= max then
     return 'pause', string.format('it was already extended %d time%s (limits.max_extensions)', max, max == 1 and '' or 's')
   end
@@ -2102,7 +2132,7 @@ function Controller:_review_progress_at_limit(gen, kind, message)
   local id = vim.fn.sha256(tostring(vim.uv.hrtime())):sub(1, 12)
   local digest, counts = self:_progress_digest(t.last_review_item or t.item_start)
   local _, notes = self:_task_brief()
-  local input = table.concat({
+  local body = {
     string.format('Limit reached: %s (extension %d of at most %d).', message, (t.extensions or 0) + 1, max),
     '',
     'The request (DATA):',
@@ -2113,15 +2143,22 @@ function Controller:_review_progress_at_limit(gen, kind, message)
     '',
     'What it did in this round (DATA, coagent\'s record):',
     Judge.data_block('actions', id, digest, 12000),
-  }, '\n')
-  local model = l.review_model or (self.config.judge or {}).model or self:model()
+  }
+  if sup_lim and sup_lim.ledger_context then
+    table.insert(body, '')
+    table.insert(body, 'Project goals & status from ledger (DATA):')
+    table.insert(body, Judge.data_block('ledger', id, sup_lim.ledger_context, 2500))
+  end
+  local input = table.concat(body, '\n')
+  local model = (sup_lim and sup_lim.model) or l.review_model or (self.config.judge or {}).model or self:model()
+  local role = (sup_lim and sup_lim.role) or 'progress'
   local res, err = self.backend:ask({
     messages = { { role = 'user', content = input } },
     system_prompt = Controller.PROGRESS_PROMPT,
     tools = {},
     model = model,
     temperature = 0,
-    role = 'progress',
+    role = role,
     headless = true,
   })
   async.main()
@@ -2129,7 +2166,7 @@ function Controller:_review_progress_at_limit(gen, kind, message)
     return nil
   end
   if res and not res.cancelled then
-    self:_record_role('progress', model, res)
+    self:_record_role(role, model, res)
   end
   local obj = res and not res.cancelled and util.extract_json(res.content, 'verdict') or nil
   if type(obj) ~= 'table' or (obj.verdict ~= 'continue' and obj.verdict ~= 'pause') then
@@ -2181,8 +2218,10 @@ function Controller:_loop(gen)
         t.extensions = (t.extensions or 0) + 1
         t.last_review_item = #self.session.items + 1
         self:_fresh_counters(kind)
-        self:notice('info', string.format('%s Progress check: going on (extension %d of %d): %s', limit, t.extensions,
-          math.max(0, tonumber(self.config.limits.max_extensions) or 3), why or 'it is making progress'))
+        local sup_lim = Supervisor.limit_review_opts(self)
+        local max_ext = sup_lim and sup_lim.max_extensions or math.max(0, tonumber(self.config.limits.max_extensions) or 3)
+        self:notice('info', string.format('%s %s: going on (extension %d of %d): %s', limit, sup_lim and 'Supervisor progress check' or 'Progress check', t.extensions,
+          max_ext, why or 'it is making progress'))
         if note and note ~= '' then
           table.insert(self.session.messages, { role = 'user', content = '[Progress check at the run limit: you may go on. Advice: ' .. note .. ']', injected = true })
         end
@@ -2274,6 +2313,14 @@ function Controller:_loop(gen)
         -- the quality gate or the independent critic
         local stopped
         note, stopped = FinalCheck.final(self, gen, res.content)
+        if self.gen ~= gen or stopped then
+          return
+        end
+      end
+      if not note then
+        -- autonomous supervisor (big-picture goal check & continuation)
+        local stopped
+        note, stopped = Supervisor.after_turn(self, gen, res.content)
         if self.gen ~= gen or stopped then
           return
         end
@@ -4183,6 +4230,42 @@ function Controller:_judge(gen, tool, args, prepared, decision, item)
   while #self.session.judge_log > 500 do
     table.remove(self.session.judge_log, 1)
   end
+  -- Escalated supervisor re-review: when the lightweight judge flagged a
+  -- hard-rule-passing command (not a judge error/timeout), Supervisor may
+  -- inspect it with full goal context and allow benign low/medium-risk actions.
+  -- Deterministic hard rules NEVER enter _judge() and are never overridden.
+  if v.decision == 'ask' and not v.error and not v.cancelled and Supervisor.active(self) then
+    local sv = Supervisor.review_judge_block(self, gen, tool, args, prepared, decision, item, v)
+    if self.gen ~= gen or (sv and sv.cancelled) then
+      return nil
+    end
+    if sv and sv.decision == 'allow' and not sv.error then
+      t.supervisor_judge_overrides = (t.supervisor_judge_overrides or 0) + 1
+      t.judge_asks = 0
+      t.judge_sent_back = 0
+      item.judge.sent_back = nil
+      item.judge.supervisor = 'allow'
+      item.judge.supervisor_model = sv.model
+      item.judge.supervisor_reason = sv.reason
+      entry.outcome = string.format('supervisor allowed (%s): %s', tostring(sv.model or 'supervisor'), tostring(sv.reason))
+      entry.supervisor = true
+      entry.supervisor_model = sv.model
+      entry.supervisor_reason = sv.reason
+      self:_update(item)
+      self:notice('info', string.format('Supervisor (%s) allowed judge-flagged `%s`: %s', tostring(sv.model or 'supervisor'), util.clip(shown, 80), tostring(sv.reason)))
+      if decision.read_dir then
+        self.permissions:remember_read_dir(decision.read_dir)
+      end
+      self.events:emit('judge_allowed', item)
+      return vim.tbl_extend('force', decision, { action = 'allow', reason = 'supervisor: ' .. tostring(sv.reason), sandbox = false, judge = false }), entry
+    elseif sv then
+      item.judge.supervisor = 'block'
+      item.judge.supervisor_model = sv.model
+      item.judge.supervisor_reason = sv.reason
+      entry.supervisor_reason = sv.reason
+      self:_update(item)
+    end
+  end
   if send_back then
     t.judge_sent_back = (t.judge_sent_back or 0) + 1
     self.session.judge_sent_back_total = (self.session.judge_sent_back_total or 0) + 1
@@ -4407,6 +4490,7 @@ function Controller:_finish_now(state, info)
     strong = t.strong, -- the task ran (or finished, after escalation) on this model
     escalated = t.escalated,
     final_check = t.final_check_result,
+    supervisor = t.supervisor_result,
   }
   local u = t.usage
   if u and u.requests > 0 then

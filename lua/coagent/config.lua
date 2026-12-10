@@ -88,6 +88,25 @@ local defaults = {
     critic_model = nil, -- nil = strong_model, else the lead's, else the author's own (fresh context); best another family
     gate = { max_brief_bytes = 24000, answer_min_chars = 400 }, -- shorter answers without changes are not checked
     critic = { max_brief_bytes = 24000, answer_min_chars = 400, tools = 'read', max_tool_steps = 4, max_tool_result_bytes = 4000 },
+    -- Autonomous supervisor (`/supervise [on|off|default|<task>]`, `:CoagentSupervise`):
+    -- acts on your behalf toward the overall goal (continues premature stops,
+    -- re-reviews lightweight judge blocks on supervisor_model, and guides
+    -- step/tool/time limit auto-resumes). Never overrides hard rules, manual
+    -- /stop, token/credit budgets, or /plan approval waits.
+    supervisor = false, -- boolean (or table { enabled = true, max_rounds = 5, ... })
+    supervisor_model = nil, -- nil = critic_model, else strong_model, else lead_model, else advisor_model
+    supervisor_opts = {
+      max_rounds = 5, -- max autonomous CONTINUE nudges per task
+      max_judge_overrides = 3, -- max lightweight-judge blocks Supervisor may allow per task (never hard rules)
+      allow_judge_override = true, -- re-review lightweight judge blocks on supervisor_model
+      auto_resume = true, -- use supervisor_model + ledger goal context for step/tool/time limit auto-resume
+      max_extensions = 5, -- max limit extensions when supervisor is active
+      tools = 'read', -- read-only verification tools for goal checks ('read' | 'none')
+      max_tool_steps = 4,
+      max_tool_result_bytes = 4000,
+      max_brief_bytes = 24000,
+      judge_timeout_ms = 25000,
+    },
     -- Per-role reasoning effort (nil = use `reasoning_effort`; 'off' = never send).
     builder_effort = nil,
     explorer_effort = nil,

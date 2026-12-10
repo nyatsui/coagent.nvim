@@ -1044,6 +1044,9 @@ function M.label(j)
   if j.error then
     return 'judge: unavailable' .. dash .. tostring(j.reason)
   end
+  if j.supervisor == 'allow' then
+    return 'judge → supervisor: allowed' .. dash .. tostring(j.supervisor_reason or j.reason)
+  end
   local head = j.decision == 'allow' and 'judge: allowed'
     or ((j.sent_back and 'judge: sent back to the agent' or 'judge: asks') .. (j.risk and (' (risk ' .. j.risk .. ')') or ''))
   local read = j.looked and #j.looked > 0 and string.format(' (read %d)', #j.looked) or ''

@@ -482,6 +482,9 @@ function View:bar()
   if roles.preset ~= 'single' then
     table.insert(segs, { 3, 2, 'roles:' .. roles.preset })
   end
+  if roles.supervisor or (c.task and c.task.supervisor == true) then
+    table.insert(segs, { 3.2, 2.2, 'sup' })
+  end
   -- advisor checkpoints of the current / last task: "adv 3✓ 1!" or "adv BLOCK"
   local sup = c.task and c.task.sup
   if sup and sup.lgtm + sup.points + sup.block > 0 then

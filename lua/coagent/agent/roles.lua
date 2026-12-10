@@ -144,6 +144,9 @@ end
 ---@field critic_model string? the critic the user chose (final_check.critic_for picks one)
 ---@field gate_opts table
 ---@field critic_opts table
+---@field supervisor boolean
+---@field supervisor_model string?
+---@field supervisor_opts table
 
 --- Reasoning effort levels a user can choose (`reasoning_effort`, `/effort`).
 M.EFFORTS = { 'minimal', 'low', 'medium', 'high' }
@@ -221,6 +224,30 @@ function M.resolve(config, session, builder_model)
   if lead_model == builder_model then
     lead_model = nil
   end
+  -- supervisor: boolean or { enabled = bool, ... } in config; session.roles.supervisor overrides enabled
+  local cfg_sup = (config.roles or {}).supervisor
+  local ses_sup = (session.roles or {}).supervisor
+  local sup_enabled
+  if type(ses_sup) == 'boolean' then
+    sup_enabled = ses_sup
+  elseif type(ses_sup) == 'table' and ses_sup.enabled ~= nil then
+    sup_enabled = ses_sup.enabled == true
+  elseif type(cfg_sup) == 'boolean' then
+    sup_enabled = cfg_sup
+  elseif type(cfg_sup) == 'table' then
+    sup_enabled = cfg_sup.enabled == true
+  else
+    sup_enabled = false
+  end
+  local sup_table = vim.tbl_extend(
+    'force',
+    type(cfg_sup) == 'table' and cfg_sup or {},
+    (config.roles or {}).supervisor_opts or {},
+    type(ses_sup) == 'table' and ses_sup or {},
+    (session.roles or {}).supervisor_opts or {}
+  )
+  sup_table.enabled = nil
+  local supervisor_model = r.supervisor_model or r.critic_model or strong or lead_model or r.advisor_model
   return {
     lead = lead_model ~= nil,
     lead_wanted = p.lead == true,
@@ -264,6 +291,20 @@ function M.resolve(config, session, builder_model)
     critic_model = r.critic_model,
     gate_opts = vim.tbl_extend('force', { max_brief_bytes = 24000, answer_min_chars = 400 }, r.gate or {}),
     critic_opts = vim.tbl_extend('force', { max_brief_bytes = 24000, answer_min_chars = 400, tools = 'read', max_tool_steps = 4, max_tool_result_bytes = 4000 }, r.critic or {}),
+    supervisor = sup_enabled,
+    supervisor_model = supervisor_model,
+    supervisor_opts = vim.tbl_extend('force', {
+      max_rounds = 5,
+      max_judge_overrides = 3,
+      allow_judge_override = true,
+      auto_resume = true,
+      max_extensions = 5,
+      tools = 'read',
+      max_tool_steps = 4,
+      max_tool_result_bytes = 4000,
+      max_brief_bytes = 24000,
+      judge_timeout_ms = 25000,
+    }, sup_table),
   }
 end
 
