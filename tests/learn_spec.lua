@@ -287,4 +287,158 @@ describe('learn: extraction and interactive UI', function()
     end
     assert.is_true(found)
   end)
+
+  it('structures lessons in Cue / Lesson / Evidence format across rule, skill, ledger, and UI', function()
+    local root = h.workspace({ ['AGENTS.md'] = '# Rules\n' })
+    local user_skills_dir = vim.fn.tempname()
+    local ledger_dir = vim.fn.tempname()
+    local c = agent.build({
+      config = h.config(root, {
+        skills = { paths = { user_skills_dir } },
+        ledger = { enabled = true, dir = ledger_dir },
+      }),
+      backend = Mock.new({}),
+    })
+
+    local lessons = Learn.validate_lessons(c, {
+      {
+        kind = 'rule',
+        scope = 'override',
+        title = 'Use search for constants',
+        cue = 'Looking up config dicts or module constants',
+        summary = 'Use search/read_file instead of read_symbol.',
+        evidence = 'read_symbol failed 3x with no definition named DEFAULT_CFG.',
+        content = '- Use `search` or `read_file` instead of `read_symbol`.',
+      },
+      {
+        kind = 'skill',
+        scope = 'user',
+        skill_name = 'remote-eval',
+        skill_description = 'Run evaluation on remote terminal cleanly.',
+        title = 'Remote evaluation workflow',
+        cue = 'Running evaluation scripts over attached SSH terminal',
+        summary = 'Use relative paths and print summary metrics.',
+        evidence = 'CIFS absolute path mismatch failed twice.',
+        content = '# Steps\n1. Run `python eval.py --split val`',
+      },
+      {
+        kind = 'ledger',
+        scope = 'finding',
+        title = 'read_symbol only matches functions/classes',
+        cue = 'Inspecting module-level constants',
+        content = 'Use search or read_file for non-callable definitions.',
+        evidence = 'Observed in 3 failed worker read_symbol calls.',
+      },
+    })
+
+    assert.are.equal(3, #lessons)
+    -- Rule embeds compact Cue cleanly
+    assert.are.equal('Looking up config dicts or module constants', lessons[1].cue)
+    assert.is_truthy(lessons[1].content:find('**Cue:** Looking up config dicts or module constants', 1, true))
+
+    -- Skill adds structured ## Cue and ## Evidence sections
+    assert.is_truthy(lessons[2].content:find('## Cue', 1, true))
+    assert.is_truthy(lessons[2].content:find('## Evidence', 1, true))
+    local ok_s, msg_s = Learn.apply(c, lessons[2])
+    assert.is_true(ok_s, msg_s)
+    local sk_text = h.read(user_skills_dir .. '/remote-eval/SKILL.md')
+    assert.is_truthy(sk_text:find('## Cue', 1, true))
+    assert.is_truthy(sk_text:find('CIFS absolute path mismatch', 1, true))
+
+    -- Ledger finding preserves Cue and Evidence
+    local ok_l, msg_l = Learn.apply(c, lessons[3])
+    assert.is_true(ok_l, msg_l)
+    local findings_md = c.ledger:read('findings')
+    assert.is_truthy(findings_md:find('Cue: Inspecting module-level constants', 1, true))
+    assert.is_truthy(findings_md:find('3 failed worker read_symbol calls', 1, true))
+
+    -- UI renders Cue, Lesson, Evidence, and trace summary in header
+    local rendered = LearnUI.render(c, lessons, 1, {
+      friction = { summary = '3 tool failures, 1 judge block, 1 review' },
+    })
+    local ui_text = table.concat(rendered.lines, '\n')
+    assert.is_truthy(ui_text:find('Cue     : Looking up config dicts or module constants', 1, true))
+    assert.is_truthy(ui_text:find('Lesson  : Use search/read_file instead of read_symbol.', 1, true))
+    assert.is_truthy(ui_text:find('Evidence: read_symbol failed 3x', 1, true))
+    assert.is_truthy(ui_text:find('traces: 3 tool failures, 1 judge block, 1 review', 1, true))
+  end)
+
+  it('automatically collects tool failures, judge blocks, and critic/supervisor points into <session_friction>', function()
+    local root = h.workspace({ ['train.py'] = 'print(1)\n' })
+    local reply_json = vim.json.encode({
+      lessons = {
+        {
+          kind = 'policy',
+          scope = 'judge_instruction',
+          title = 'Allow workspace eval script',
+          cue = 'Running python3 eval.py inside workspace',
+          summary = 'Permit python3 eval.py without blocking.',
+          evidence = 'Judge blocked python3 eval.py twice before supervisor override.',
+          content = 'Running python3 eval.py inside the workspace is safe.',
+        },
+      },
+    })
+    local backend = Mock.new(function(_, _, req)
+      if req.role == 'learn' then
+        return { content = reply_json }
+      end
+      return { content = 'ok' }
+    end)
+    local c = agent.build({
+      config = h.config(root, { ledger = { enabled = true, dir = vim.fn.tempname() } }),
+      backend = backend,
+    })
+
+    -- Populate realistic session friction: repeated tool failure, worker child failure,
+    -- judge block + supervisor override, non-LGTM critic & supervisor points, and an LGTM review (ignored)
+    c.session.items = {
+      { type = 'tool', title = 'read_symbol config.py DEFAULT_CFG', status = 'failed', summary = 'no definition named "DEFAULT_CFG"' },
+      { type = 'tool', title = 'read_symbol config.py DEFAULT_CFG', status = 'failed', summary = 'no definition named "DEFAULT_CFG"' },
+      {
+        type = 'tool',
+        title = 'worker',
+        status = 'done',
+        children = {
+          { title = 'edit_file train.py', status = 'failed', summary = 'old_string and new_string are identical' },
+        },
+      },
+      { type = 'advisor', who = 'Critic', kind = 'CRITIC', verdict = 'points', lgtm = false, text = '1. Missing validation split check in train.py:42' },
+      { type = 'advisor', who = 'Supervisor', kind = 'SUPERVISOR', verdict = 'continue', lgtm = false, text = 'CONTINUE: Run pytest before stopping.' },
+      { type = 'advisor', who = 'Critic', kind = 'CRITIC', verdict = 'lgtm', lgtm = true, text = 'LGTM' },
+    }
+    c.session.judge_log = {
+      { command = 'python3 eval.py', decision = 'ask', blocked = true, reason = 'runs custom python script', outcome = 'sent back to the agent' },
+      { command = 'python3 eval.py', decision = 'ask', supervisor = true, reason = 'runs custom python script', outcome = 'supervisor allowed (opus-5.5)' },
+      { command = 'git status', decision = 'allow', reason = 'read-only', outcome = 'ran without asking' },
+    }
+
+    local fr = Learn.collect_friction(c)
+    assert.are.equal(3, fr.counts.tool_failures)
+    assert.are.equal(2, fr.counts.judge_blocks)
+    assert.are.equal(2, fr.counts.reviews)
+    assert.is_truthy(fr.text:find('failed x2', 1, true))
+    assert.is_truthy(fr.text:find('old_string and new_string are identical', 1, true))
+    assert.is_truthy(fr.text:find('python3 eval.py', 1, true))
+    assert.is_truthy(fr.text:find('Missing validation split check', 1, true))
+    assert.is_truthy(fr.text:find('CONTINUE: Run pytest before stopping.', 1, true))
+    assert.is_falsy(fr.text:find('git status', 1, true)) -- allowed judge entry excluded
+    assert.is_falsy(fr.text:find('LGTM', 1, true)) -- LGTM critic excluded
+
+    -- Extract automatically injects <session_friction> even without chat text
+    local got, err, _, meta
+    Learn.extract(c, { chat = '' }, function(l, e, r, m)
+      got, err, _, meta = l, e, r, m
+    end)
+    h.wait(function()
+      return got ~= nil or err ~= nil
+    end, 5000)
+    assert.is_nil(err)
+    assert.are.equal(1, #got)
+    assert.are.equal(3, meta.friction.counts.tool_failures)
+    local learn_req = backend.requests[1]
+    assert.is_truthy(learn_req.messages[1].content:find('<session_friction>', 1, true))
+    assert.is_truthy(learn_req.messages[1].content:find('no definition named "DEFAULT_CFG"', 1, true))
+    assert.is_truthy(learn_req.messages[1].content:find('python3 eval.py', 1, true))
+    assert.is_truthy(learn_req.messages[1].content:find('Missing validation split check', 1, true))
+  end)
 end)

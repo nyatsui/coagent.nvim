@@ -19,8 +19,10 @@ local KIND_META = {
 ---@param ctrl Coagent.Controller
 ---@param lessons table[]
 ---@param idx integer 1-based selected index
+---@param opts {friction:table?}?
 ---@return {lines:string[], highlights:{row:integer, col_start:integer, col_end:integer, hl:string}[]}
-function M.render(ctrl, lessons, idx)
+function M.render(ctrl, lessons, idx, opts)
+  opts = opts or {}
   idx = math.max(1, math.min(idx or 1, math.max(1, #lessons)))
   local lines = {}
   local hls = {}
@@ -48,7 +50,8 @@ function M.render(ctrl, lessons, idx)
   end
 
   add('')
-  add(string.format('  Lessons distilled (%d/%d selected — policy items require explicit opt-in)', selected_count, #lessons), 'CoagentUser')
+  local trace_suffix = opts.friction and opts.friction.summary and (' · traces: ' .. opts.friction.summary) or ''
+  add(string.format('  Lessons distilled (%d/%d selected — policy items require explicit opt-in%s)', selected_count, #lessons, trace_suffix), 'CoagentUser')
   add('')
 
   for i, l in ipairs(lessons) do
@@ -77,8 +80,11 @@ function M.render(ctrl, lessons, idx)
     add('')
     add('  ' .. string.rep('─', 70), 'CoagentDim')
     add('  Preview #' .. idx .. ': ' .. Learn.destination(ctrl, cur), 'CoagentUser')
+    if cur.cue and cur.cue ~= '' then
+      add('  Cue     : ' .. cur.cue, 'CoagentKey')
+    end
     if cur.summary and cur.summary ~= '' then
-      add('  Why     : ' .. cur.summary, 'CoagentInfo')
+      add('  Lesson  : ' .. cur.summary, 'CoagentInfo')
     end
     if cur.evidence and cur.evidence ~= '' then
       add('  Evidence: ' .. cur.evidence, 'CoagentDim')
@@ -164,7 +170,7 @@ function M.open(ctrl, lessons, opts)
     if not vim.api.nvim_buf_is_valid(buf) then
       return
     end
-    local out = M.render(ctrl, lessons, idx)
+    local out = M.render(ctrl, lessons, idx, opts)
     vim.bo[buf].modifiable = true
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, out.lines)
     vim.bo[buf].modifiable = false
@@ -193,7 +199,7 @@ function M.open(ctrl, lessons, opts)
     end
   end
 
-  local initial = M.render(ctrl, lessons, idx)
+  local initial = M.render(ctrl, lessons, idx, opts)
   local w = 74
   for _, l in ipairs(initial.lines) do
     w = math.max(w, vim.fn.strdisplaywidth(l))

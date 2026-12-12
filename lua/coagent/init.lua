@@ -1352,7 +1352,7 @@ function M.learn(arg)
   local Learn = require('coagent.agent.learn')
   local LearnUI = require('coagent.ui.learn')
   local SkillExtract = require('coagent.agent.skill_extract')
-  Learn.extract(c, { chat = chat, sessions = sessions_text, focus = focus }, function(lessons, err, reply)
+  Learn.extract(c, { chat = chat, sessions = sessions_text, focus = focus, include_sessions = include_sessions }, function(lessons, err, reply, meta)
     if not lessons then
       if reply then
         SkillExtract.show_reply(reply)
@@ -1365,7 +1365,7 @@ function M.learn(arg)
       c:notice('info', '/learn: no durable lessons found to save yet.')
       return
     end
-    LearnUI.open(c, lessons)
+    LearnUI.open(c, lessons, { friction = meta and meta.friction or nil })
   end)
   return true
 end
