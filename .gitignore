@@ -1,3 +1,5 @@
 .dependencies/
 doc/tags
 .DS_Store
+.nvimlog
+nvim.log
