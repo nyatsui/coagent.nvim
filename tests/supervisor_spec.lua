@@ -342,11 +342,59 @@ describe('autonomous supervisor: goal-driven continuation', function()
     assert.is_falsy(r2:find('Project goals & status', 1, true))
     assert.is_falsy(r2:find('Current diff:', 1, true))
     assert.is_truthy(r2:find('New actions since the last supervisor check', 1, true))
-    assert.is_truthy(r2:find('Changed files so far', 1, true))
-    assert.is_truthy(r2:find('src/app.py', 1, true))
+    -- Round 2 introduced a new edit to src/app.py: incremental delta diff IS shown!
+    assert.is_truthy(r2:find('New diff since the last supervisor check:', 1, true))
+    assert.is_truthy(r2:find('+x = 2', 1, true))
     assert.are.equal('x = 2\n', table.concat(vim.fn.readfile(root .. '/src/app.py'), '\n') .. '\n')
     assert.is_truthy(d.supervisor:find('continued 1x, done', 1, true))
     assert.is_truthy(r.c.session.usage_totals.roles.supervisor)
+  end)
+
+  it('sends only incremental diff in Round 2 (omitting Round 1 edits) and file summary when Round 2 has no edits', function()
+    local b_step, sup_step = 0, 0
+    local r = build(root, function(_, _, req)
+      if req.role == 'supervisor' then
+        sup_step = sup_step + 1
+        if sup_step == 1 then
+          return { content = 'CONTINUE: Also add y = 3.' }
+        elseif sup_step == 2 then
+          return { content = 'CONTINUE: Verify by listing directory.' }
+        end
+        return { content = 'DONE: all verified.' }
+      end
+      b_step = b_step + 1
+      if b_step == 1 then
+        return { tool_calls = { { name = 'edit_file', arguments = { path = 'src/app.py', old_string = 'x = 1', new_string = 'x = 2' } } } }
+      elseif b_step == 2 then
+        return { content = 'Changed x to 2.' }
+      elseif b_step == 3 then
+        return { tool_calls = { { name = 'edit_file', arguments = { path = 'src/app.py', old_string = 'x = 2', new_string = 'x = 2\ny = 3' } } } }
+      elseif b_step == 4 then
+        return { content = 'Added y = 3.' }
+      elseif b_step == 5 then
+        return { tool_calls = { { name = 'list_dir', arguments = {} } } }
+      end
+      return { content = 'Verified.' }
+    end, {
+      roles = { supervisor = true, supervisor_model = 'opus-5.5' },
+    })
+
+    local d = run(r, 'update app.py')
+    assert.are.equal('COMPLETED', d.state)
+    local sups = by_role(r, 'supervisor')
+    assert.are.equal(3, #sups)
+    -- Round 1 saw full diff (-x = 1 / +x = 2)
+    assert.is_truthy(sups[1].messages[1].content:find('Current diff:', 1, true))
+    assert.is_truthy(sups[1].messages[1].content:find('-x = 1', 1, true))
+    -- Round 2 saw ONLY new diff (+y = 3), NOT the Round 1 change (-x = 1)
+    local r2 = sups[2].messages[#sups[2].messages].content
+    assert.is_truthy(r2:find('New diff since the last supervisor check:', 1, true))
+    assert.is_truthy(r2:find('+y = 3', 1, true))
+    assert.is_falsy(r2:find('-x = 1', 1, true))
+    -- Round 3 had no new edits -> compact changed-files summary only
+    local r3 = sups[3].messages[#sups[3].messages].content
+    assert.is_truthy(r3:find('Changed files so far:', 1, true))
+    assert.is_falsy(r3:find('New diff since the last supervisor check:', 1, true))
   end)
 
   it('skips full diff in supervisor when critic already reviewed the current diff', function()
@@ -571,9 +619,10 @@ describe('autonomous supervisor: judge escalation and hard-rule boundary', funct
     assert.are.equal(1, vim.fn.filereadable(root .. '/important.py'))
   end)
 
-  it('respects max_judge_overrides and blocks when supervisor returns high risk', function()
+  it('respects max_judge_overrides, blocks when supervisor returns high risk, and passes supervisor block reason back to agent', function()
     local b_step = 0
-    local r = build(root, function(_, _, req)
+    local sent_back_msg
+    local r = build(root, function(messages, _, req)
       if req.role == 'judge' then
         return { content = '{"decision":"ask","risk":"medium","reason":"flagged"}' }
       elseif req.role == 'supervisor' and req.system_prompt == Supervisor.JUDGE_PROMPT then
@@ -585,6 +634,7 @@ describe('autonomous supervisor: judge escalation and hard-rule boundary', funct
       if b_step == 1 then
         return { tool_calls = { { name = 'run_command', arguments = { command = 'python3 run_eval.py' } } } }
       end
+      sent_back_msg = messages[#messages].content
       return { content = 'Blocked as expected.' }
     end, {
       mode = 'judge',
@@ -594,8 +644,55 @@ describe('autonomous supervisor: judge escalation and hard-rule boundary', funct
 
     local d = run(r, 'run eval')
     assert.are.equal('COMPLETED', d.state)
-    -- high risk forced to block -> sent back to agent
+    -- high risk forced to block -> sent back to agent WITH supervisor reason!
     assert.are.equal('sent back to the agent', r.c.session.judge_log[1].outcome)
+    assert.is_truthy(sent_back_msg:find('Also blocked by Supervisor (opus-5.5):', 1, true), sent_back_msg)
+    assert.is_truthy(sent_back_msg:find('high risk cannot be auto-approved: actually risky', 1, true), sent_back_msg)
+  end)
+
+  it('cancels in-flight backend requests when review_gate or supervisor judge review times out', function()
+    -- 1. review_gate timeout cancels underlying request
+    local r_rg = build(root, function(_, _, req)
+      if req.role == 'review_gate' then
+        return { hang = true }
+      elseif req.role == 'supervisor' then
+        return { content = 'DONE: ok after gate fallback' }
+      end
+      return { content = 'Done.' }
+    end, {
+      roles = {
+        supervisor = true,
+        supervisor_model = 'opus-5.5',
+        review_gate = { mode = 'auto', timeout_ms = 30 },
+      },
+    })
+    local d1 = run(r_rg, 'check')
+    assert.are.equal('COMPLETED', d1.state)
+    assert.is_true(r_rg.backend.cancelled >= 1)
+
+    -- 2. supervisor.review_judge_block timeout cancels underlying request
+    local b_step = 0
+    local r_sj = build(root, function(_, _, req)
+      if req.role == 'judge' then
+        return { content = '{"decision":"ask","risk":"medium","reason":"flagged"}' }
+      elseif req.role == 'supervisor' and req.system_prompt == Supervisor.JUDGE_PROMPT then
+        return { hang = true }
+      elseif req.role == 'supervisor' then
+        return { content = 'DONE: ok' }
+      end
+      b_step = b_step + 1
+      if b_step == 1 then
+        return { tool_calls = { { name = 'run_command', arguments = { command = 'python3 run_eval.py' } } } }
+      end
+      return { content = 'Stopped after timeout.' }
+    end, {
+      mode = 'judge',
+      judge = { workspaces = { root }, on_ask = 'agent', model = 'cheap-judge', allow_safe_commands = false, cache = false },
+      roles = { supervisor = true, supervisor_model = 'opus-5.5', supervisor_opts = { judge_timeout_ms = 30 } },
+    })
+    local d2 = run(r_sj, 'run eval')
+    assert.are.equal('COMPLETED', d2.state)
+    assert.is_true(r_sj.backend.cancelled >= 1)
   end)
 end)
 

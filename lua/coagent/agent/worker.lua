@@ -174,6 +174,11 @@ function M.pick_model(ctrl, args)
     return strong, 'after the critic\'s points'
   elseif after > 0 and (t.worker_fails or 0) >= after then
     return strong, string.format('after %d failed assignment%s in a row', t.worker_fails, t.worker_fails == 1 and '' or 's')
+  elseif args.continue_previous == true and not args.plan_only and t.last_worker and t.last_worker.plan_only and t.last_worker.model == strong then
+    -- Inherit the stronger worker chosen during the immediately preceding
+    -- plan_only pass without charging a second lead_requests slot or breaking
+    -- continue_previous.
+    return strong, t.last_worker.strong_why or 'continued from the planning pass'
   elseif args.strong == true then
     local limit = math.max(0, tonumber(o.lead_requests) or 0)
     if (t.worker_strong_asked or 0) < limit then
@@ -509,7 +514,8 @@ end
 function M.continuable(ctrl)
   local roles = ctrl:roles()
   local last = roles.lead and ctrl.task and ctrl.task.last_worker
-  if not last or last.model ~= roles.worker_model or (last.tokens or 0) > M.max_continue(roles.worker_opts) then
+  local ok_model = last and (last.model == roles.worker_model or (roles.worker_strong_model ~= nil and last.model == roles.worker_strong_model))
+  if not ok_model or (last.tokens or 0) > M.max_continue(roles.worker_opts) then
     return nil
   end
   return last.tokens or 0
@@ -711,7 +717,15 @@ function M.run(ctrl, gen, args, item)
   local size = last_input or require('coagent.agent.context').estimate(messages, system)
   if t and report ~= nil and not stopped and not ended then
     -- the lead may hand this worker the next assignment (continue_previous)
-    t.last_worker = { messages = messages, notes = notes, model = model, system = system, tokens = size }
+    t.last_worker = {
+      messages = messages,
+      notes = notes,
+      model = model,
+      system = system,
+      tokens = size,
+      plan_only = plan_only or nil,
+      strong_why = strong_why,
+    }
   end
 
   -- coagent's own record, so the lead need not trust the report alone
@@ -731,7 +745,9 @@ function M.run(ctrl, gen, args, item)
     how = 'the stronger worker, ' .. strong_why .. (how and ('; ' .. how) or '')
   end
   local failed = report == nil or ended ~= nil or hit_limit or cmd_failed
-  if not stopped then
+  -- A successful read-only plan_only pass must not reset worker_fails /
+  -- worker_after_critic before the real execution pass runs.
+  if not stopped and (not plan_only or failed) then
     record(ctrl, model, not failed)
   end
   local out = {

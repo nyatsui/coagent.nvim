@@ -4276,6 +4276,9 @@ function Controller:_judge(gen, tool, args, prepared, decision, item)
     local lines = {
       'BLOCKED by the judge (judge.on_ask = "agent": the user was not asked): ' .. tostring(v.reason),
     }
+    if item.judge.supervisor == 'block' and item.judge.supervisor_reason and item.judge.supervisor_reason ~= '' then
+      table.insert(lines, string.format('Also blocked by Supervisor (%s): %s', tostring(item.judge.supervisor_model or 'supervisor'), tostring(item.judge.supervisor_reason)))
+    end
     local sh = Judge.shown_text(v.scripts)
     if sh then
       table.insert(lines, 'What the judge was shown of the scripts: ' .. sh)

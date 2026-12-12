@@ -199,8 +199,40 @@ local function changes_diff(ctrl)
   return table.concat(parts, '\n')
 end
 
+--- Incremental diff since a `_snapshot_files()` snapshot (protected files excluded).
+---@param ctrl Coagent.Controller
+---@param snap table?
+---@return string
+local function changes_diff_since(ctrl, snap)
+  if not snap then
+    return changes_diff(ctrl)
+  end
+  local ch = ctrl.session.changes
+  local D = require('coagent.core.diff')
+  local parts = {}
+  for _, abs in ipairs(ch.order or {}) do
+    local f = ch.files[abs]
+    local base = f.baseline
+    if snap.files and snap.files[abs] then
+      base = snap.files[abs].current
+    end
+    if base ~= f.current then
+      if ctrl.ws:check(f.rel, ctrl.ws.root).protected then
+        table.insert(parts, f.rel .. ': changed, a protected file (diff hidden)')
+      else
+        local d = D.unified(base, f.current, f.rel)
+        if d ~= '' then
+          table.insert(parts, d)
+        end
+      end
+    end
+  end
+  return table.concat(parts, '\n')
+end
+
 --- Compact changed-files list (1 line per changed file) used when the full diff
---- was already reviewed by critic/gate or in Round 2+ incremental briefs.
+--- was already reviewed by critic/gate or when no new edits occurred since the
+--- previous supervisor checkpoint.
 ---@param ctrl Coagent.Controller
 ---@return string
 local function changed_files_summary(ctrl)
@@ -262,11 +294,25 @@ local function build_brief(ctrl, answer, opts, round, max_rounds)
 
   if t.edit_seq then
     local already_reviewed = t.final_check_ran and t.final_check_reviewed_edit_seq ~= nil and t.final_check_reviewed_edit_seq == t.edit_seq
-    if round > 1 or already_reviewed then
+    if already_reviewed then
       local summary = changed_files_summary(ctrl)
       if summary ~= '' then
-        local heading = already_reviewed and 'Changed files (diff already reviewed by final check):\n' or 'Changed files so far:\n'
-        table.insert(parts, heading .. util.clip(summary, 2000))
+        table.insert(parts, 'Changed files (diff already reviewed by final check):\n' .. util.clip(summary, 2000))
+      end
+    elseif round > 1 then
+      local has_new_edits = t.edit_seq ~= (t.supervisor_last_edits or 0)
+      local delta = has_new_edits and changes_diff_since(ctrl, t.supervisor_last_snap) or ''
+      if delta ~= '' then
+        local max_bytes = tonumber(opts.max_brief_bytes) or 24000
+        local room = max_bytes - #table.concat(parts, '\n\n') - 200
+        if room > 1000 then
+          table.insert(parts, 'New diff since the last supervisor check:\n' .. util.truncate_middle(delta, room))
+        end
+      else
+        local summary = changed_files_summary(ctrl)
+        if summary ~= '' then
+          table.insert(parts, 'Changed files so far:\n' .. util.clip(summary, 2000))
+        end
       end
     else
       local max_bytes = tonumber(opts.max_brief_bytes) or 24000
@@ -399,6 +445,7 @@ function M.after_turn(ctrl, gen, answer)
     t.supervisor_last_tools = t.tool_calls or 0
     t.supervisor_last_edits = t.edit_seq or 0
     t.supervisor_last_item = #ctrl.session.items + 1
+    t.supervisor_last_snap = ctrl:_snapshot_files()
     if item then
       item.verdict = 'continue'
       item.lgtm = false
@@ -426,11 +473,24 @@ end
 ---@return {res:table?, err:any?, timeout:boolean?, cancelled:boolean?}
 local function ask_timed(ctrl, req, timeout_ms)
   local fut = async.future()
+  local settled = false
+  local function settle(val)
+    if settled then
+      return
+    end
+    settled = true
+    fut.resolve(val)
+  end
   local timer = vim.defer_fn(function()
+    if settled then
+      return
+    end
+    settled = true
+    pcall(ctrl.backend.cancel, ctrl.backend)
     fut.resolve({ timeout = true })
   end, timeout_ms)
   ctrl.cancel_fn = function()
-    fut.resolve({ cancelled = true })
+    settle({ cancelled = true })
   end
   async.run(function()
     local ok, res, err = pcall(ctrl.backend.ask, ctrl.backend, req)
@@ -439,7 +499,7 @@ local function ask_timed(ctrl, req, timeout_ms)
       res, err = nil, res
     end
     pcall(ctrl._record_role, ctrl, req.role, req.model, res)
-    fut.resolve({ res = res, err = err })
+    settle({ res = res, err = err })
   end)
   local r = fut.wait()
   async.main()

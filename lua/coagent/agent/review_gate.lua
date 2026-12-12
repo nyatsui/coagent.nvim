@@ -86,11 +86,24 @@ end
 ---@return {res:table?, err:any?, timeout:boolean?, cancelled:boolean?}
 local function ask_timed(ctrl, req, timeout_ms)
   local fut = async.future()
+  local settled = false
+  local function settle(val)
+    if settled then
+      return
+    end
+    settled = true
+    fut.resolve(val)
+  end
   local timer = vim.defer_fn(function()
+    if settled then
+      return
+    end
+    settled = true
+    pcall(ctrl.backend.cancel, ctrl.backend)
     fut.resolve({ timeout = true })
   end, timeout_ms)
   ctrl.cancel_fn = function()
-    fut.resolve({ cancelled = true })
+    settle({ cancelled = true })
   end
   async.run(function()
     local ok, res, err = pcall(ctrl.backend.ask, ctrl.backend, req)
@@ -99,7 +112,7 @@ local function ask_timed(ctrl, req, timeout_ms)
       res, err = nil, res
     end
     pcall(ctrl._record_role, ctrl, req.role, req.model, res)
-    fut.resolve({ res = res, err = err })
+    settle({ res = res, err = err })
   end)
   local r = fut.wait()
   async.main()

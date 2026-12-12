@@ -689,5 +689,100 @@ describe('lead / worker', function()
       end)
       assert.is_false(vim.tbl_contains(names(single_backend.requests[1].tools), 'task_board'))
     end)
+
+    it('plan_only preserves strong worker escalation and continue_previous without burning extra lead_requests', function()
+      local exec_report
+      local Worker = require('coagent.agent.worker')
+      local continuable_after_plan
+      local r
+      r = build(function(n, messages)
+        if n == 1 then
+          return {
+            tool_calls = {
+              { name = 'worker', arguments = { task = 'Plan tricky fix on a.txt', plan_only = true, strong = true, why = 'subtle bug' } },
+            },
+          }
+        elseif n == 2 then
+          continuable_after_plan = Worker.continuable(r.c)
+          return {
+            tool_calls = {
+              { name = 'worker', arguments = { task = 'Execute the plan on a.txt', continue_previous = true, strong = true } },
+            },
+          }
+        elseif n == 3 then
+          exec_report = messages[#messages].content
+          return { content = 'done' }
+        end
+        return { content = 'done' }
+      end, function(n)
+        if n == 1 then
+          return { tool_calls = { { name = 'read_file', arguments = { path = 'a.txt' } } } }
+        elseif n == 2 then
+          return { content = 'Plan: replace world with fixed.', input_tokens = 1200 }
+        elseif n == 3 then
+          return { tool_calls = { { name = 'edit_file', arguments = { path = 'a.txt', old_string = 'world', new_string = 'fixed' } } } }
+        end
+        return { content = 'Executed.' }
+      end, {
+        roles = { worker_strong_model = 'strong-worker', worker_strong = { lead_requests = 1 } },
+      })
+
+      r.c:submit('fix a.txt carefully')
+      assert.are.equal('COMPLETED', wait_done(r).state)
+      assert.are.equal('hello\nfixed\n', h.read(root .. '/a.txt'))
+      -- continuable() recognizes worker_strong_model too
+      assert.are.equal(1200, continuable_after_plan)
+      -- Both plan_only and the continued execution ran on strong-worker, keeping history!
+      local wreqs = vim.tbl_filter(function(q)
+        return q.role == 'worker'
+      end, r.backend.requests)
+      assert.are.equal('strong-worker', wreqs[1].model)
+      assert.are.equal('strong-worker', wreqs[3].model)
+      assert.is_truthy(exec_report:find('continued the previous worker', 1, true), exec_report)
+      assert.is_nil(exec_report:find('strong: true not granted', 1, true), exec_report)
+    end)
+
+    it('plan_only after critic points does not clear worker_after_critic before execution', function()
+      local exec_report
+      local r
+      r = build(function(n, messages)
+        if n == 1 then
+          r.c.task.worker_after_critic = true
+          return {
+            tool_calls = {
+              { name = 'worker', arguments = { task = 'Plan critic fix on a.txt', plan_only = true } },
+            },
+          }
+        elseif n == 2 then
+          return {
+            tool_calls = {
+              { name = 'worker', arguments = { task = 'Execute critic fix on a.txt', continue_previous = true } },
+            },
+          }
+        elseif n == 3 then
+          exec_report = messages[#messages].content
+          return { content = 'done' }
+        end
+        return { content = 'done' }
+      end, function(n)
+        if n == 1 then
+          return { content = 'Plan ready.', input_tokens = 800 }
+        end
+        return { content = 'Applied.' }
+      end, {
+        roles = { worker_strong_model = 'strong-worker' },
+      })
+
+      r.c:submit('apply critic fixes')
+      assert.are.equal('COMPLETED', wait_done(r).state)
+      local wreqs = vim.tbl_filter(function(q)
+        return q.role == 'worker'
+      end, r.backend.requests)
+      assert.are.equal('strong-worker', wreqs[1].model)
+      assert.are.equal('strong-worker', wreqs[2].model)
+      assert.is_truthy(exec_report:find('continued the previous worker', 1, true), exec_report)
+      -- Cleared once real execution completes
+      assert.is_nil(r.c.task.worker_after_critic)
+    end)
   end)
 end)
