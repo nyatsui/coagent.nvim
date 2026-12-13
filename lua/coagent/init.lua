@@ -1354,6 +1354,9 @@ function M.learn(arg)
   local SkillExtract = require('coagent.agent.skill_extract')
   Learn.extract(c, { chat = chat, sessions = sessions_text, focus = focus, include_sessions = include_sessions }, function(lessons, err, reply, meta)
     if not lessons then
+      if err == 'cancelled' then
+        return
+      end
       if reply then
         SkillExtract.show_reply(reply)
         err = tostring(err) .. ' -- the reply is open in a new tab'
@@ -1363,6 +1366,10 @@ function M.learn(arg)
     end
     if #lessons == 0 then
       c:notice('info', '/learn: no durable lessons found to save yet.')
+      return
+    end
+    if c:busy() then
+      c:notice('info', string.format('/learn: distilled %d lesson%s while another task is running; run /learn again when idle.', #lessons, #lessons == 1 and '' or 's'))
       return
     end
     LearnUI.open(c, lessons, { friction = meta and meta.friction or nil })

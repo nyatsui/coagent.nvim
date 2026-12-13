@@ -430,10 +430,52 @@ function M.merge_rule_file(ctrl, rel, content)
   local trimmed = vim.trim(base_text)
   if trimmed == '' then
     new_text = '# Project Rules\n\n## Learned Rules\n\n' .. block .. '\n'
-  elseif trimmed:find('\n## Learned Rules', 1, true) or vim.startswith(trimmed, '## Learned Rules') then
-    new_text = trimmed .. '\n' .. block .. '\n'
   else
-    new_text = trimmed .. '\n\n## Learned Rules\n\n' .. block .. '\n'
+    local lines = vim.split(base_text, '\n', { plain = true })
+    -- Strip trailing empty lines for clean output
+    while #lines > 0 and vim.trim(lines[#lines]) == '' do
+      table.remove(lines)
+    end
+    local sec_start
+    for i, line in ipairs(lines) do
+      if line:match('^##%s+Learned Rules%s*$') then
+        sec_start = i
+        break
+      end
+    end
+    if sec_start then
+      -- Find the next `## ` heading after `## Learned Rules` so bullets stay
+      -- inside `## Learned Rules` even when later sections exist below it.
+      local next_sec
+      for i = sec_start + 1, #lines do
+        if lines[i]:match('^##%s+') then
+          next_sec = i
+          break
+        end
+      end
+      if next_sec then
+        local insert_at = next_sec
+        while insert_at > sec_start + 1 and vim.trim(lines[insert_at - 1]) == '' do
+          insert_at = insert_at - 1
+        end
+        local out = {}
+        for i = 1, insert_at - 1 do
+          table.insert(out, lines[i])
+        end
+        for _, b in ipairs(bullets) do
+          table.insert(out, b)
+        end
+        table.insert(out, '')
+        for i = next_sec, #lines do
+          table.insert(out, lines[i])
+        end
+        new_text = table.concat(out, '\n') .. '\n'
+      else
+        new_text = table.concat(lines, '\n') .. '\n' .. block .. '\n'
+      end
+    else
+      new_text = table.concat(lines, '\n') .. '\n\n## Learned Rules\n\n' .. block .. '\n'
+    end
   end
   return new_text, old, seeded, #bullets
 end
@@ -452,11 +494,11 @@ function M.destination(ctrl, l)
     return l.scope == 'decision' and 'ledger/decisions.md' or 'ledger/findings.md'
   elseif l.kind == 'policy' then
     if l.scope == 'command_rule' then
-      return '/rules (' .. table.concat(l.command_prefix or {}, ' ') .. ')'
+      return 'project /rules (' .. table.concat(l.command_prefix or {}, ' ') .. ')'
     elseif l.scope == 'judge_instruction' then
-      return 'settings: judge.instructions'
+      return 'global settings: judge.instructions'
     elseif l.scope == 'deletable_glob' then
-      return 'settings: auto.deletable_globs'
+      return 'global settings: auto.deletable_globs'
     end
   end
   return tostring(l.kind)
@@ -540,10 +582,13 @@ function M.preview_lines(ctrl, l)
     end
   elseif l.kind == 'policy' then
     if l.scope == 'command_rule' then
-      table.insert(lines, '+ allow prefix: `' .. table.concat(l.command_prefix or {}, ' ') .. '` (project command_rules.json)')
+      table.insert(lines, '(project-scoped: saved to project command_rules.json)')
+      table.insert(lines, '+ allow prefix: `' .. table.concat(l.command_prefix or {}, ' ') .. '`')
     elseif l.scope == 'judge_instruction' then
+      table.insert(lines, '(global setting in settings.json — applies across all projects)')
       table.insert(lines, '+ judge.instructions: ' .. vim.inspect(l.content))
     elseif l.scope == 'deletable_glob' then
+      table.insert(lines, '(global setting in settings.json — applies across all projects)')
       table.insert(lines, '+ auto.deletable_globs: ' .. vim.inspect(l.content))
     end
   end
@@ -904,6 +949,12 @@ end
 ---@param cb fun(lessons:table[]?, err:string?, reply:string?, meta:table?)
 function M.extract(ctrl, opts, cb)
   opts = opts or {}
+  if ctrl.learning then
+    return cb(nil, 'already running /learn; wait for it to finish or stop it (<C-c>)')
+  end
+  if ctrl.busy and ctrl:busy() then
+    return cb(nil, 'wait for the running task to finish first')
+  end
   local parts = { existing_context(ctrl) }
   local has_material = false
   if opts.chat and vim.trim(opts.chat) ~= '' then
@@ -941,10 +992,16 @@ function M.extract(ctrl, opts, cb)
       trace_note
     )
   )
+  ctrl.learning = true
+  local gen = ctrl.gen
   local async = require('coagent.core.async')
   async.run(function()
+    local function finish(lessons, err, reply, meta)
+      ctrl.learning = nil
+      cb(lessons, err, reply, meta)
+    end
     async.main()
-    local res, err = ctrl.backend:ask({
+    local ok_ask, res, err = pcall(ctrl.backend.ask, ctrl.backend, {
       messages = { { role = 'user', content = user } },
       system_prompt = M.PROMPT,
       tools = {},
@@ -955,14 +1012,21 @@ function M.extract(ctrl, opts, cb)
       headless = true,
     })
     async.main()
+    if not ok_ask then
+      return finish(nil, 'the request failed: ' .. tostring(res))
+    end
+    if not ctrl.learning or ctrl.gen ~= gen or (res and res.cancelled) then
+      ctrl.learning = nil
+      return cb(nil, 'cancelled')
+    end
     pcall(ctrl._record_role, ctrl, 'learn', model, res)
-    local text = res and not res.cancelled and vim.trim(res.content or '') or ''
+    local text = res and vim.trim(res.content or '') or ''
     if text == '' then
-      return cb(nil, 'the request failed: ' .. tostring(err or 'no reply'))
+      return finish(nil, 'the request failed: ' .. tostring(err or 'no reply'))
     end
     local obj, why = util.extract_json(text, 'lessons')
     if not obj then
-      return cb(
+      return finish(
         nil,
         why == 'cut off'
           and 'the reply was cut off before its JSON ended; try a narrower focus (e.g. /learn <topic>)'
@@ -971,7 +1035,7 @@ function M.extract(ctrl, opts, cb)
       )
     end
     local lessons = M.validate_lessons(ctrl, obj.lessons, opts.max_items)
-    cb(lessons, nil, nil, { friction = friction })
+    finish(lessons, nil, nil, { friction = friction })
   end)
 end
 

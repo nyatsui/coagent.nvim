@@ -441,4 +441,76 @@ describe('learn: extraction and interactive UI', function()
     assert.is_truthy(learn_req.messages[1].content:find('python3 eval.py', 1, true))
     assert.is_truthy(learn_req.messages[1].content:find('Missing validation split check', 1, true))
   end)
+
+  it('guards /learn with busy lock, inserts under ## Learned Rules before later sections, labels global policies, and keeps A toggle off policies', function()
+    local root = h.workspace({
+      ['AGENTS.md'] = '# Rules\n\n## Learned Rules\n\n- Old rule.\n\n## Deployment Notes\n\n- Keep prod safe.\n',
+    })
+    local backend = Mock.new(function(_, _, req)
+      if req.role == 'learn' then
+        return { hang = true }
+      end
+      return { content = 'ok' }
+    end)
+    local c = agent.build({
+      config = h.config(root, { ledger = { enabled = true, dir = vim.fn.tempname() } }),
+      backend = backend,
+    })
+
+    -- 1. Busy lock prevents concurrent /learn and stop() cancels cleanly
+    local cb1_err, cb2_err
+    Learn.extract(c, { chat = 'User: remember X' }, function(_, e)
+      cb1_err = e
+    end)
+    assert.is_true(c.learning)
+    assert.is_true(c:busy())
+    Learn.extract(c, { chat = 'User: remember Y' }, function(_, e)
+      cb2_err = e
+    end)
+    assert.is_truthy(tostring(cb2_err):find('already running', 1, true))
+    assert.is_true(c:stop())
+    h.wait(function()
+      return cb1_err ~= nil
+    end, 3000)
+    assert.are.equal('cancelled', cb1_err)
+    assert.is_nil(c.learning)
+    assert.is_false(c:busy())
+
+    -- 2. merge_rule_file inserts right before ## Deployment Notes, NOT at EOF
+    local merged, _, _, added = Learn.merge_rule_file(c, 'AGENTS.md', '- New learned rule.')
+    assert.are.equal(1, added)
+    local pos_new = merged:find('- New learned rule.', 1, true)
+    local pos_deploy = merged:find('## Deployment Notes', 1, true)
+    local pos_prod = merged:find('- Keep prod safe.', 1, true)
+    assert.is_truthy(pos_new and pos_deploy and pos_prod)
+    assert.is_true(pos_new < pos_deploy, merged)
+    assert.is_true(pos_deploy < pos_prod, merged)
+
+    -- 3. Global policy destination & preview explicitly warn about global settings.json
+    local pol_ji = { kind = 'policy', scope = 'judge_instruction', title = 'Eval rule', content = 'allow eval', selected = false }
+    local pol_dg = { kind = 'policy', scope = 'deletable_glob', title = 'Scratch glob', content = 'tmp_scratch/**', selected = false }
+    assert.is_truthy(Learn.destination(c, pol_ji):find('global settings:', 1, true))
+    assert.is_truthy(Learn.destination(c, pol_dg):find('global settings:', 1, true))
+    assert.is_truthy(table.concat(Learn.preview_lines(c, pol_ji), '\n'):find('global setting in settings.json', 1, true))
+
+    -- 4. UI `A` key toggles only non-policy items (never auto-selects policies)
+    local items = {
+      { kind = 'rule', scope = 'override', target_path = 'AGENTS.override.md', title = 'R1', content = '- R1', selected = false },
+      pol_ji,
+    }
+    local win, buf = LearnUI.open(c, items)
+    local maps = vim.api.nvim_buf_get_keymap(buf, 'n')
+    local toggle_all
+    for _, m in ipairs(maps) do
+      if m.lhs == 'A' then
+        toggle_all = m.callback
+        break
+      end
+    end
+    assert.is_function(toggle_all)
+    toggle_all()
+    assert.is_true(items[1].selected)
+    assert.is_false(items[2].selected) -- policy stays opt-in!
+    pcall(vim.api.nvim_win_close, win, true)
+  end)
 end)

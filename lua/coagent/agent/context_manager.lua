@@ -284,24 +284,15 @@ function M.apply(messages, ops)
   return out, meta
 end
 
---- Project `messages` combining an optional `/compact summary` (`summary`) and
---- self-managed `ops` without index-shift conflicts. Indices inside
---- `(first_user, summary.upto]` are already covered by `summary`; `ops`
---- applies cleanly to any remaining messages outside that range.
+--- Return the 1-based inclusive range `(from, to)` of `messages` collapsed by
+--- `session.compact_summary`, or `nil, nil` when no summary applies.
 ---@param messages table[]
----@param summary {upto:integer, content:string, kept:{i:integer}[]?}?
----@param ops table?
----@return table[]
-function M.project(messages, summary, ops)
-  if not summary or not summary.upto then
-    local active = M.apply(messages, ops)
-    return active
+---@param summary {upto:integer}?
+---@return integer? from, integer? to
+function M.summary_covered_range(messages, summary)
+  if not (summary and tonumber(summary.upto)) then
+    return nil, nil
   end
-  if type(ops) ~= 'table' or (not next(ops.dropped or {}) and #(ops.replacements or {}) == 0) then
-    return Context.with_summary(messages, summary)
-  end
-  -- Build filtered ops covering only indices > summary.upto, shifted into
-  -- the tail slice after `with_summary` collapses `(first_user, summary.upto]`.
   local fu
   for i, m in ipairs(messages or {}) do
     if m.role == 'user' then
@@ -309,30 +300,50 @@ function M.project(messages, summary, ops)
       break
     end
   end
-  if not (fu and summary.upto > fu and summary.upto <= #messages) then
+  if fu and summary.upto > fu and summary.upto <= #(messages or {}) then
+    return fu + 1, summary.upto
+  end
+  return nil, nil
+end
+
+--- Project `messages` combining an optional `/compact summary` (`summary`) and
+--- self-managed `ops` without index-shift conflicts. Indices inside
+--- `(first_user, summary.upto]` are already covered by `summary`; `ops`
+--- applies cleanly to any remaining messages outside that range.
+---@param messages table[]
+---@param summary {upto:integer, content:string, kept:{i:integer}[]?}?
+---@param ops table?
+---@return table[] active_messages, {dropped_count:integer, replaced_ranges:integer, replaced_msgs:integer}
+function M.project(messages, summary, ops)
+  local sum_from, sum_to = M.summary_covered_range(messages, summary)
+  if not sum_from then
     return M.apply(messages, ops)
   end
   local base = Context.with_summary(messages, summary)
-  -- In `base`, indices 1..fu are `messages[1..fu]`, index `fu + 1` is the
-  -- summary message, and index `fu + 1 + k` corresponds to `messages[summary.upto + k]`.
-  local shift = (fu + 1) - summary.upto
+  if type(ops) ~= 'table' or (not next(ops.dropped or {}) and #(ops.replacements or {}) == 0) then
+    return base, { dropped_count = 0, replaced_ranges = 0, replaced_msgs = 0 }
+  end
+  -- Build filtered ops covering only indices > sum_to, shifted into the tail
+  -- slice after `with_summary` collapses `[sum_from, sum_to]`.
+  -- In `base`, indices 1..(sum_from-1) are `messages[1..fu]`, index `sum_from`
+  -- is the summary message, and `sum_from + k` maps to `messages[sum_to + k]`.
+  local shift = sum_from - sum_to
   local shifted = { dropped = {}, replacements = {} }
   for k, v in pairs(ops.dropped or {}) do
     local idx = tonumber(k)
-    if idx and idx > summary.upto then
+    if idx and idx > sum_to then
       shifted.dropped[tostring(idx + shift)] = v
     end
   end
   for _, r in ipairs(ops.replacements or {}) do
-    if tonumber(r.from) and tonumber(r.to) and r.from > summary.upto then
+    if tonumber(r.from) and tonumber(r.to) and r.from > sum_to then
       local copy = vim.deepcopy(r)
       copy.from = r.from + shift
       copy.to = r.to + shift
       table.insert(shifted.replacements, copy)
     end
   end
-  local active = M.apply(base, shifted)
-  return active
+  return M.apply(base, shifted)
 end
 
 --- Validate message sequence invariants required by LLM APIs:
@@ -444,7 +455,7 @@ function M.validate(messages, candidate, opts)
     end
   end
 
-  local active = M.apply(messages, candidate)
+  local active = M.project(messages, opts.summary, candidate)
   local mok, merr = M.validate_messages(active)
   if not mok then
     return false, merr
@@ -484,7 +495,8 @@ function M.inspect(ctrl, args, active_call_id)
   local messages = session.messages or {}
   local ops = M.ensure(session)
   local prot = M.protected_indices(messages, { active_call_id = active_call_id })
-  local active, meta = M.apply(messages, ops)
+  local sum_from, sum_to = M.summary_covered_range(messages, session.compact_summary)
+  local active, meta = M.project(messages, session.compact_summary, ops)
   local sp = ctrl.task and ctrl.task.system_prompt or ''
   local budget = ctrl:_budget(ctrl:active_model())
   local active_tok = Context.estimate(active, sp)
@@ -507,6 +519,9 @@ function M.inspect(ctrl, args, active_call_id)
     string.format('Overlay: %d dropped tool output(s), %d replaced range(s) (%d msgs) | cache_invalidations=%d, rejected=%d',
       meta.dropped_count, meta.replaced_ranges, meta.replaced_msgs, ops.stats.cache_invalidations, ops.stats.rejected),
   }
+  if sum_from then
+    table.insert(lines, string.format('Compact summary: covers m%d-m%d (already collapsed in active context; edit only m%d..m%d)', sum_from, sum_to, sum_to + 1, #messages))
+  end
   if #ops.replacements > 0 then
     table.insert(lines, 'Replacements:')
     for _, r in ipairs(ops.replacements) do
@@ -520,6 +535,9 @@ function M.inspect(ctrl, args, active_call_id)
     local flags = {}
     if prot[i] then
       table.insert(flags, 'protected')
+    end
+    if sum_from and i >= sum_from and i <= sum_to then
+      table.insert(flags, 'summarized')
     end
     if ops.dropped[tostring(i)] then
       table.insert(flags, 'dropped')
@@ -561,8 +579,15 @@ function M.drop_outputs(ctrl, ids, active_call_id)
   local session = ctrl.session
   local messages = session.messages or {}
   local ops = M.ensure(session)
+  local sum_from, sum_to = M.summary_covered_range(messages, session.compact_summary)
+  for _, idx in ipairs(parsed.indices) do
+    if sum_from and idx >= sum_from and idx <= sum_to then
+      ops.stats.rejected = ops.stats.rejected + 1
+      return { ok = false, output = string.format('Context edit rejected (state unchanged): m%d is already collapsed by compact_summary (m%d-m%d)', idx, sum_from, sum_to), summary = 'rejected' }
+    end
+  end
   local sp = ctrl.task and ctrl.task.system_prompt or ''
-  local before_tok = Context.estimate(M.apply(messages, ops), sp)
+  local before_tok = Context.estimate(M.project(messages, session.compact_summary, ops), sp)
 
   local candidate = vim.deepcopy(ops)
   local archiver = ctrl._archiver and ctrl:_archiver() or nil
@@ -577,7 +602,7 @@ function M.drop_outputs(ctrl, ids, active_call_id)
     end
   end
 
-  local ok, err, active = M.validate(messages, candidate, { active_call_id = active_call_id })
+  local ok, err, active = M.validate(messages, candidate, { active_call_id = active_call_id, summary = session.compact_summary })
   if not ok then
     ops.stats.rejected = ops.stats.rejected + 1
     return { ok = false, output = 'Context edit rejected (state unchanged): ' .. err, summary = 'rejected' }
@@ -625,8 +650,17 @@ function M.replace(ctrl, ids, summary, active_call_id)
   local session = ctrl.session
   local messages = session.messages or {}
   local ops = M.ensure(session)
+  local sum_from, sum_to = M.summary_covered_range(messages, session.compact_summary)
+  if sum_from and from <= sum_to and to >= sum_from then
+    ops.stats.rejected = ops.stats.rejected + 1
+    return {
+      ok = false,
+      output = string.format('Context edit rejected (state unchanged): m%d-m%d overlaps compact_summary (m%d-m%d); summarize only turns after m%d', from, to, sum_from, sum_to, sum_to),
+      summary = 'rejected',
+    }
+  end
   local sp = ctrl.task and ctrl.task.system_prompt or ''
-  local before_tok = Context.estimate(M.apply(messages, ops), sp)
+  local before_tok = Context.estimate(M.project(messages, session.compact_summary, ops), sp)
 
   local candidate = vim.deepcopy(ops)
   candidate.next_rep = (tonumber(candidate.next_rep) or 0) + 1
@@ -639,7 +673,7 @@ function M.replace(ctrl, ids, summary, active_call_id)
     at = os.time(),
   })
 
-  local ok, err, active = M.validate(messages, candidate, { active_call_id = active_call_id })
+  local ok, err, active = M.validate(messages, candidate, { active_call_id = active_call_id, summary = session.compact_summary })
   if not ok then
     ops.stats.rejected = ops.stats.rejected + 1
     return { ok = false, output = 'Context edit rejected (state unchanged): ' .. err, summary = 'rejected' }
@@ -675,11 +709,21 @@ function M.compact(ctrl, args, active_call_id)
   local messages = session.messages or {}
   local ops = M.ensure(session)
   local prot = M.protected_indices(messages, { active_call_id = active_call_id })
+  local sum_from, sum_to = M.summary_covered_range(messages, session.compact_summary)
+  local replaced = {}
+  for _, r in ipairs(ops.replacements or {}) do
+    if tonumber(r.from) and tonumber(r.to) then
+      for k = r.from, r.to do
+        replaced[k] = true
+      end
+    end
+  end
   local cutoff = #messages - keep_recent
   local targets = {}
   for i = 1, cutoff do
     local m = messages[i]
-    if m and m.role == 'tool' and not prot[i] and not ops.dropped[tostring(i)] and #(m.content or '') >= min_bytes then
+    local in_summary = sum_from and i >= sum_from and i <= sum_to
+    if m and m.role == 'tool' and not prot[i] and not in_summary and not replaced[i] and not ops.dropped[tostring(i)] and #(m.content or '') >= min_bytes then
       table.insert(targets, 'm' .. i)
     end
   end
@@ -709,7 +753,7 @@ function M.restore(ctrl, ids, active_call_id)
   local ops = M.ensure(session)
   local sp = ctrl.task and ctrl.task.system_prompt or ''
   local budget = ctrl:_budget(ctrl:active_model())
-  local before_tok = Context.estimate(M.apply(messages, ops), sp)
+  local before_tok = Context.estimate(M.project(messages, session.compact_summary, ops), sp)
 
   local candidate = vim.deepcopy(ops)
   local restored_labels, touched = {}, {}
@@ -765,6 +809,7 @@ function M.restore(ctrl, ids, active_call_id)
     budget = budget,
     system_prompt = sp,
     check_budget = true,
+    summary = session.compact_summary,
   })
   if not ok then
     ops.stats.rejected = ops.stats.rejected + 1

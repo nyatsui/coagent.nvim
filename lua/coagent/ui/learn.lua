@@ -103,7 +103,7 @@ function M.render(ctrl, lessons, idx, opts)
   end
 
   add('')
-  add('  j/k move · <Space> toggle · s scope · e edit · A all/none · a/<CR> apply · q cancel', 'CoagentDim')
+  add('  j/k move · <Space> toggle · s scope · e edit · A all non-policy · a/<CR> apply · q cancel', 'CoagentDim')
 
   return { lines = lines, highlights = hls }
 end
@@ -258,16 +258,20 @@ function M.open(ctrl, lessons, opts)
       end
     end)
   end
+  -- Toggle all non-policy lessons only so policy items always require explicit
+  -- per-item opt-in via <Space> / x.
   map('A', function()
     local any_unchecked = false
     for _, l in ipairs(lessons) do
-      if not l.selected then
+      if l.kind ~= 'policy' and not l.selected then
         any_unchecked = true
         break
       end
     end
     for _, l in ipairs(lessons) do
-      l.selected = any_unchecked
+      if l.kind ~= 'policy' then
+        l.selected = any_unchecked
+      end
     end
     redraw()
   end)

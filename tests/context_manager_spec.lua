@@ -249,4 +249,51 @@ describe('self-managed context', function()
     assert.is_truthy(restored.context_ops.dropped['3'])
     assert.is_nil(restored.context_ops.dropped['6'])
   end)
+
+  it('aligns inspect, drop_outputs, replace, restore budget, and compact with compact_summary and skips replaced ranges in compact', function()
+    local c = setup({ context = { management = 'hybrid' } })
+    -- Huge pre-summary history (m2..m4 = ~150k chars > budget if unsummarized) + compact tail (m5..m8)
+    c.session.messages = {
+      { role = 'user', content = 'original task', from_user = true, user_text = 'original task' },
+      { role = 'assistant', content = '', tool_calls = { { id = 'old1', name = 'read_file', arguments = '{}' } } },
+      { role = 'tool', tool_call_id = 'old1', content = string.rep('A', 240000) },
+      { role = 'assistant', content = 'finished old phase' },
+      -- post-summary turns
+      { role = 'assistant', content = '', tool_calls = { { id = 'new1', name = 'read_file', arguments = '{}' } } },
+      { role = 'tool', tool_call_id = 'new1', content = string.rep('B', 2000) },
+      { role = 'assistant', content = '', tool_calls = { { id = 'new2', name = 'read_file', arguments = '{}' } } },
+      { role = 'tool', tool_call_id = 'new2', content = string.rep('C', 2000) },
+      { role = 'assistant', content = 'recent note' },
+      { role = 'user', content = 'continue', from_user = true, user_text = 'continue' },
+    }
+    -- compact_summary collapses m2..m4 into ~50 tokens!
+    c.session.compact_summary = { upto = 4, content = 'Completed old phase cleanly.' }
+
+    -- 1. inspect uses M.project (active_tok << full_tok) and flags m2..m4 as summarized
+    local insp = ContextManager.inspect(c, {})
+    assert.is_true(insp.ok)
+    assert.is_truthy(insp.output:find('Compact summary: covers m2-m4', 1, true), insp.output)
+    assert.is_truthy(insp.output:find('m3 (tool', 1, true) and insp.output:find('[summarized]', 1, true), insp.output)
+
+    -- 2. Dropping or replacing inside already-summarized m2..m4 is rejected cleanly
+    assert.is_false(ContextManager.drop_outputs(c, { 'm3' }).ok)
+    assert.is_false(ContextManager.replace(c, { 'm2-m4' }, 'dup').ok)
+
+    -- 3. Drop m6 and restore m6: check_budget uses projected (post-summary) tokens, so restore SUCCEEDS
+    --    (previously failed because unsummarized m3 alone exceeded the 64k mock model budget!)
+    assert.is_true(ContextManager.drop_outputs(c, { 'm6' }).ok)
+    local rest = ContextManager.restore(c, { 'm6' })
+    assert.is_true(rest.ok, rest.output)
+
+    -- 4. Replace m5-m6, then call compact(keep_recent=2): compact MUST skip m6 (already inside replacement r1)
+    --    and only drop m8, without duplicating drops or cache_invalidations for m6!
+    assert.is_true(ContextManager.replace(c, { 'm5-m6' }, 'Read B.').ok)
+    local drops_before = c.session.context_ops.stats.drops
+    local comp = ContextManager.compact(c, { keep_recent = 2, min_bytes = 600 })
+    assert.is_true(comp.ok, comp.output)
+    assert.is_nil(c.session.context_ops.dropped['3']) -- summarized: skipped
+    assert.is_nil(c.session.context_ops.dropped['6']) -- already replaced by r1: skipped!
+    assert.is_truthy(c.session.context_ops.dropped['8']) -- unreplaced large output: dropped!
+    assert.are.equal(drops_before + 1, c.session.context_ops.stats.drops)
+  end)
 end)

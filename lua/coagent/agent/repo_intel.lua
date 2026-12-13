@@ -1040,6 +1040,31 @@ local CODE_EXT = {
   java = true, kt = true, r = true, jl = true,
 }
 
+local function escape_pat(s)
+  return (tostring(s or ''):gsub('([%^%$%(%)%%%.%[%]%*%+%-%?])', '%%%1'))
+end
+
+--- Strip line comments (Lua `--`, Python/shell `#`, C/JS/Go/Rust `//`) without
+--- breaking URLs or Lua `#tbl` length operators, then check for a whole-word
+--- identifier match for `sym`.
+local function symbol_present_in_code(content, sym)
+  if type(content) ~= 'string' or type(sym) ~= 'string' or sym == '' then
+    return false
+  end
+  local pat = '%f[%w_]' .. escape_pat(sym) .. '%f[^%w_]'
+  for _, line in ipairs(vim.split(content, '\n', { plain = true })) do
+    local trimmed = vim.trim(line)
+    if trimmed ~= '' and not vim.startswith(trimmed, '--') and not vim.startswith(trimmed, '#') and not vim.startswith(trimmed, '//') and not vim.startswith(trimmed, '*') and not vim.startswith(trimmed, '/*') then
+      -- strip trailing inline comments (preceded by whitespace)
+      local code = line:gsub('%s+%-%-.*$', ''):gsub('%s+//.*$', ''):gsub('%s+#%s.*$', '')
+      if code:find(pat) then
+        return true
+      end
+    end
+  end
+  return false
+end
+
 local function extract_defined_symbols(content)
   local syms, seen = {}, {}
   local function add(s)
@@ -1053,7 +1078,12 @@ local function extract_defined_symbols(content)
     add(line:match('^%s*class%s+([%a_][%w_]*)'))
     add(line:match('^%s*function%s+[%w_%.%:]*[%.%:]([%a_][%w_]*)%s*%('))
     add(line:match('^%s*function%s+([%a_][%w_]*)%s*%('))
+    add(line:match('^%s*local%s+function%s+([%a_][%w_]*)%s*%('))
+    add(line:match('^%s*[%w_%.]+%.([%a_][%w_]*)%s*=%s*function%s*%('))
+    add(line:match('^%s*local%s+([%a_][%w_]*)%s*=%s*function%s*%('))
     add(line:match('^%s*export%s+function%s+([%a_][%w_]*)%s*%('))
+    add(line:match('^%s*export%s+const%s+([%a_][%w_]*)%s*=%s*function%s*%('))
+    add(line:match('^%s*export%s+const%s+([%a_][%w_]*)%s*=.-=>'))
     add(line:match('^%s*func%s+([%a_][%w_]*)%s*%('))
     add(line:match('^%s*pub%s+fn%s+([%a_][%w_]*)%s*%('))
     add(line:match('^%s*fn%s+([%a_][%w_]*)%s*%('))
@@ -1106,9 +1136,16 @@ function M.check(ledger, opts)
   local changed_set, added_set, deleted_set = {}, {}, {}
 
   -- Git incremental diff (commit delta + working tree)
+  -- For scoped subdirectory checks, compare against that scope's own recorded
+  -- commit (falling back to the repo-wide commit) so checking one subdir never
+  -- hides git deltas for other subdirs or a subsequent full-repo check.
+  local prev_commit = prev_check.commit
+  if rel_scope and type(prev_check.scope_commits) == 'table' and prev_check.scope_commits[rel_scope] then
+    prev_commit = prev_check.scope_commits[rel_scope]
+  end
   if is_git then
-    if prev_check.commit and prev_check.commit ~= git_head then
-      local diff_out = run_git(ledger.ws.root, { 'diff', '--name-status', prev_check.commit .. '..HEAD' })
+    if prev_commit and prev_commit ~= git_head then
+      local diff_out = run_git(ledger.ws.root, { 'diff', '--name-status', prev_commit .. '..HEAD' })
       if diff_out and diff_out ~= '' then
         for _, line in ipairs(vim.split(diff_out, '\n', { plain = true })) do
           local status, p = line:match('^(%S+)%s+(.+)$')
@@ -1198,7 +1235,7 @@ function M.check(ledger, opts)
               if #syms > 0 then
                 local content = util.read_file(info.real) or ''
                 for _, sym in ipairs(syms) do
-                  if content:find(sym, 1, true) then
+                  if symbol_present_in_code(content, sym) then
                     found_any_sym = true
                     break
                   end
@@ -1288,10 +1325,23 @@ function M.check(ledger, opts)
         saved_fp[p] = fp
       end
     end
+    local saved_scope_commits = type(prev_check.scope_commits) == 'table' and vim.deepcopy(prev_check.scope_commits) or {}
+    local saved_commit
+    if not rel_scope then
+      saved_commit = git_head
+      saved_scope_commits = {}
+    else
+      -- Keep the repository-wide commit untouched when only checking a subdir
+      saved_commit = prev_check.commit
+      if git_head then
+        saved_scope_commits[rel_scope] = git_head
+      end
+    end
     meta.repo_check = {
       time = os.time(),
       scope = rel_scope or 'repository',
-      commit = git_head,
+      commit = saved_commit,
+      scope_commits = next(saved_scope_commits) and saved_scope_commits or nil,
       fingerprints = saved_fp,
       issues = #issues,
       warnings = #warnings,

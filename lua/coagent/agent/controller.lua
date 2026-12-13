@@ -296,7 +296,7 @@ end
 
 ---@return boolean
 function Controller:busy()
-  return State.is_busy(self.machine.current) or self.compacting ~= nil
+  return State.is_busy(self.machine.current) or self.compacting ~= nil or self.learning ~= nil
 end
 
 ---@return string
@@ -1074,6 +1074,16 @@ function Controller:stop(reason)
     pcall(self.backend.cancel, self.backend)
     if reason ~= 'dispose' then
       self:notice('info', 'Summary cancelled; the history is unchanged.')
+    end
+    return true
+  end
+  if self.learning then
+    -- a `/learn` extraction request (the agent itself is idle)
+    self.learning = nil
+    self.gen = self.gen + 1
+    pcall(self.backend.cancel, self.backend)
+    if reason ~= 'dispose' then
+      self:notice('info', '/learn cancelled (nothing saved).')
     end
     return true
   end

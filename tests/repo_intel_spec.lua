@@ -401,4 +401,61 @@ describe('ledger repository intelligence', function()
     assert.is_truthy(perr)
     assert.are.equal(0, #backend.requests)
   end)
+
+  it('keeps repo-wide check commit intact after a scoped subdir check, and verifies symbols without comment/substring false positives', function()
+    local c = setup({}, { git = true })
+    local l = c.ledger
+    l:ensure()
+
+    -- Add Lua module using `M.foo = function(...)` and a file whose only match is a comment/longer identifier
+    h.write(root .. '/src/analysis/lua_mod.lua', 'local M = {}\nM.compute_delta = function(a, b)\n  return a - b\nend\nreturn M\n')
+    h.write(root .. '/src/visualization/only_comment.lua', '-- plot_bar() was removed\nlocal my_plot_bar_extra = 1\n')
+    vim.fn.system({ 'git', '-C', root, 'add', '-A' })
+    vim.fn.system({ 'git', '-C', root, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'add lua fixtures' })
+
+    RepoIntel.upsert_capabilities(l, {
+      {
+        title = 'Removed plot_bar',
+        purpose = 'Should fail verification when only mentioned in comments/longer names.',
+        implementation = '`src/visualization/only_comment.lua`',
+        entry_point = '`plot_bar()`',
+        status = 'draft',
+      },
+    })
+
+    -- Baseline full repo check records repo-wide commit C1
+    local ok1, r1 = agent.ledger('check')
+    assert.is_true(ok1)
+    local c1 = r1.commit
+    -- Entry point verification rejects comment/substring-only match!
+    assert.is_false(r1.ok)
+    assert.is_truthy(table.concat(r1.issues, '\n'):find('plot_bar', 1, true))
+    -- Lua `M.compute_delta = function(...)` is extracted in uncataloged modules!
+    local found_lua_sym = false
+    for _, u in ipairs(r1.uncataloged) do
+      if u.path == 'src/analysis/lua_mod.lua' and vim.tbl_contains(u.symbols, 'compute_delta') then
+        found_lua_sym = true
+      end
+    end
+    assert.is_true(found_lua_sym)
+
+    -- Make a new commit C2 touching BOTH src/analysis and src/experiments
+    h.write(root .. '/src/analysis/metrics.py', 'def compute_rmse(y_true, y_pred):\n    return 0.0\n')
+    h.write(root .. '/src/experiments/exp_a.py', 'def normalize_signal(xs):\n    return list(xs)\n# changed in c2\n')
+    vim.fn.system({ 'git', '-C', root, 'add', '-A' })
+    vim.fn.system({ 'git', '-C', root, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'touch both dirs' })
+
+    -- Run scoped check on src/analysis ONLY -> must NOT overwrite repo-wide commit C1!
+    local ok_sub, r_sub = agent.ledger('check src/analysis')
+    assert.is_true(ok_sub)
+    assert.is_true(vim.tbl_contains(r_sub.changed, 'src/analysis/metrics.py'))
+    local meta_after_sub = l:_meta()
+    assert.are.equal(c1, meta_after_sub.repo_check.commit)
+    assert.are.equal(r_sub.commit, meta_after_sub.repo_check.scope_commits['src/analysis'])
+
+    -- Now run check on src/experiments -> still detects exp_a.py from git diff C1..C2!
+    local ok_other, r_other = agent.ledger('check src/experiments')
+    assert.is_true(ok_other)
+    assert.is_true(vim.tbl_contains(r_other.changed, 'src/experiments/exp_a.py'))
+  end)
 end)
