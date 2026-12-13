@@ -31,9 +31,23 @@ function Panel.new(config)
   return self
 end
 
+function Panel:markdown_mode()
+  if self._markdown_override ~= nil then
+    return self._markdown_override
+  end
+  return self.config.ui.markdown
+end
+
+function Panel:set_markdown(mode)
+  self._markdown_override = mode
+  self:_setup_syntax()
+end
+
 function Panel:_setup_syntax()
-  local mode = self.config.ui.markdown
-  if mode == 'off' then
+  local mode = self:markdown_mode()
+  if mode == 'off' or mode == 'rich' then
+    pcall(vim.treesitter.stop, self.buf)
+    vim.bo[self.buf].syntax = ''
     return
   end
   local ok_lang = pcall(vim.treesitter.language.add, 'markdown')
@@ -47,11 +61,19 @@ function Panel:_setup_syntax()
 end
 
 function Panel:opts()
+  local width = 76
+  local wins = self:wins()
+  if #wins > 0 and vim.api.nvim_win_is_valid(wins[1]) then
+    width = math.max(36, vim.api.nvim_win_get_width(wins[1]) - 2)
+  end
   return {
     icons = icons.get(self.config.ui.icons),
+    icons_mode = self.config.ui.icons == 'ascii' and 'ascii' or 'unicode',
     keys = self.config.keymaps.panel,
     show_reasoning = self.config.ui.show_reasoning,
     show_request_usage = self.config.usage.show_request_usage,
+    markdown = self:markdown_mode(),
+    width = width,
     max_output_lines = 20,
     max_diff_lines = 40,
   }

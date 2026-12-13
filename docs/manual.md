@@ -127,6 +127,7 @@
 | `/judge [log [n]\|clear]` | judge モードの判定一覧 / キャッシュした判定を忘れる（`:CoagentJudge` と同じ。[6. モードとモデル](#6-モードとモデル)。ローカルのみ） |
 | `/usage [context\|billing]` `/changes` `/diff` `/stop` `/processes` | 同上（`/usage context` はトークン内訳バー表示、`/usage billing` は GitHub の請求ページを開く） |
 | `/context` `/tokens` | 現在のコンテキストウィンドウとトークン内訳（ユーザープロンプト・モデル出力・ツール出力・ハーネス・キャッシュヒット率・空き容量）をカラーバー付きフロートで可視化（`:CoagentContext` / `:CoagentTokens` と同じ） |
+| `/preview [on\|off\|split\|float]` | パネル内のリッチ Markdown 表示（罫線付きテーブル・見出し・コード枠・アラート）を切り替え（パネル Normal mode では `gv`）、または回答を別ペイン／フロートでプレビュー（`:CoagentPreview` と同じ。常時有効化は `ui.markdown = 'rich'`） |
 | `/learn [sessions] [focus]` | 会話とセッション内の失敗トレース（ツール失敗・judge ブロック・critic/supervisor 指摘）を自動収集し、再利用可能な学びを **Cue / Lesson / Evidence** 形式で 1 リクエスト抽出。`AGENTS.override.md` / `AGENTS.md`・`SKILL.md`・`ledger`・`/rules` / `judge.instructions` / `auto.deletable_globs` へ自動振り分けしてプレビュー＆選択適用（`:CoagentLearn` と同じ。`sessions` を付けると過去の保存済みセッションも対象） |
 | `/review [session\|uncommitted\|staged\|base <branch>\|commit <sha>] [焦点] [-- パス]` / `/review fix [番号 ...]` | diff のコードレビュー（1 リクエスト、指摘は quickfix にも）/ 指摘をエージェントに渡す。引数なしで編集が承認待ちならその hunk レビュー（[diff のコードレビュー](#diff-のコードレビューreview)） |
 | `/rules [add <語...>\|remove <番号>]` | コマンドの前方一致ルール（[前方一致ルール](#前方一致ルールrules)） |

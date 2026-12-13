@@ -335,8 +335,19 @@ local function plan(b, item, o)
   if item.status == 'reviewing' then
     b.icon_row = r
   end
-  for _, l in ipairs(vim.split(item.text or '', '\n', { plain = true })) do
-    b.line(l)
+  if o.markdown == 'rich' then
+    local md = require('coagent.ui.markdown').render(item.text or '', { width = o.width, icons = o.icons_mode })
+    local base_row = #b.lines
+    for _, l in ipairs(md.lines) do
+      b.line(l)
+    end
+    for _, h in ipairs(md.hls) do
+      b.hl(base_row + h[1], h[2], h[3], h[4])
+    end
+  else
+    for _, l in ipairs(vim.split(item.text or '', '\n', { plain = true })) do
+      b.line(l)
+    end
   end
   if item.planned_by then
     b.line(string.format('%s Written by the advisor model %s (strict supervision); execution returns to the builder.', i.advisor or '#', item.planned_by), 'CoagentDim')
@@ -477,6 +488,15 @@ function M.item(item, o)
     local text = item.text or ''
     if text == '' and item.streaming then
       b.line(i.ellipsis, 'CoagentDim')
+    elseif o.markdown == 'rich' then
+      local md = require('coagent.ui.markdown').render(text, { width = o.width, icons = o.icons_mode })
+      local base_row = #b.lines
+      for _, l in ipairs(md.lines) do
+        b.line(l)
+      end
+      for _, h in ipairs(md.hls) do
+        b.hl(base_row + h[1], h[2], h[3], h[4])
+      end
     else
       for _, l in ipairs(vim.split(text, '\n', { plain = true })) do
         b.line(l)
@@ -513,6 +533,15 @@ function M.item(item, o)
     if item.streaming then
       b.icon_row = r
       b.line(i.ellipsis, 'CoagentDim')
+    elseif o.markdown == 'rich' and not item.lgtm then
+      local md = require('coagent.ui.markdown').render(item.text or '', { width = o.width, icons = o.icons_mode })
+      local base_row = #b.lines
+      for _, l in ipairs(md.lines) do
+        b.line(l)
+      end
+      for _, h in ipairs(md.hls) do
+        b.hl(base_row + h[1], h[2], h[3], h[4])
+      end
     else
       for _, l in ipairs(vim.split(item.text or '', '\n', { plain = true })) do
         b.line(l, item.lgtm and 'CoagentDim' or nil)

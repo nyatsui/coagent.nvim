@@ -291,6 +291,15 @@ M.COMMANDS = {
     end,
   },
   {
+    name = 'preview',
+    args = '[on|off|split|float]',
+    desc = 'Toggle rich Markdown rendering (tables, headings, code frames) in the panel, or open the response in a split/float preview',
+    complete = { 'on', 'off', 'split', 'float' },
+    run = function(arg)
+      return app().preview(arg)
+    end,
+  },
+  {
     name = 'budget',
     args = '[tokens|credits|session|month] <n|200k|off|default>',
     desc = 'Token budgets for this session, and the monthly credit budget (pause when reached)',

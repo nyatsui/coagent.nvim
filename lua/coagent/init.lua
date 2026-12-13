@@ -3546,6 +3546,57 @@ function M.context_breakdown()
 end
 M.tokens = M.context_breakdown
 
+--- `/preview [on|off|split|float]` (`:CoagentPreview`): toggle rich Markdown
+--- rendering (tables, headings, code frames, alerts) inside the panel, or open
+--- the selected / latest assistant message in a dedicated preview window.
+---@param arg string?
+---@return boolean ok
+function M.preview(arg)
+  local c = M.controller()
+  local v = M.view()
+  local mode = vim.trim(tostring(arg or '')):lower()
+  if mode == 'split' or mode == 'float' then
+    local item = v:item_under_cursor()
+    if not (item and (item.type == 'assistant' or item.type == 'plan' or item.type == 'advisor') and vim.trim(item.text or '') ~= '') then
+      local items = c.session.items or {}
+      for i = #items, 1, -1 do
+        local it = items[i]
+        if (it.type == 'assistant' or it.type == 'plan') and vim.trim(it.text or '') ~= '' then
+          item = it
+          break
+        end
+      end
+    end
+    if not item then
+      c:notice('info', '/preview: no assistant response or plan to preview yet.')
+      return false
+    end
+    local title = item.type == 'plan' and 'Coagent Plan Preview' or 'Coagent Response Preview'
+    require('coagent.ui.markdown').open_preview(title, item.text, {
+      layout = mode,
+      icons = (config.options.ui or {}).icons == 'ascii' and 'ascii' or 'unicode',
+    })
+    return true
+  end
+  local next_mode
+  if mode == '' or mode == 'toggle' then
+    next_mode = v.panel:markdown_mode() == 'rich' and 'auto' or 'rich'
+  elseif mode == 'on' or mode == 'rich' then
+    next_mode = 'rich'
+  elseif mode == 'off' or mode == 'raw' or mode == 'auto' then
+    next_mode = 'auto'
+  else
+    c:notice('error', '/preview: unknown argument "' .. tostring(arg) .. '" (use on | off | split | float)')
+    return false
+  end
+  v.panel:set_markdown(next_mode)
+  v.panel:reset(c.session.items or {})
+  c:notice('info', next_mode == 'rich'
+    and 'Markdown preview: rich inline rendering enabled (tables, headings, code frames). Press gv or /preview off for raw Markdown.'
+    or 'Markdown preview: raw Markdown mode (press gv or /preview on for rich rendering).')
+  return true
+end
+
 --- Show Copilot usage / remaining quota in a float.
 --- `:CoagentUsage billing` opens GitHub's billing page instead.
 --- `:CoagentUsage context` (or `tokens`) opens the color-coded token breakdown.

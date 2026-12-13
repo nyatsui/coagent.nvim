@@ -306,6 +306,15 @@ cmd('CoagentTokens', function()
 end, {
   desc = 'Alias for :CoagentContext (visual token & prompt cache breakdown)',
 })
+cmd('CoagentPreview', function(a)
+  agent().preview(a.args)
+end, {
+  nargs = '?',
+  complete = function()
+    return { 'on', 'off', 'split', 'float' }
+  end,
+  desc = 'Toggle rich Markdown rendering in the panel (on|off) or open response in a split/float preview',
+})
 cmd('CoagentLearn', function(a)
   agent().learn(a.args)
 end, {

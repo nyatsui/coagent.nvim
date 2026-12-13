@@ -991,7 +991,7 @@ local defaults = {
     show_context = true, -- context usage ("ctx 12k/128k") in the status bar
     slash_complete = true, -- pop up /command completion while typing "/" in the input
     mention_complete = true, -- pop up workspace files while typing "@" in the input
-    markdown = 'auto', -- 'auto' | 'treesitter' | 'syntax' | 'off'
+    markdown = 'auto', -- 'auto' | 'rich' (inline tables/headings/code frames) | 'treesitter' | 'syntax' | 'off'
   },
 
   -- Keymaps. Set any to false to disable. Panel keys are buffer-local.
@@ -1019,6 +1019,7 @@ local defaults = {
       sessions = 'gs',
       new_session = 'gn',
       mode = 'gm',
+      preview = 'gv', -- toggle rich inline Markdown preview in the panel
       usage = 'gu',
       processes = 'gp', -- watch a background process's output (one running / picker / latest)
       -- plan waiting for approval: approve / deny (above) approve or discard it
