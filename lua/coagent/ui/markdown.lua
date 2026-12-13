@@ -97,6 +97,9 @@ end
 function M.parse_inline(raw, pfx)
   pfx = pfx or 'CoagentMd'
   raw = tostring(raw or '')
+  if raw:sub(-1) == '\\' and raw:sub(-2) ~= '\\\\' then
+    raw = raw:sub(1, -2)
+  end
   local out = {}
   local spans = {}
   local pos = 0
@@ -292,7 +295,7 @@ local BOX_UNI = {
   ml = '├', mm = '┼', mr = '┤',
   bl = '└', bm = '┴', br = '┘',
   h = '─', v = '│',
-  code_tl = '╭', code_bl = '╰', code_v = '│',
+  code_tl = '╭', code_tr = '╮', code_bl = '╰', code_br = '╯', code_v = '│',
   quote = '┃', hr = '─',
   h1_bar = '▌', h2_bar = '▎', h3_bar = '▸', h4_bar = '•',
   h1_ul = '═', h2_ul = '─',
@@ -305,7 +308,7 @@ local BOX_ASCII = {
   ml = '+', mm = '+', mr = '+',
   bl = '+', bm = '+', br = '+',
   h = '-', v = '|',
-  code_tl = '+', code_bl = '+', code_v = '|',
+  code_tl = '+', code_tr = '+', code_bl = '+', code_br = '+', code_v = '|',
   quote = '|', hr = '-',
   h1_bar = '#', h2_bar = '##', h3_bar = '>', h4_bar = '-',
   h1_ul = '=', h2_ul = '-',
@@ -489,16 +492,9 @@ function M.render(text, opts)
     -- 1. Fenced code block (``` or ~~~)
     local fence_char, fence_rest = line:match('^%s*([`~][`~][`~]+)(.*)$')
     if fence_char then
+      local start_src = i
       local lang = vim.trim(fence_rest or '')
-      local bar_w = math.max(12, math.min(avail_w - 2, 72))
-      local label = lang ~= '' and (' ' .. lang .. ' ') or ''
-      local tail_len = math.max(4, bar_w - dwidth(label) - 2)
-      local top = B.code_tl .. B.h .. label .. string.rep(B.h, tail_len)
-      local top_row = add_line(top, i, pfx .. 'CodeBorder')
-      if label ~= '' then
-        local ls = #indent + #B.code_tl + #B.h
-        add_hl(top_row, ls, ls + #label, pfx .. 'CodeLang')
-      end
+      local code_lines = {}
       i = i + 1
       while i <= n do
         local cl = raw_lines[i]
@@ -506,11 +502,43 @@ function M.render(text, opts)
           i = i + 1
           break
         end
-        local crow = add_line(B.code_v .. ' ' .. cl, i, pfx .. 'CodeBlock')
-        add_hl(crow, #indent, #indent + #B.code_v, pfx .. 'CodeBorder')
+        table.insert(code_lines, cl)
         i = i + 1
       end
-      add_line(B.code_bl .. string.rep(B.h, bar_w), math.min(n, i - 1), pfx .. 'CodeBorder')
+      local end_src = math.min(n, i - 1)
+      local label = lang ~= '' and (' ' .. lang .. ' ') or ''
+      local label_w = dwidth(label)
+      local max_inner = math.max(16, avail_w - 4)
+      local max_body_w = 0
+      for _, cl in ipairs(code_lines) do
+        max_body_w = math.max(max_body_w, dwidth(cl))
+      end
+      local inner_w = math.min(max_inner, math.max(24, label_w + 2, max_body_w))
+      local tail_len = math.max(1, inner_w + 1 - label_w)
+      local top = B.code_tl .. B.h .. label .. string.rep(B.h, tail_len) .. B.code_tr
+      local top_row = add_line(top, start_src, pfx .. 'CodeBorder')
+      if label ~= '' then
+        local ls = #indent + #B.code_tl + #B.h
+        add_hl(top_row, ls, ls + #label, pfx .. 'CodeLang')
+      end
+      for idx, cl in ipairs(code_lines) do
+        local mapped = math.min(end_src, start_src + idx)
+        local chunks = dwidth(cl) > inner_w and M.wrap_text(cl, inner_w) or { cl }
+        for _, chunk in ipairs(chunks) do
+          local gap = math.max(0, inner_w - dwidth(chunk))
+          local padded = chunk .. string.rep(' ', gap)
+          local crow = add_line(B.code_v .. ' ' .. padded .. ' ' .. B.code_v, mapped)
+          local left_end = #indent + #B.code_v
+          local cstart = left_end + 1
+          local right_start = cstart + #padded + 1
+          add_hl(crow, #indent, left_end, pfx .. 'CodeBorder')
+          if #chunk > 0 then
+            add_hl(crow, cstart, cstart + #chunk, pfx .. 'CodeBlock')
+          end
+          add_hl(crow, right_start, right_start + #B.code_v, pfx .. 'CodeBorder')
+        end
+      end
+      add_line(B.code_bl .. string.rep(B.h, inner_w + 2) .. B.code_br, end_src, pfx .. 'CodeBorder')
 
     -- 2. GFM Table (header + separator row)
     elseif i < n and line:find('|', 1, true) and parse_table_sep(raw_lines[i + 1]) then
