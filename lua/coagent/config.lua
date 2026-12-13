@@ -992,6 +992,7 @@ local defaults = {
     slash_complete = true, -- pop up /command completion while typing "/" in the input
     mention_complete = true, -- pop up workspace files while typing "@" in the input
     markdown = 'auto', -- 'auto' | 'rich' (inline tables/headings/code frames) | 'treesitter' | 'syntax' | 'off'
+    table_row_separator = false, -- false | true | 'auto' (thin ├─┼─┤ between table rows in rich markdown)
   },
 
   -- Keymaps. Set any to false to disable. Panel keys are buffer-local.

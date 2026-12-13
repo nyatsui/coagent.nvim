@@ -336,7 +336,7 @@ local function plan(b, item, o)
     b.icon_row = r
   end
   if o.markdown == 'rich' then
-    local md = require('coagent.ui.markdown').render(item.text or '', { width = o.width, icons = o.icons_mode })
+    local md = require('coagent.ui.markdown').render(item.text or '', { width = o.width, icons = o.icons_mode, table_row_separator = o.table_row_separator })
     local base_row = #b.lines
     for _, l in ipairs(md.lines) do
       b.line(l)
@@ -489,7 +489,7 @@ function M.item(item, o)
     if text == '' and item.streaming then
       b.line(i.ellipsis, 'CoagentDim')
     elseif o.markdown == 'rich' then
-      local md = require('coagent.ui.markdown').render(text, { width = o.width, icons = o.icons_mode })
+      local md = require('coagent.ui.markdown').render(text, { width = o.width, icons = o.icons_mode, table_row_separator = o.table_row_separator })
       local base_row = #b.lines
       for _, l in ipairs(md.lines) do
         b.line(l)
@@ -534,7 +534,7 @@ function M.item(item, o)
       b.icon_row = r
       b.line(i.ellipsis, 'CoagentDim')
     elseif o.markdown == 'rich' and not item.lgtm then
-      local md = require('coagent.ui.markdown').render(item.text or '', { width = o.width, icons = o.icons_mode })
+      local md = require('coagent.ui.markdown').render(item.text or '', { width = o.width, icons = o.icons_mode, table_row_separator = o.table_row_separator })
       local base_row = #b.lines
       for _, l in ipairs(md.lines) do
         b.line(l)

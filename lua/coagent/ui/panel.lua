@@ -73,6 +73,7 @@ function Panel:opts()
     show_reasoning = self.config.ui.show_reasoning,
     show_request_usage = self.config.usage.show_request_usage,
     markdown = self:markdown_mode(),
+    table_row_separator = self.config.ui.table_row_separator,
     width = width,
     max_output_lines = 20,
     max_diff_lines = 40,

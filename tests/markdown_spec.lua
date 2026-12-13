@@ -14,10 +14,15 @@ describe('coagent.ui.markdown renderer', function()
 
     local out = Md.render(src, { width = 80 })
     assert.are.equal(6, #out.lines)
-    -- Box drawing borders present
+    -- Box drawing borders present (heavy header rule ┝━┿━┥)
     assert.is_truthy(out.lines[1]:find('┌', 1, true))
-    assert.is_truthy(out.lines[3]:find('├', 1, true))
+    assert.is_truthy(out.lines[3]:find('┝', 1, true))
     assert.is_truthy(out.lines[6]:find('└', 1, true))
+    -- Optional row separator between data rows (thin ├─┼─┤)
+    local with_sep = Md.render(src, { width = 80, table_row_separator = true })
+    assert.are.equal(7, #with_sep.lines)
+    assert.is_truthy(with_sep.lines[3]:find('┝', 1, true))
+    assert.is_truthy(with_sep.lines[5]:find('├', 1, true))
     -- Every single row of the table has the exact same terminal display width!
     local w1 = vim.fn.strdisplaywidth(out.lines[1])
     for i = 2, #out.lines do

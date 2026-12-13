@@ -292,6 +292,7 @@ end
 
 local BOX_UNI = {
   tl = '┌', tm = '┬', tr = '┐',
+  hl = '┝', hm = '┿', hr_edge = '┥', hh = '━',
   ml = '├', mm = '┼', mr = '┤',
   bl = '└', bm = '┴', br = '┘',
   h = '─', v = '│',
@@ -305,6 +306,7 @@ local BOX_UNI = {
 
 local BOX_ASCII = {
   tl = '+', tm = '+', tr = '+',
+  hl = '+', hm = '+', hr_edge = '+', hh = '=',
   ml = '+', mm = '+', mr = '+',
   bl = '+', bm = '+', br = '+',
   h = '-', v = '|',
@@ -425,19 +427,35 @@ function M.render(text, opts)
       sum_w = sum_w - 1
     end
 
-    local function border(l, m, r_ch)
+    local function border(l, m, r_ch, h_ch)
+      h_ch = h_ch or B.h
       local segs = {}
       for c = 1, ncols do
-        table.insert(segs, string.rep(B.h, col_w[c] + 2))
+        table.insert(segs, string.rep(h_ch, col_w[c] + 2))
       end
       return l .. table.concat(segs, m) .. r_ch
     end
 
-    local function emit_row(cells, src_lnum, is_header)
+    local wrapped_brows = {}
+    local any_wrapped = false
+    for _, r in ipairs(brows) do
+      local wrow = {}
+      for c = 1, ncols do
+        wrow[c] = M.wrap_text(r[c].text, col_w[c])
+        if #wrow[c] > 1 then
+          any_wrapped = true
+        end
+      end
+      table.insert(wrapped_brows, wrow)
+    end
+    local show_row_sep = opts.table_row_separator == true
+      or (opts.table_row_separator == 'auto' and any_wrapped)
+
+    local function emit_row(cells, src_lnum, is_header, pre_wrapped)
       local wrapped = {}
       local max_h = 1
       for c = 1, ncols do
-        local wlines = M.wrap_text(cells[c].text, col_w[c])
+        local wlines = pre_wrapped and pre_wrapped[c] or M.wrap_text(cells[c].text, col_w[c])
         wrapped[c] = wlines
         max_h = math.max(max_h, #wlines)
       end
@@ -477,9 +495,14 @@ function M.render(text, opts)
 
     add_line(border(B.tl, B.tm, B.tr), start_src, pfx .. 'TableBorder')
     emit_row(hrow, start_src, true)
-    add_line(border(B.ml, B.mm, B.mr), start_src + 1, pfx .. 'TableBorder')
+    -- Heavy horizontal rule directly below header row (┝━┿━┥ / +===+===+)
+    add_line(border(B.hl, B.hm, B.hr_edge, B.hh), start_src + 1, pfx .. 'TableBorder')
     for idx, r in ipairs(brows) do
-      emit_row(r, math.min(end_src, start_src + 1 + idx), false)
+      local rsrc = math.min(end_src, start_src + 1 + idx)
+      emit_row(r, rsrc, false, wrapped_brows[idx])
+      if show_row_sep and idx < #brows then
+        add_line(border(B.ml, B.mm, B.mr), rsrc, pfx .. 'TableBorder')
+      end
     end
     add_line(border(B.bl, B.bm, B.br), end_src, pfx .. 'TableBorder')
   end
