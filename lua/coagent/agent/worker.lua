@@ -71,7 +71,10 @@ and verify; the worker implements and runs.
 - Delegate meaningful chunks: implementing a change across one or a few files, running and fixing tests, preparing
   and starting an experiment, collecting results. Give each assignment the goal, the files and functions involved,
   the decisions you made (approach, names, parameters), the intent (`intent`: why this approach), any rejected
-  alternatives or off-limits changes (`rejected`), and the exact checks that define done (`done_when`).
+  alternatives or off-limits changes (`rejected`), and the exact checks that define done (`done_when`). Only put
+  constraints in `rejected` that still apply to the current user request — never carry over superseded or
+  phase-specific constraints from earlier turns (e.g., an earlier "no retraining" constraint once the user asks
+  to train).
   Each assignment is self-contained: the worker sees only what you write, the project's shared context (AGENTS.md and
   ledger digest), and titles on the shared `task_board`.
 - Make each assignment DECISION COMPLETE: the worker chooses nothing - not the approach, names, interfaces,

@@ -832,7 +832,8 @@ function M.with_summary(messages, summary)
   local head = M.SUMMARY_PREFIX
   if #own > 0 then
     head = '[Context note: the earlier conversation was summarized to save context. '
-      .. 'The user\'s messages from it, verbatim (oldest first):\n\n' .. table.concat(own, '\n\n') .. '\n\nSummary:\n'
+      .. 'The user\'s messages from it, verbatim (oldest first; later user messages supersede earlier phase-specific or conflicting constraints):\n\n'
+      .. table.concat(own, '\n\n') .. '\n\nSummary:\n'
   end
   table.insert(out, { role = 'user', content = head .. summary.content .. '\nRe-read files if you need their current content.]' })
   for i = summary.upto + 1, #messages do

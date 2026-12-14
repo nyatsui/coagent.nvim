@@ -42,6 +42,7 @@ WHEN TO CONTINUE:
   - The agent stopped after a recoverable error, minor friction, or unverified change.
   - The agent fixed a narrow local detail without checking whether the larger objective in the session request / project ledger is satisfied.
 - Make the CONTINUE instruction specific, actionable, and concise (at most 6 short lines). Do not nitpick style or invent scope the user did not ask for.
+- Precedence: when the latest user request overrides or moves past an earlier phase-specific constraint in earlier session messages or the project ledger (e.g., earlier "do not retrain during evaluation" vs current "train on new inputs"), treat the latest user request as authoritative.
 
 If read-only tools are offered, you may use a few calls to verify files, diffs, or experiment outputs instead of guessing.
 

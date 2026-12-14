@@ -237,7 +237,7 @@ function M.user_request(ctrl, budget)
   if left_out > 0 then
     table.insert(kept, 2, string.format('[%d earlier message%s not shown]', left_out, left_out == 1 and '' or 's'))
   end
-  return 'Earlier messages of the developer in this session (oldest first; the current task continues them):\n'
+  return 'Earlier messages of the developer in this session (oldest first; background context — if the Current task changes direction or overrides an earlier temporary constraint, the Current task takes precedence):\n'
     .. table.concat(kept, '\n---\n')
     .. '\n---\nCurrent task:\n' .. current
 end
