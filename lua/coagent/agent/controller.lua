@@ -2477,6 +2477,7 @@ end
 --- The task's request (the prompts of this task) and what the builder said
 --- since it began.
 function Controller:_task_brief()
+  local Ledger = require('coagent.agent.ledger')
   local msgs = self.session.messages
   local from = self.task and self.task.brief_from
   if from then
@@ -2487,7 +2488,10 @@ function Controller:_task_brief()
       local m = msgs[i]
       local text = vim.trim(m.content or '')
       if m.role == 'user' and not Controller.generated_note(m) then
-        table.insert(asks, text)
+        local clean = vim.trim(Ledger.strip_digest(text))
+        if clean ~= '' then
+          table.insert(asks, clean)
+        end
       elseif m.role == 'assistant' and text ~= '' then
         table.insert(said, text)
       end
@@ -2506,14 +2510,17 @@ function Controller:_task_brief()
     for i = start, #msgs do
       if prompt(msgs[i]) then
         first = first or i
-        table.insert(asks, vim.trim(msgs[i].content or ''))
+        local clean = vim.trim(Ledger.strip_digest(msgs[i].content or ''))
+        if clean ~= '' then
+          table.insert(asks, clean)
+        end
       end
     end
   end
   if not first then
     for i = #msgs, 1, -1 do
       if prompt(msgs[i]) then
-        first, asks = i, { vim.trim(msgs[i].content or '') }
+        first, asks = i, { vim.trim(Ledger.strip_digest(msgs[i].content or '')) }
         break
       end
     end
@@ -2531,7 +2538,10 @@ function Controller:_task_brief()
   local earlier = {}
   for i = 1, (first or 1) - 1 do
     if prompt(msgs[i]) then
-      table.insert(earlier, vim.trim(msgs[i].content or ''))
+      local clean = vim.trim(Ledger.strip_digest(msgs[i].content or ''))
+      if clean ~= '' then
+        table.insert(earlier, clean)
+      end
     end
   end
   if #earlier > 0 then

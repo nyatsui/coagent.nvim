@@ -266,8 +266,9 @@ local function build_brief(ctrl, answer, opts, round, max_rounds)
   local parts = {}
   if round == 1 then
     table.insert(parts, string.format('Supervisor checkpoint (round %d of at most %d).', round, max_rounds))
-    table.insert(parts, 'Overall session request:\n' .. util.clip(Judge.user_request(ctrl, 4000), 4000))
-    local goal_ctx = FinalCheck.ledger_goal_context(ctrl, 3000)
+    local overall_req = util.clip(Judge.user_request(ctrl, 4000), 4000)
+    table.insert(parts, 'Overall session request:\n' .. overall_req)
+    local goal_ctx = FinalCheck.ledger_goal_context(ctrl, 4000, overall_req)
     if goal_ctx then
       table.insert(parts, 'Project goals & status (ledger):\n' .. goal_ctx)
     end

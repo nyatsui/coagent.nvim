@@ -826,7 +826,7 @@ local defaults = {
     recent = 10, -- entries of decisions / findings / subtasks shown in full in views and bundles
     digest_decisions = 5, -- recent decisions in the digest (one line each)
     digest_findings = 8, -- recent findings in the digest (one line each)
-    digest_method_bytes = 800, -- per methods.md section in the digest (the agent reads the rest with the ledger tool)
+    digest_method_bytes = 1000, -- per methods.md section in the digest (the agent reads the rest with the ledger tool)
     digest_max_bytes = 10000,
     update_methods_bytes = 8000, -- methods.md text sent with the update after a task
     -- /ledger capture (ONE request): what to keep, read from the chat, the

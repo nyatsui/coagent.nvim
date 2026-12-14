@@ -1088,7 +1088,7 @@ function Ledger:digest()
   if status ~= '' then
     table.insert(parts, '### Status\n' .. status)
   end
-  local methods = sections_text(M.parse(self:read('methods')), 4, true, self.config.digest_method_bytes or 800)
+  local methods = sections_text(M.parse(self:read('methods')), 4, true, self.config.digest_method_bytes or 1000)
   if methods ~= '' then
     table.insert(parts, '### Methods (how experiments are done here: follow them unless the user asks otherwise)\n' .. methods)
   end

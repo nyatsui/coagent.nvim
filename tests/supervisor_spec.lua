@@ -157,6 +157,11 @@ describe('big-picture critic upgrade', function()
     })
 
     seed_ledger(r.c, 'Reach 90% validation accuracy with a proper train/val split.', 'Still missing train/val split.')
+    r.c.ledger:update_sections('methods', {
+      ['Data loading'] = 'Stream binary HDF5 shards from datasets/raw with 4 workers.',
+      Evaluation = 'Always call eval_utils.run_eval() on the held-out validation split.',
+      Visualization = 'Reuse plot_utils.render_report() for matplotlib trajectory plots.',
+    })
 
     -- Turn 1: long pure dialogue -> review_gate skips critic (0 Opus calls!)
     local d1 = run(r, 'let us discuss this goal')
@@ -164,14 +169,25 @@ describe('big-picture critic upgrade', function()
     assert.is_truthy(d1.final_check:find('skipped (dialogue)', 1, true))
     assert.are.equal('cheap-gate', by_role(r, 'review_gate')[1].model)
 
-    -- Turn 2: short premature stop -> review_gate triggers critic with ledger + earlier session request!
-    local d = run(r, 'go ahead and implement it')
+    -- Turn 2: short premature stop -> review_gate triggers critic with ledger + selective methods!
+    local d = run(r, 'go ahead and implement the evaluation validation split and matplotlib plot')
     assert.are.equal('COMPLETED', d.state)
     local critics = by_role(r, 'critic')
     assert.are.equal(1, #critics)
     local brief = critics[1].messages[1].content
     assert.is_truthy(brief:find('Project goals & status', 1, true))
     assert.is_truthy(brief:find('Reach 90% validation accuracy', 1, true))
+    assert.is_truthy(brief:find('## Relevant methods', 1, true))
+    assert.is_truthy(brief:find('eval_utils.run_eval', 1, true))
+    assert.is_truthy(brief:find('plot_utils.render_report', 1, true))
+    -- Unrelated Data loading section is omitted (only listed in the 1-line index)
+    assert.is_nil(brief:find('HDF5 shards', 1, true))
+    assert.is_truthy(brief:find('Other methods sections', 1, true))
+    assert.is_truthy(brief:find('Data loading', 1, true))
+    -- Completely unrelated query injects zero methods sections
+    local FinalCheck = require('coagent.agent.final_check')
+    local unrelated_ctx = FinalCheck.ledger_goal_context(r.c, 4000, 'fix typo in README badge')
+    assert.is_nil(unrelated_ctx:find('## Relevant methods', 1, true))
     assert.is_truthy(brief:find('Overall session request', 1, true))
     assert.is_truthy(brief:find('let us discuss this goal', 1, true))
     assert.is_truthy(critics[1].system_prompt:find('Goal alignment', 1, true))
