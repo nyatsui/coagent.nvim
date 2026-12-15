@@ -492,7 +492,9 @@ local function critic(ctrl, gen, answer, roles)
     head = head .. string.format('The last worker can go on with its context for the fixes: worker with continue_previous: true (context ~%d tokens).\n', tokens)
   end
   if t.edit_seq then
-    return head .. 'Address these points (or say briefly why one does not apply), re-run the relevant checks, then finish. There is no second review.'
+    return head .. 'Address these points (or say briefly why one does not apply), re-run the relevant checks, then finish with a concise, '
+      .. 'self-contained final answer to the user\'s latest request (all changes made for this request, final verification/results, and anything '
+      .. 'left undone—not earlier completed turns) so the user can understand the outcome from this last message alone. There is no second review.'
   end
   return head .. 'Revise the answer: fix what is wrong or unsupported (verify with tools where needed) or say briefly why a point does not apply. '
     .. 'Then give the full revised answer. There is no second review.'

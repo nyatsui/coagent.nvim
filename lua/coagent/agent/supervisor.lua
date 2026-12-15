@@ -457,6 +457,8 @@ function M.after_turn(ctrl, gen, answer)
     return string.format(
       'Supervisor review (%s, round %d of %d): the overall goal is not complete yet.\nNext instruction:\n%s\n'
         .. 'Carry out this next step toward the overall goal and verify your work before finishing. '
+        .. 'In your final message, give a concise, self-contained answer to the user\'s latest request (all changes made for this request, '
+        .. 'final verification/results, and anything left undone—not earlier completed turns) so the user does not need to piece together intermediate replies. '
         .. 'If a genuine user decision, ambiguity, or blocked hard-rule permission prevents proceeding, explain it clearly so the user can decide.',
       model,
       t.supervisor_rounds,
