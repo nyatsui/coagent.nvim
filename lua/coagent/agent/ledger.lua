@@ -1353,6 +1353,15 @@ local SKIP_DIRS = {
   ['.tox'] = true, ['.coagent'] = true, ['wandb'] = true, ['mlruns'] = true, ['lightning_logs'] = true,
   ['.dependencies'] = true, ['.cache'] = true, ['.idea'] = true, ['.vscode'] = true,
 }
+local BINARY = {
+  pt = true, pth = true, ckpt = true, bin = true, safetensors = true, onnx = true, npy = true, npz = true, pkl = true,
+  pickle = true, h5 = true, hdf5 = true, parquet = true, arrow = true, feather = true, png = true, jpg = true, jpeg = true,
+  gif = true, bmp = true, tif = true, tiff = true, webp = true, pdf = true, zip = true, gz = true, tgz = true, tar = true,
+  xz = true, bz2 = true, ['7z'] = true, so = true, dylib = true, dll = true, exe = true, o = true, a = true, pyc = true,
+  mp3 = true, wav = true, flac = true, mp4 = true, mov = true, avi = true, woff = true, woff2 = true, ttf = true, ico = true,
+  db = true, sqlite = true, lock = true, tfrecord = true, mat = true, jsonl = true, log = true,
+}
+local DATA_DIRS = { data = true, datasets = true, dataset = true, outputs = true, output = true, checkpoints = true, runs = true, logs = true, results = true }
 
 --- Return true when `abs_dir` looks like a Python/Conda virtual environment
 --- regardless of its folder name (e.g. `env`, `venv_ml`, `py311`, `my_conda`).
@@ -1376,7 +1385,7 @@ end
 function M.detect_venv_dirs(root)
   local found, seen = {}, {}
   local function scan(abs_base, rel_base, depth)
-    if depth > 2 then
+    if depth > 3 then
       return
     end
     local handle = vim.uv.fs_scandir(abs_base)
@@ -1401,7 +1410,7 @@ function M.detect_venv_dirs(root)
               seen[rel_child] = true
               table.insert(found, rel_child)
             end
-          elseif depth < 2 then
+          elseif depth < 3 and not DATA_DIRS[name:lower()] then
             scan(abs_child, rel_child, depth + 1)
           end
         end
@@ -1412,15 +1421,6 @@ function M.detect_venv_dirs(root)
   table.sort(found)
   return found
 end
-local BINARY = {
-  pt = true, pth = true, ckpt = true, bin = true, safetensors = true, onnx = true, npy = true, npz = true, pkl = true,
-  pickle = true, h5 = true, hdf5 = true, parquet = true, arrow = true, feather = true, png = true, jpg = true, jpeg = true,
-  gif = true, bmp = true, tif = true, tiff = true, webp = true, pdf = true, zip = true, gz = true, tgz = true, tar = true,
-  xz = true, bz2 = true, ['7z'] = true, so = true, dylib = true, dll = true, exe = true, o = true, a = true, pyc = true,
-  mp3 = true, wav = true, flac = true, mp4 = true, mov = true, avi = true, woff = true, woff2 = true, ttf = true, ico = true,
-  db = true, sqlite = true, lock = true, tfrecord = true, mat = true, jsonl = true, log = true,
-}
-local DATA_DIRS = { data = true, datasets = true, dataset = true, outputs = true, output = true, checkpoints = true, runs = true, logs = true, results = true }
 
 local function normalize_exclude_entry(raw)
   local s = vim.trim(tostring(raw or ''))
@@ -1543,16 +1543,77 @@ function M.list_files(root, opts)
     end
   end
 
-  local out = {}
-  local res = vim.system(vim.list_extend({ 'git', '-C', root, 'ls-files', '-co', '--exclude-standard' }, pathspec), { text = true }):wait(5000)
-  if res and res.code == 0 then
-    for line in (res.stdout or ''):gmatch('[^\n]+') do
-      table.insert(out, line)
-      if #out >= 20000 then
-        break
+  local function should_skip_file(p)
+    for _, vdir in ipairs(venv_dirs) do
+      if p == vdir or vim.startswith(p, vdir .. '/') then
+        return true
+      end
+    end
+    if matches_exclude(p, user_ex, false) then
+      return true
+    end
+    for part in p:gmatch('[^/]+') do
+      if SKIP_DIRS[part] or part:match('%.egg%-info$') then
+        return true
+      end
+    end
+    return false
+  end
+
+  local kept, seen = {}, {}
+  local function add_kept(p)
+    if p == '' or seen[p] or should_skip_file(p) then
+      return false
+    end
+    seen[p] = true
+    table.insert(kept, p)
+    return true
+  end
+
+  -- Query tracked (`-c`) and untracked (`-o`) files separately!
+  -- `git ls-files -co` emits untracked files BEFORE tracked files, so in repos
+  -- with >20,000 untracked dataset/output files a combined call would hit the
+  -- cap inside untracked files and drop every git-tracked file.
+  local res_c = vim.system(
+    vim.list_extend({ 'git', '-C', root, '-c', 'core.quotepath=false', 'ls-files', '-c' }, pathspec),
+    { text = true }
+  ):wait(5000)
+
+  if res_c and res_c.code == 0 then
+    local tracked_n = 0
+    for line in (res_c.stdout or ''):gmatch('[^\r\n]+') do
+      if add_kept(line) then
+        tracked_n = tracked_n + 1
+        if tracked_n >= 20000 then
+          break
+        end
+      end
+    end
+    local res_o = vim.system(
+      vim.list_extend({ 'git', '-C', root, '-c', 'core.quotepath=false', 'ls-files', '-o', '--exclude-standard' }, pathspec),
+      { text = true }
+    ):wait(8000)
+    if res_o and res_o.code == 0 then
+      local untracked_n, untracked_bin = 0, 0
+      for line in (res_o.stdout or ''):gmatch('[^\r\n]+') do
+        local ext = (vim.fs.basename(line):lower():match('%.([%w]+)$') or '')
+        if BINARY[ext] then
+          if untracked_bin < 2000 and add_kept(line) then
+            untracked_bin = untracked_bin + 1
+            untracked_n = untracked_n + 1
+          end
+        else
+          if add_kept(line) then
+            untracked_n = untracked_n + 1
+          end
+        end
+        if untracked_n >= 20000 then
+          break
+        end
       end
     end
   else
+    local scanned_n, scanned_bin = 0, 0
     for name, type in vim.fs.dir(root, {
       depth = 8,
       skip = function(dir)
@@ -1570,35 +1631,19 @@ function M.list_files(root, opts)
       end,
     }) do
       if type == 'file' then
-        table.insert(out, name)
-        if #out >= 20000 then
+        local ext = (vim.fs.basename(name):lower():match('%.([%w]+)$') or '')
+        if BINARY[ext] then
+          if scanned_bin < 2000 and add_kept(name) then
+            scanned_bin = scanned_bin + 1
+            scanned_n = scanned_n + 1
+          end
+        elseif add_kept(name) then
+          scanned_n = scanned_n + 1
+        end
+        if scanned_n >= 20000 then
           break
         end
       end
-    end
-  end
-  local kept = {}
-  for _, p in ipairs(out) do
-    local skip = false
-    for _, vdir in ipairs(venv_dirs) do
-      if p == vdir or vim.startswith(p, vdir .. '/') then
-        skip = true
-        break
-      end
-    end
-    if not skip and matches_exclude(p, user_ex, false) then
-      skip = true
-    end
-    if not skip then
-      for part in p:gmatch('[^/]+') do
-        if SKIP_DIRS[part] or part:match('%.egg%-info$') then
-          skip = true
-          break
-        end
-      end
-    end
-    if not skip then
-      table.insert(kept, p)
     end
   end
   table.sort(kept)

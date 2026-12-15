@@ -442,4 +442,22 @@ describe('static code analysis and ledger audit integration', function()
       assert.are.same({}, c.ledger:project_exclude_dirs())
     end
   end)
+
+  it('audits BOTH git-tracked and untracked files even with many untracked data/binary files', function()
+    local c = setup({}, { git = true })
+    -- Add an untracked script plus many untracked binary/data files alongside git-tracked FLAT_REPO_FILES
+    h.write(root .. '/untracked_script.py', '"""Untracked helper."""\nimport common_utils\ndef extra_step(x):\n    return common_utils.evaluate_score(x)\n')
+    for i = 1, 50 do
+      h.write(string.format('%s/data/frame_%04d.png', root, i), 'PNG')
+    end
+
+    local ok, res = agent.ledger('audit --local')
+    assert.is_true(ok)
+    -- Every tracked file AND the untracked script must be analyzed
+    assert.is_truthy(res.analysis.by_path['common_utils.py'], 'tracked hub must be audited')
+    assert.is_truthy(res.analysis.by_path['distinct_exporter.py'], 'tracked module must be audited')
+    assert.is_truthy(res.analysis.by_path['run_exp_v1.py'], 'tracked script must be audited')
+    assert.is_truthy(res.analysis.by_path['untracked_script.py'], 'untracked script must be audited')
+    assert.are.equal(8, res.files)
+  end)
 end)

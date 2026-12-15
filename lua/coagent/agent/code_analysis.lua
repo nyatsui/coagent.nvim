@@ -965,6 +965,7 @@ def analyze_one(real_path):
         tokenize.ENCODING, tokenize.NL, tokenize.NEWLINE, tokenize.INDENT,
         tokenize.DEDENT, tokenize.COMMENT, tokenize.ENDMARKER,
     }
+    fstring_mid = getattr(tokenize, "FSTRING_MIDDLE", None)
     try:
         for tok in tokenize.generate_tokens(io.StringIO(src).readline):
             if len(tokens) >= 1500:
@@ -972,8 +973,8 @@ def analyze_one(real_path):
             tt = tok.type
             if tt in skip_types:
                 continue
-            if tt == tokenize.STRING:
-                if tok.start in doc_spans:
+            if tt == tokenize.STRING or (fstring_mid is not None and tt == fstring_mid):
+                if tt == tokenize.STRING and tok.start in doc_spans:
                     continue
                 tokens.append("<STR>")
             elif tt == tokenize.NUMBER:
@@ -982,7 +983,7 @@ def analyze_one(real_path):
                 s = tok.string.strip()
                 if s:
                     tokens.append(s)
-    except tokenize.TokenError:
+    except (tokenize.TokenError, IndentationError):
         pass
 
     return {

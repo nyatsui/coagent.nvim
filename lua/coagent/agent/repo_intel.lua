@@ -1217,12 +1217,14 @@ function M.check(ledger, opts)
           if p then
             p = p:match('[^\t]+$') or p
             if not rel_scope or p == rel_scope or vim.startswith(p, rel_scope .. '/') then
-              if status:sub(1, 1) == 'A' then
-                added_set[p] = true
-              elseif status:sub(1, 1) == 'D' then
+              if status:sub(1, 1) == 'D' then
                 deleted_set[p] = true
-              else
-                changed_set[p] = true
+              elseif cur_fp[p] then
+                if status:sub(1, 1) == 'A' then
+                  added_set[p] = true
+                else
+                  changed_set[p] = true
+                end
               end
             end
           end
@@ -1235,12 +1237,14 @@ function M.check(ledger, opts)
         local st = line:sub(1, 2)
         local p = vim.trim(line:sub(4)):gsub('^".*"%s*->%s*', ''):gsub('^"', ''):gsub('"$', '')
         if p ~= '' and (not rel_scope or p == rel_scope or vim.startswith(p, rel_scope .. '/')) then
-          if st == '??' or st:find('A', 1, true) then
-            added_set[p] = true
-          elseif st:find('D', 1, true) then
+          if st:find('D', 1, true) then
             deleted_set[p] = true
-          else
-            changed_set[p] = true
+          elseif cur_fp[p] then
+            if st == '??' or st:find('A', 1, true) then
+              added_set[p] = true
+            else
+              changed_set[p] = true
+            end
           end
         end
       end
