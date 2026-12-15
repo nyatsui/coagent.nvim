@@ -1,0 +1,1763 @@
+--- Local, zero-LLM static code analyzer for Repository Intelligence.
+---
+--- Uses Neovim's built-in Tree-sitter (`vim.treesitter.get_string_parser`) when
+--- a grammar is installed for the file's language, and falls back cleanly to a
+--- lightweight comment/string-aware Lua scanner otherwise.
+---
+--- Produces:
+---   - Per-file structural cards (symbols, imports, leading summary/docstring,
+---     CLI flags, entrypoint marker, line/byte counts)
+---   - Local dependency graph (import edges, shared hubs, standalone/isolated scripts)
+---   - Near-duplicate / similar-script clusters via normalized code k-shingles +
+---     MinHash pre-filtering + exact Jaccard similarity
+---   - Representative file selection so LLM audits inspect hubs, cluster
+---     representatives, and unique scripts instead of burning budget on clones
+local util = require('coagent.core.util')
+
+local M = {}
+
+M.CODE_EXT = {
+  py = 'python',
+  lua = 'lua',
+  js = 'javascript',
+  mjs = 'javascript',
+  cjs = 'javascript',
+  jsx = 'javascript',
+  ts = 'typescript',
+  tsx = 'tsx',
+  go = 'go',
+  rs = 'rust',
+  c = 'c',
+  h = 'c',
+  cpp = 'cpp',
+  cc = 'cpp',
+  cxx = 'cpp',
+  hpp = 'cpp',
+  sh = 'bash',
+  bash = 'bash',
+  rb = 'ruby',
+  java = 'java',
+}
+
+local IGNORE_SYMBOLS = {
+  init = true,
+  __init__ = true,
+  main = true,
+  new = true,
+  setup = true,
+  run = true,
+  get = true,
+  set = true,
+}
+
+local ts_lang_cache = {}
+
+local function has_treesitter(lang)
+  if not lang or not vim.treesitter or not vim.treesitter.get_string_parser then
+    return false
+  end
+  if ts_lang_cache[lang] ~= nil then
+    return ts_lang_cache[lang]
+  end
+  local ok = pcall(vim.treesitter.language.add, lang)
+  if ok then
+    -- Verify get_string_parser actually succeeds on a trivial string
+    ok = pcall(vim.treesitter.get_string_parser, '', lang)
+  end
+  ts_lang_cache[lang] = ok == true
+  return ts_lang_cache[lang]
+end
+
+---@param p string
+---@return string? lang
+function M.lang_for_path(p)
+  local ext = (vim.fs.basename(tostring(p or '')):lower():match('%.([%w]+)$') or '')
+  return M.CODE_EXT[ext]
+end
+
+---@param p string
+---@return boolean
+function M.is_test_path(p)
+  local base = vim.fs.basename(tostring(p or '')):lower()
+  return p:match('^tests?/') ~= nil
+    or p:match('/tests?/') ~= nil
+    or base:match('^test_') ~= nil
+    or base:match('_test%.') ~= nil
+    or base:match('_spec%.') ~= nil
+    or base:match('%.test%.') ~= nil
+    or base:match('%.spec%.') ~= nil
+end
+
+local function clean_summary(text)
+  local s = tostring(text or '')
+  s = s:gsub('^%s*["\']+', ''):gsub('["\']+%s*$', '')
+  s = s:gsub('^%s*[#%-%/%*]+%s*', '')
+  s = s:gsub('%s+', ' ')
+  s = vim.trim(s)
+  if #s > 120 then
+    s = util.ellipsize(s, 120)
+  end
+  return s ~= '' and s or nil
+end
+
+local function push_unique(list, seen, val, limit)
+  if not val or val == '' or seen[val] then
+    return
+  end
+  if limit and #list >= limit then
+    return
+  end
+  seen[val] = true
+  table.insert(list, val)
+end
+
+------------------------------------------------------------------------------
+-- Language-specific comment/docstring & CLI helpers
+------------------------------------------------------------------------------
+
+local function extract_leading_summary(content, lang)
+  local lines = vim.split(content or '', '\n', { plain = true })
+  local i = 1
+  -- Skip shebang, blank lines, encoding cookies
+  while i <= #lines and i <= 15 do
+    local l = lines[i]
+    if l:match('^%s*$') or l:match('^#!') or l:match('coding[:=]') then
+      i = i + 1
+    else
+      break
+    end
+  end
+  if i > #lines then
+    return nil
+  end
+  local line = lines[i]
+  -- Python module docstring ("""...""" or '''...''')
+  if lang == 'python' then
+    local q = line:match('^%s*(""")') or line:match("^%s*(''')")
+    if q then
+      local after = line:gsub('^%s*' .. q, '', 1)
+      local inline = after:match('^(.-)' .. q)
+      if inline and vim.trim(inline) ~= '' then
+        return clean_summary(inline)
+      end
+      if vim.trim(after) ~= '' then
+        return clean_summary(after)
+      end
+      for j = i + 1, math.min(#lines, i + 6) do
+        local body = lines[j]:gsub(q .. '.*$', '')
+        if vim.trim(body) ~= '' then
+          return clean_summary(body)
+        end
+      end
+    end
+  end
+  -- Block comment /* ... */
+  if line:match('^%s*/%*') then
+    local after = line:gsub('^%s*/%*+%s*', ''):gsub('%*/.*$', '')
+    if vim.trim(after) ~= '' then
+      return clean_summary(after)
+    end
+    for j = i + 1, math.min(#lines, i + 6) do
+      local body = lines[j]:gsub('^%s*%*+%s*', ''):gsub('%*/.*$', '')
+      if vim.trim(body) ~= '' then
+        return clean_summary(body)
+      end
+    end
+  end
+  -- Line comments (#, --, //)
+  local comment_pat = (lang == 'lua') and '^%s*%-%-+%s*(.+)$'
+    or (lang == 'python' or lang == 'bash' or lang == 'ruby') and '^%s*#+%s*(.+)$'
+    or '^%s*//+%s*(.+)$'
+  local first = line:match(comment_pat)
+  if first and not first:match('^type:%s') and not first:match('^eslint') and not first:match('^@') and not first:match('^%-%-%-') then
+    return clean_summary(first)
+  end
+  -- Lua `---` doc comment
+  if lang == 'lua' then
+    local doc = line:match('^%s*%-%-%-+%s*(.+)$')
+    if doc and not doc:match('^@') then
+      return clean_summary(doc)
+    end
+  end
+  return nil
+end
+
+local function extract_cli_flags(content, lang)
+  local flags, seen = {}, {}
+  if lang == 'python' then
+    for flag in (content or ''):gmatch('add_argument%s*%([^%)\n]-["\'](%-%-[%w][%w_%-]*)["\']') do
+      push_unique(flags, seen, flag, 12)
+    end
+    for flag in (content or ''):gmatch('click%.option%s*%([^%)\n]-["\'](%-%-[%w][%w_%-]*)["\']') do
+      push_unique(flags, seen, flag, 12)
+    end
+  elseif lang == 'javascript' or lang == 'typescript' or lang == 'tsx' then
+    for flag in (content or ''):gmatch('%.option%s*%([^%)\n]-["\'](%-%-[%w][%w_%-]*)') do
+      push_unique(flags, seen, flag, 12)
+    end
+  elseif lang == 'go' then
+    for flag in (content or ''):gmatch('flag%.%w+%s*%(%s*"([%w][%w_%-]*)"') do
+      push_unique(flags, seen, '--' .. flag, 12)
+    end
+  elseif lang == 'bash' then
+    for flag in (content or ''):gmatch('(%-%-[%w][%w_%-]*)%s*%)') do
+      push_unique(flags, seen, flag, 12)
+    end
+  end
+  return flags
+end
+
+local function detect_entrypoint(content, lang)
+  if not content or content == '' then
+    return false
+  end
+  if content:match('^#!') then
+    return true
+  end
+  if lang == 'python' then
+    return content:find("__name__%s*==%s*['\"]__main__['\"]") ~= nil
+      or content:find('ArgumentParser%s*%(') ~= nil
+      or content:find('@click%.command') ~= nil
+      or content:find('typer%.run%s*%(') ~= nil
+  elseif lang == 'go' then
+    return content:match('^%s*package%s+main%f[%W]') ~= nil and content:find('func%s+main%s*%(') ~= nil
+  elseif lang == 'rust' or lang == 'c' or lang == 'cpp' then
+    return content:find('%f[%w]main%s*%(') ~= nil
+  elseif lang == 'bash' then
+    return true
+  end
+  return false
+end
+
+------------------------------------------------------------------------------
+-- Normalized token stream & k-shingle MinHash for clone / similarity detection
+------------------------------------------------------------------------------
+
+local KEYWORDS = {
+  -- Python / Lua / JS / TS / Go / Rust / C / Bash common structural keywords
+  ['def'] = true, ['class'] = true, ['return'] = true, ['if'] = true, ['elif'] = true,
+  ['else'] = true, ['for'] = true, ['while'] = true, ['with'] = true, ['as'] = true,
+  ['try'] = true, ['except'] = true, ['finally'] = true, ['raise'] = true, ['yield'] = true,
+  ['import'] = true, ['from'] = true, ['async'] = true, ['await'] = true, ['lambda'] = true,
+  ['in'] = true, ['not'] = true, ['and'] = true, ['or'] = true, ['is'] = true,
+  ['local'] = true, ['function'] = true, ['then'] = true, ['end'] = true, ['do'] = true,
+  ['elseif'] = true, ['repeat'] = true, ['until'] = true, ['const'] = true, ['let'] = true,
+  ['var'] = true, ['export'] = true, ['switch'] = true, ['case'] = true, ['break'] = true,
+  ['continue'] = true, ['func'] = true, ['struct'] = true, ['interface'] = true, ['type'] = true,
+  ['fn'] = true, ['pub'] = true, ['match'] = true, ['impl'] = true, ['use'] = true,
+  ['true'] = true, ['false'] = true, ['True'] = true, ['False'] = true, ['None'] = true,
+  ['nil'] = true, ['null'] = true,
+}
+
+--- Strip comments and replace string/number literals with placeholders so
+--- copied scripts with renamed literals or comments still match structurally.
+local function strip_for_tokens(content, lang)
+  local s = tostring(content or '')
+  if lang == 'python' then
+    -- Strip triple-quoted strings (often docstrings)
+    s = s:gsub('""".-"""', ' <STR> ')
+    s = s:gsub("'''.-'''", ' <STR> ')
+    -- Strip # comments line-by-line (preserving strings roughly)
+    local out = {}
+    for _, line in ipairs(vim.split(s, '\n', { plain = true })) do
+      line = line:gsub('"(.-)"', ' <STR> ')
+      line = line:gsub("'(.-)'", ' <STR> ')
+      line = line:gsub('#.*$', '')
+      table.insert(out, line)
+    end
+    s = table.concat(out, '\n')
+  elseif lang == 'lua' then
+    s = s:gsub('%-%-%[%[.-%]%]', ' ')
+    local out = {}
+    for _, line in ipairs(vim.split(s, '\n', { plain = true })) do
+      line = line:gsub('"(.-)"', ' <STR> ')
+      line = line:gsub("'(.-)'", ' <STR> ')
+      line = line:gsub('%-%-.*$', '')
+      table.insert(out, line)
+    end
+    s = table.concat(out, '\n')
+  elseif lang == 'bash' or lang == 'ruby' then
+    local out = {}
+    for _, line in ipairs(vim.split(s, '\n', { plain = true })) do
+      line = line:gsub('"(.-)"', ' <STR> ')
+      line = line:gsub("'(.-)'", ' <STR> ')
+      line = line:gsub('#.*$', '')
+      table.insert(out, line)
+    end
+    s = table.concat(out, '\n')
+  else
+    -- C-like (JS/TS/Go/Rust/C/C++/Java)
+    s = s:gsub('/%*.-%*/', ' ')
+    local out = {}
+    for _, line in ipairs(vim.split(s, '\n', { plain = true })) do
+      line = line:gsub('"(.-)"', ' <STR> ')
+      line = line:gsub("'(.-)'", ' <STR> ')
+      line = line:gsub('`(.-)`', ' <STR> ')
+      line = line:gsub('//.*$', '')
+      table.insert(out, line)
+    end
+    s = table.concat(out, '\n')
+  end
+  -- Normalize hex / float / integer literals
+  s = s:gsub('%f[%w]0[xX][%da-fA-F]+%f[%W]', ' <NUM> ')
+  s = s:gsub('%f[%d]%d+%.?%d*[eE]?[%+%-]?%d*%f[%W]', ' <NUM> ')
+  return s
+end
+
+--- Fast 31-bit FNV-1a-like hash in pure Lua (exact in IEEE-754 double).
+local function hash31(str)
+  local h = 2166136261 % 2147483647
+  for i = 1, #str do
+    h = ((h * 16777619) + str:byte(i)) % 2147483647
+  end
+  return h
+end
+
+local NUM_MINHASH = 32
+local MINHASH_P = 2147483647
+local MINHASH_A = {}
+local MINHASH_B = {}
+do
+  -- Deterministic LCG coefficients (small enough that a * x + b stays < 2^52)
+  local seed = 1337
+  for i = 1, NUM_MINHASH do
+    seed = (seed * 48271) % 2147483647
+    MINHASH_A[i] = (seed % 65521) + 1
+    seed = (seed * 48271) % 2147483647
+    MINHASH_B[i] = seed % 2147483647
+  end
+end
+
+--- Build a set of hashed 4-token shingles and its MinHash signature.
+--- Keeps API/attribute names and keywords while collapsing pure literal noise,
+--- so copied scripts with different constants or comments match cleanly while
+--- genuinely different algorithms stay separate.
+---@param tokens string[]
+---@return table<integer,boolean> shingles, integer shingle_count, integer[] sig
+local function build_shingles(tokens)
+  local shingles, count = {}, 0
+  local n = #tokens
+  local k = 4
+  if n < k then
+    return shingles, 0, {}
+  end
+  for i = 1, n - k + 1 do
+    local gram = tokens[i] .. '\1' .. tokens[i + 1] .. '\1' .. tokens[i + 2] .. '\1' .. tokens[i + 3]
+    local h = hash31(gram)
+    if not shingles[h] then
+      shingles[h] = true
+      count = count + 1
+    end
+  end
+  local sig = {}
+  for m = 1, NUM_MINHASH do
+    local a, b = MINHASH_A[m], MINHASH_B[m]
+    local best = MINHASH_P
+    for h in pairs(shingles) do
+      local v = (a * h + b) % MINHASH_P
+      if v < best then
+        best = v
+      end
+    end
+    sig[m] = best
+  end
+  return shingles, count, sig
+end
+
+local function tokenize_fallback(content, lang)
+  local stripped = strip_for_tokens(content, lang)
+  local tokens = {}
+  local i, len = 1, #stripped
+  while i <= len and #tokens < 3000 do
+    local ws_e = stripped:match('^%s+()', i)
+    if ws_e then
+      i = ws_e
+    else
+      local head5 = stripped:sub(i, i + 4)
+      if head5 == '<STR>' or head5 == '<NUM>' then
+        table.insert(tokens, head5)
+        i = i + 5
+      else
+        local id, id_e = stripped:match('^([%a_][%w_]*)()', i)
+        if id then
+          table.insert(tokens, id)
+          i = id_e
+        else
+          local op, op_e = stripped:match('^([%(%)%[%]%{%}%,%:%;%.%=%+%-%*/<>!|&]+)()', i)
+          if op then
+            table.insert(tokens, #op <= 2 and op or op:sub(1, 2))
+            i = op_e
+          else
+            i = i + 1
+          end
+        end
+      end
+    end
+  end
+  return tokens
+end
+
+------------------------------------------------------------------------------
+-- Tree-sitter extractor (multi-language AST)
+------------------------------------------------------------------------------
+
+local TS_COMMENT_TYPES = {
+  comment = true,
+  line_comment = true,
+  block_comment = true,
+}
+
+local TS_STRING_TYPES = {
+  string = true,
+  string_content = true,
+  string_literal = true,
+  interpreted_string_literal = true,
+  raw_string_literal = true,
+  template_string = true,
+}
+
+local TS_NUMBER_TYPES = {
+  integer = true,
+  float = true,
+  number = true,
+  int_literal = true,
+  float_literal = true,
+  integer_literal = true,
+  number_literal = true,
+}
+
+local function ts_text(node, src)
+  local ok, txt = pcall(vim.treesitter.get_node_text, node, src)
+  return ok and txt or ''
+end
+
+local function ts_child_by_field(node, field)
+  local ok, res = pcall(function()
+    local list = node:field(field)
+    return list and list[1] or nil
+  end)
+  return ok and res or nil
+end
+
+local function extract_treesitter(content, lang)
+  local ok_p, parser = pcall(vim.treesitter.get_string_parser, content, lang)
+  if not ok_p or not parser then
+    return nil
+  end
+  local ok_t, trees = pcall(parser.parse, parser)
+  if not ok_t or not trees or not trees[1] then
+    return nil
+  end
+  local root = trees[1]:root()
+  if not root then
+    return nil
+  end
+
+  local symbols, sym_seen = {}, {}
+  local imports, imp_seen = {}, {}
+  local tokens = {}
+  local max_nodes = 12000
+  local visited = 0
+
+  local function add_sym(name)
+    name = vim.trim(tostring(name or ''))
+    -- Take rightmost identifier if qualified (e.g. M.foo -> foo)
+    name = name:match('([%a_][%w_]*)$') or ''
+    if #name >= 3 and not IGNORE_SYMBOLS[name] then
+      push_unique(symbols, sym_seen, name, 40)
+    end
+  end
+
+  local function add_imp(mod)
+    mod = vim.trim(tostring(mod or '')):gsub('^["\']', ''):gsub('["\']$', '')
+    if mod ~= '' then
+      push_unique(imports, imp_seen, mod, 50)
+    end
+  end
+
+  local function walk(node, depth)
+    visited = visited + 1
+    if visited > max_nodes or depth > 60 then
+      return
+    end
+    local ntype = node:type()
+    if TS_COMMENT_TYPES[ntype] then
+      return
+    end
+
+    -- Collect structural tokens from AST leaves/literals
+    if #tokens < 3000 then
+      if TS_STRING_TYPES[ntype] then
+        table.insert(tokens, '<STR>')
+      elseif TS_NUMBER_TYPES[ntype] then
+        table.insert(tokens, '<NUM>')
+      elseif node:child_count() == 0 then
+        local txt = ts_text(node, content)
+        if txt ~= '' and not txt:match('^%s+$') then
+          table.insert(tokens, txt)
+        end
+      end
+    end
+
+    -- Language-aware symbol & import extraction
+    if lang == 'python' then
+      if ntype == 'function_definition' or ntype == 'class_definition' then
+        if depth <= 4 then
+          local name_node = ts_child_by_field(node, 'name')
+          if name_node then
+            add_sym(ts_text(name_node, content))
+          end
+        end
+      elseif ntype == 'import_statement' then
+        for child in node:iter_children() do
+          local ct = child:type()
+          if ct == 'dotted_name' then
+            add_imp(ts_text(child, content))
+          elseif ct == 'aliased_import' then
+            local nm = ts_child_by_field(child, 'name')
+            if nm then
+              add_imp(ts_text(nm, content))
+            end
+          end
+        end
+      elseif ntype == 'import_from_statement' then
+        local mod = ts_child_by_field(node, 'module_name')
+        local mod_txt = mod and vim.trim(ts_text(mod, content)) or ''
+        if mod_txt:match('^%.+$') then
+          -- e.g. `from . import metrics, utils`
+          for child in node:iter_children() do
+            local ct = child:type()
+            if ct == 'dotted_name' then
+              add_imp(mod_txt .. vim.trim(ts_text(child, content)))
+            elseif ct == 'aliased_import' then
+              local nm = ts_child_by_field(child, 'name')
+              if nm then
+                add_imp(mod_txt .. vim.trim(ts_text(nm, content)))
+              end
+            end
+          end
+        elseif mod_txt ~= '' then
+          add_imp(mod_txt)
+        end
+      end
+    elseif lang == 'lua' then
+      if ntype == 'function_declaration' then
+        local name_node = ts_child_by_field(node, 'name')
+        if name_node then
+          add_sym(ts_text(name_node, content))
+        end
+      elseif ntype == 'assignment_statement' then
+        local txt = ts_text(node, content)
+        local fn_name = txt:match('^%s*[%w_%.]+%.([%a_][%w_]*)%s*=%s*function%s*%(')
+          or txt:match('^%s*local%s+([%a_][%w_]*)%s*=%s*function%s*%(')
+        if fn_name then
+          add_sym(fn_name)
+        end
+      elseif ntype == 'function_call' then
+        local fn = ts_child_by_field(node, 'name')
+        if fn and ts_text(fn, content) == 'require' then
+          local txt = ts_text(node, content)
+          local req = txt:match('require%s*%(?%s*["\']([^"\']+)["\']')
+          if req then
+            add_imp(req)
+          end
+        end
+      end
+    elseif lang == 'javascript' or lang == 'typescript' or lang == 'tsx' then
+      if ntype == 'function_declaration' or ntype == 'class_declaration' then
+        local nm = ts_child_by_field(node, 'name')
+        if nm then
+          add_sym(ts_text(nm, content))
+        end
+      elseif ntype == 'variable_declarator' and depth <= 4 then
+        local val = ts_child_by_field(node, 'value')
+        if val and (val:type() == 'arrow_function' or val:type() == 'function_expression' or val:type() == 'function') then
+          local nm = ts_child_by_field(node, 'name')
+          if nm then
+            add_sym(ts_text(nm, content))
+          end
+        end
+      elseif ntype == 'import_statement' then
+        local src_node = ts_child_by_field(node, 'source')
+        if src_node then
+          add_imp(ts_text(src_node, content))
+        end
+      elseif ntype == 'call_expression' then
+        local fn = ts_child_by_field(node, 'function')
+        if fn and ts_text(fn, content) == 'require' then
+          local txt = ts_text(node, content)
+          local req = txt:match('require%s*%(%s*["\']([^"\']+)["\']')
+          if req then
+            add_imp(req)
+          end
+        end
+      end
+    elseif lang == 'go' then
+      if ntype == 'function_declaration' or ntype == 'method_declaration' then
+        local nm = ts_child_by_field(node, 'name')
+        if nm then
+          add_sym(ts_text(nm, content))
+        end
+      elseif ntype == 'type_spec' then
+        local nm = ts_child_by_field(node, 'name')
+        if nm then
+          add_sym(ts_text(nm, content))
+        end
+      elseif ntype == 'import_spec' then
+        local p = ts_child_by_field(node, 'path')
+        if p then
+          add_imp(ts_text(p, content))
+        end
+      end
+    elseif lang == 'rust' then
+      if ntype == 'function_item' or ntype == 'struct_item' or ntype == 'enum_item' or ntype == 'trait_item' then
+        local nm = ts_child_by_field(node, 'name')
+        if nm then
+          add_sym(ts_text(nm, content))
+        end
+      elseif ntype == 'use_declaration' then
+        local txt = ts_text(node, content):gsub('^use%s+', ''):gsub(';%s*$', '')
+        add_imp(txt)
+      end
+    elseif lang == 'c' or lang == 'cpp' then
+      if ntype == 'function_definition' then
+        local decl = ts_child_by_field(node, 'declarator')
+        if decl then
+          local nm = ts_text(decl, content):match('([%a_][%w_]*)%s*%(')
+          if nm then
+            add_sym(nm)
+          end
+        end
+      elseif ntype == 'preproc_include' then
+        local p = ts_child_by_field(node, 'path')
+        if p then
+          local inc = ts_text(p, content):gsub('^[<"]', ''):gsub('[>"]$', '')
+          add_imp(inc)
+        end
+      end
+    elseif lang == 'bash' then
+      if ntype == 'function_definition' then
+        local nm = ts_child_by_field(node, 'name')
+        if nm then
+          add_sym(ts_text(nm, content))
+        end
+      elseif ntype == 'command' then
+        local txt = ts_text(node, content)
+        local src = txt:match('^%s*source%s+["\']?([^%s"\';]+)["\']?') or txt:match('^%s*%.%s+["\']?([^%s"\';]+)["\']?')
+        if src then
+          add_imp(src)
+        end
+      end
+    end
+
+    -- Don't descend inside string literals for token noise
+    if TS_STRING_TYPES[ntype] or TS_NUMBER_TYPES[ntype] then
+      return
+    end
+    for child in node:iter_children() do
+      walk(child, depth + 1)
+    end
+  end
+
+  walk(root, 0)
+  return {
+    symbols = symbols,
+    imports = imports,
+    tokens = tokens,
+  }
+end
+
+------------------------------------------------------------------------------
+-- Fallback pattern extractor (zero external dependencies)
+------------------------------------------------------------------------------
+
+local function extract_fallback(content, lang)
+  local symbols, sym_seen = {}, {}
+  local imports, imp_seen = {}, {}
+
+  local function add_sym(name)
+    if name and #name >= 3 and not IGNORE_SYMBOLS[name] then
+      push_unique(symbols, sym_seen, name, 40)
+    end
+  end
+
+  local function add_imp(mod)
+    mod = vim.trim(tostring(mod or '')):gsub('^["\']', ''):gsub('["\']$', '')
+    if mod ~= '' then
+      push_unique(imports, imp_seen, mod, 50)
+    end
+  end
+
+  local in_block = false
+  for _, raw_line in ipairs(vim.split(content or '', '\n', { plain = true })) do
+    local line = raw_line
+    -- Skip Python triple-quote blocks / C block comments roughly
+    if lang == 'python' then
+      local _, q3 = line:gsub('"""', '')
+      local _, s3 = line:gsub("'''", '')
+      if (q3 + s3) % 2 == 1 then
+        in_block = not in_block
+      end
+    elseif lang ~= 'lua' and lang ~= 'bash' and lang ~= 'ruby' then
+      if in_block then
+        if line:find('%*/') then
+          in_block = false
+          line = line:gsub('^.-%*/', '')
+        else
+          line = ''
+        end
+      elseif line:find('/%*') and not line:find('%*/') then
+        in_block = true
+        line = line:gsub('/%*.*$', '')
+      end
+    end
+
+    if not in_block and line ~= '' then
+      -- Strip trailing line comments outside strings
+      local code = line
+      if lang == 'python' or lang == 'bash' or lang == 'ruby' then
+        if code:match('^%s*#') then
+          code = ''
+        end
+      elseif lang == 'lua' then
+        if code:match('^%s*%-%-') then
+          code = ''
+        end
+      else
+        if code:match('^%s*//') then
+          code = ''
+        end
+      end
+
+      if code ~= '' then
+        if lang == 'python' then
+          add_sym(code:match('^%s*async%s+def%s+([%a_][%w_]*)%s*%('))
+          add_sym(code:match('^%s*def%s+([%a_][%w_]*)%s*%('))
+          add_sym(code:match('^%s*class%s+([%a_][%w_]*)'))
+          local from_mod, from_names = code:match('^%s*from%s+([%.%w_]+)%s+import%s+(.+)$')
+          if from_mod then
+            if from_mod:match('^%.+$') then
+              from_names = from_names:gsub('#.*$', ''):gsub('[%(%)]', '')
+              for part in from_names:gmatch('[^,]+') do
+                local nm = vim.trim(part):match('^([%w_]+)')
+                if nm then
+                  add_imp(from_mod .. nm)
+                end
+              end
+            else
+              add_imp(from_mod)
+            end
+          else
+            local imp_list = code:match('^%s*import%s+(.+)$')
+            if imp_list then
+              imp_list = imp_list:gsub('#.*$', '')
+              for part in imp_list:gmatch('[^,]+') do
+                local mod = vim.trim(part):match('^([%w_%.]+)')
+                if mod then
+                  add_imp(mod)
+                end
+              end
+            end
+          end
+        elseif lang == 'lua' then
+          add_sym(code:match('^%s*function%s+[%w_%.%:]*[%.%:]([%a_][%w_]*)%s*%('))
+          add_sym(code:match('^%s*function%s+([%a_][%w_]*)%s*%('))
+          add_sym(code:match('^%s*local%s+function%s+([%a_][%w_]*)%s*%('))
+          add_sym(code:match('^%s*[%w_%.]+%.([%a_][%w_]*)%s*=%s*function%s*%('))
+          add_sym(code:match('^%s*local%s+([%a_][%w_]*)%s*=%s*function%s*%('))
+          for req in code:gmatch('require%s*%(?%s*["\']([^"\']+)["\']') do
+            add_imp(req)
+          end
+        elseif lang == 'javascript' or lang == 'typescript' or lang == 'tsx' then
+          add_sym(code:match('^%s*export%s+default%s+function%s+([%a_][%w_]*)%s*%('))
+          add_sym(code:match('^%s*export%s+async%s+function%s+([%a_][%w_]*)%s*%('))
+          add_sym(code:match('^%s*export%s+function%s+([%a_][%w_]*)%s*%('))
+          add_sym(code:match('^%s*async%s+function%s+([%a_][%w_]*)%s*%('))
+          add_sym(code:match('^%s*function%s+([%a_][%w_]*)%s*%('))
+          add_sym(code:match('^%s*export%s+class%s+([%a_][%w_]*)'))
+          add_sym(code:match('^%s*class%s+([%a_][%w_]*)'))
+          add_sym(code:match('^%s*export%s+const%s+([%a_][%w_]*)%s*=%s*async%s*%('))
+          add_sym(code:match('^%s*export%s+const%s+([%a_][%w_]*)%s*=%s*function%s*%('))
+          add_sym(code:match('^%s*export%s+const%s+([%a_][%w_]*)%s*=.-=>'))
+          local imp_from = code:match('from%s+["\']([^"\']+)["\']') or code:match('^%s*import%s+["\']([^"\']+)["\']')
+          if imp_from then
+            add_imp(imp_from)
+          end
+          for req in code:gmatch('require%s*%(%s*["\']([^"\']+)["\']') do
+            add_imp(req)
+          end
+        elseif lang == 'go' then
+          add_sym(code:match('^%s*func%s+%([^%)]+%)%s+([%a_][%w_]*)%s*%('))
+          add_sym(code:match('^%s*func%s+([%a_][%w_]*)%s*%('))
+          add_sym(code:match('^%s*type%s+([%a_][%w_]*)%s+struct'))
+          local imp = code:match('^%s*import%s+"([^"]+)"') or code:match('^%s*"([^"]+)"%s*$')
+          if imp then
+            add_imp(imp)
+          end
+        elseif lang == 'rust' then
+          add_sym(code:match('^%s*pub%s+async%s+fn%s+([%a_][%w_]*)'))
+          add_sym(code:match('^%s*pub%s+fn%s+([%a_][%w_]*)'))
+          add_sym(code:match('^%s*fn%s+([%a_][%w_]*)'))
+          add_sym(code:match('^%s*pub%s+struct%s+([%a_][%w_]*)'))
+          local u = code:match('^%s*use%s+([^;]+);')
+          if u then
+            add_imp(u)
+          end
+        elseif lang == 'c' or lang == 'cpp' then
+          local inc = code:match('^%s*#%s*include%s+"([^"]+)"')
+          if inc then
+            add_imp(inc)
+          end
+        elseif lang == 'bash' then
+          add_sym(code:match('^%s*function%s+([%a_][%w_]*)'))
+          add_sym(code:match('^%s*([%a_][%w_]*)%s*%(%)%s*{'))
+          local src = code:match('^%s*source%s+["\']?([^%s"\';]+)["\']?') or code:match('^%s*%.%s+["\']?([^%s"\';]+)["\']?')
+          if src then
+            add_imp(src)
+          end
+        else
+          add_sym(code:match('^%s*def%s+([%a_][%w_]*)'))
+          add_sym(code:match('^%s*class%s+([%a_][%w_]*)'))
+        end
+      end
+    end
+  end
+
+  return {
+    symbols = symbols,
+    imports = imports,
+    tokens = tokenize_fallback(content, lang),
+  }
+end
+
+------------------------------------------------------------------------------
+-- Single-file analysis
+------------------------------------------------------------------------------
+
+--- Analyze one source file statically (Tree-sitter first, fallback otherwise).
+---@param path string workspace-relative path
+---@param content string
+---@param opts {mtime:integer?, force_fallback:boolean?}?
+---@return table card
+function M.analyze_file(path, content, opts)
+  opts = opts or {}
+  local lang = M.lang_for_path(path)
+  local text = tostring(content or '')
+  local line_count = select(2, text:gsub('\n', '\n')) + (text ~= '' and 1 or 0)
+
+  local parsed, parser_used
+  if not opts.force_fallback and lang and has_treesitter(lang) then
+    parsed = extract_treesitter(text, lang)
+    if parsed then
+      parser_used = 'treesitter'
+    end
+  end
+  if not parsed then
+    parsed = extract_fallback(text, lang or '')
+    parser_used = 'fallback'
+  end
+
+  local shingles, shingle_count, sig = build_shingles(parsed.tokens or {})
+  return {
+    path = path,
+    lang = lang or 'unknown',
+    parser = parser_used,
+    lines = line_count,
+    bytes = #text,
+    mtime = opts.mtime or 0,
+    summary = extract_leading_summary(text, lang),
+    symbols = parsed.symbols or {},
+    imports = parsed.imports or {},
+    cli_flags = extract_cli_flags(text, lang),
+    is_entrypoint = detect_entrypoint(text, lang),
+    is_test = M.is_test_path(path),
+    token_count = #(parsed.tokens or {}),
+    shingles = shingles,
+    shingle_count = shingle_count,
+    minhash = sig,
+    deps = {},
+    dependents = {},
+    in_degree = 0,
+  }
+end
+
+------------------------------------------------------------------------------
+-- Local dependency resolution (cross-file graph)
+------------------------------------------------------------------------------
+
+local function dirname(p)
+  local d = p:match('^(.+)/[^/]+$')
+  return d or ''
+end
+
+local function norm_path(p)
+  local parts = {}
+  for seg in tostring(p or ''):gmatch('[^/]+') do
+    if seg == '..' then
+      if #parts > 0 then
+        table.remove(parts)
+      end
+    elseif seg ~= '.' and seg ~= '' then
+      table.insert(parts, seg)
+    end
+  end
+  return table.concat(parts, '/')
+end
+
+--- Build a lookup table mapping module specifiers to repo-relative file paths.
+local function build_module_index(paths)
+  local by_exact = {}
+  local by_stem = {} -- e.g. 'src/analysis/metrics' -> 'src/analysis/metrics.py'
+  local by_dotted = {} -- e.g. 'src.analysis.metrics' or 'analysis.metrics' or 'metrics' -> { paths }
+  local by_basename = {}
+
+  local function add_map(tbl, key, p)
+    if not key or key == '' then
+      return
+    end
+    tbl[key] = tbl[key] or {}
+    if not vim.tbl_contains(tbl[key], p) then
+      table.insert(tbl[key], p)
+    end
+  end
+
+  for _, p in ipairs(paths) do
+    by_exact[p] = p
+    local stem = p:gsub('%.[^/%.]+$', '')
+    if not by_stem[stem] then
+      by_stem[stem] = p
+    end
+    local base = vim.fs.basename(p)
+    add_map(by_basename, base, p)
+    add_map(by_basename, base:gsub('%.[^%.]+$', ''), p)
+
+    -- Package init files (`foo/__init__.py`, `foo/init.lua`, `foo/index.ts`)
+    local pkg = p:match('^(.+)/__init__%.py$')
+      or p:match('^(.+)/init%.lua$')
+      or p:match('^(.+)/index%.[jt]sx?$')
+      or p:match('^(.+)/mod%.rs$')
+    if pkg then
+      if not by_stem[pkg] then
+        by_stem[pkg] = p
+      end
+      add_map(by_dotted, pkg:gsub('/', '.'), p)
+    end
+
+    -- Dotted module suffixes (handles `src/...`, `lua/...`, `lib/...`, flat scripts)
+    local dotted = stem:gsub('/', '.')
+    add_map(by_dotted, dotted, p)
+    local trimmed = stem:gsub('^src/', ''):gsub('^lua/', ''):gsub('^lib/', ''):gsub('^app/', ''):gsub('^pkg/', '')
+    if trimmed ~= stem then
+      add_map(by_dotted, trimmed:gsub('/', '.'), p)
+    end
+    -- Also index package init under stripped root
+    if pkg then
+      local tpkg = pkg:gsub('^src/', ''):gsub('^lua/', ''):gsub('^lib/', ''):gsub('^app/', '')
+      if tpkg ~= pkg then
+        add_map(by_dotted, tpkg:gsub('/', '.'), p)
+      end
+    end
+  end
+
+  return {
+    exact = by_exact,
+    stem = by_stem,
+    dotted = by_dotted,
+    basename = by_basename,
+  }
+end
+
+local function pick_best_candidate(cands, importer_path)
+  if not cands or #cands == 0 then
+    return nil
+  end
+  if #cands == 1 then
+    return cands[1] ~= importer_path and cands[1] or nil
+  end
+  local imp_dir = dirname(importer_path)
+  -- Prefer a candidate sharing the same directory or longest prefix
+  local best, best_score = nil, -1
+  for _, c in ipairs(cands) do
+    if c ~= importer_path then
+      local score = 0
+      if dirname(c) == imp_dir then
+        score = 100
+      else
+        local i = 1
+        while i <= #c and i <= #importer_path and c:sub(i, i) == importer_path:sub(i, i) do
+          i = i + 1
+        end
+        score = i
+      end
+      if score > best_score then
+        best, best_score = c, score
+      end
+    end
+  end
+  return best
+end
+
+local function resolve_import(card, imp, idx)
+  local lang = card.lang
+  local dir = dirname(card.path)
+
+  -- Python relative import (`from .metrics import ...`, `from ..utils import ...`)
+  if lang == 'python' and imp:sub(1, 1) == '.' then
+    local dots, rest = imp:match('^(%.+)(.*)$')
+    local base_dir = dir
+    for _ = 2, #(dots or '.') do
+      base_dir = dirname(base_dir)
+    end
+    local target = rest ~= '' and norm_path((base_dir ~= '' and (base_dir .. '/') or '') .. rest:gsub('%.', '/')) or base_dir
+    if idx.stem[target] and idx.stem[target] ~= card.path then
+      return idx.stem[target]
+    end
+    return nil
+  end
+
+  -- JS/TS/Bash/C relative path (`./foo`, `../bar`)
+  if imp:sub(1, 2) == './' or imp:sub(1, 3) == '../' then
+    local rel = norm_path((dir ~= '' and (dir .. '/') or '') .. imp)
+    if idx.exact[rel] and idx.exact[rel] ~= card.path then
+      return idx.exact[rel]
+    end
+    if idx.stem[rel] and idx.stem[rel] ~= card.path then
+      return idx.stem[rel]
+    end
+    return nil
+  end
+
+  -- Exact path or header include (`foo/bar.h`, `scripts/helper.sh`)
+  if idx.exact[imp] and idx.exact[imp] ~= card.path then
+    return idx.exact[imp]
+  end
+  if idx.stem[imp] and idx.stem[imp] ~= card.path then
+    return idx.stem[imp]
+  end
+
+  -- Dotted module lookup (Python `foo.bar`, Lua `coagent.core.util`, Rust `crate::foo::bar`)
+  local dotted = imp:gsub('^crate::', ''):gsub('^self::', ''):gsub('^super::', ''):gsub('::', '.'):gsub('/', '.')
+  -- Python puts the script's own directory on sys.path[0], so sibling imports resolve locally
+  if lang == 'python' and dir ~= '' then
+    local sib = norm_path(dir .. '/' .. dotted:gsub('%.', '/'))
+    if idx.stem[sib] and idx.stem[sib] ~= card.path then
+      return idx.stem[sib]
+    end
+  end
+  local hit = pick_best_candidate(idx.dotted[dotted], card.path)
+  if hit then
+    return hit
+  end
+  -- Strip trailing symbol name when `from pkg.mod import fn` or `use crate::mod::Item`
+  local parent = dotted:match('^(.+)%.[^%.]+$')
+  if parent then
+    hit = pick_best_candidate(idx.dotted[parent], card.path)
+    if hit then
+      return hit
+    end
+  end
+
+  -- C/C++ local header by basename if unambiguous
+  if (lang == 'c' or lang == 'cpp') and not imp:find('/', 1, true) then
+    return pick_best_candidate(idx.basename[imp], card.path)
+  end
+
+  return nil
+end
+
+------------------------------------------------------------------------------
+-- Similarity / near-duplicate clustering
+------------------------------------------------------------------------------
+
+local function minhash_est(sig_a, sig_b)
+  local n = math.min(#sig_a, #sig_b)
+  if n == 0 then
+    return 0
+  end
+  local same = 0
+  for i = 1, n do
+    if sig_a[i] == sig_b[i] then
+      same = same + 1
+    end
+  end
+  return same / n
+end
+
+local function exact_jaccard(a, b)
+  if a.shingle_count == 0 or b.shingle_count == 0 then
+    return 0
+  end
+  local small, big = a.shingles, b.shingles
+  if a.shingle_count > b.shingle_count then
+    small, big = b.shingles, a.shingles
+  end
+  local inter = 0
+  for h in pairs(small) do
+    if big[h] then
+      inter = inter + 1
+    end
+  end
+  local union = a.shingle_count + b.shingle_count - inter
+  return union > 0 and (inter / union) or 0
+end
+
+local function intersect_lists(lists)
+  if #lists == 0 then
+    return {}
+  end
+  local counts = {}
+  for _, list in ipairs(lists) do
+    local seen = {}
+    for _, v in ipairs(list) do
+      if not seen[v] then
+        seen[v] = true
+        counts[v] = (counts[v] or 0) + 1
+      end
+    end
+  end
+  local out = {}
+  local min_need = math.max(2, math.ceil(#lists * 0.5))
+  for v, c in pairs(counts) do
+    if c >= min_need then
+      table.insert(out, v)
+    end
+  end
+  table.sort(out)
+  return out
+end
+
+--- Cluster non-test code files that share high structural similarity.
+local function cluster_similar(cards, threshold)
+  threshold = threshold or 0.45
+  local eligible = {}
+  for _, c in ipairs(cards) do
+    -- Skip tiny stubs and test files so clusters reflect real script/module duplication
+    if not c.is_test and c.shingle_count >= 12 and c.lines >= 6 then
+      table.insert(eligible, c)
+    end
+  end
+  local n = #eligible
+  if n < 2 then
+    return {}
+  end
+
+  -- Union-Find for connected components of similar files
+  local parent = {}
+  for i = 1, n do
+    parent[i] = i
+  end
+  local function find(x)
+    while parent[x] ~= x do
+      parent[x] = parent[parent[x]]
+      x = parent[x]
+    end
+    return x
+  end
+  local function unite(a, b)
+    local ra, rb = find(a), find(b)
+    if ra ~= rb then
+      parent[rb] = ra
+    end
+  end
+
+  local pair_sims = {} -- [root_key] -> { sims }
+  local edges = {}
+  local use_minhash_prefilter = n > 60
+  local prefilter_floor = math.max(0.15, threshold - 0.25)
+
+  for i = 1, n - 1 do
+    local a = eligible[i]
+    for j = i + 1, n do
+      local b = eligible[j]
+      if a.lang == b.lang then
+        -- Length ratio pre-check: Jaccard <= min(|A|,|B|)/max(|A|,|B|)
+        local min_s = math.min(a.shingle_count, b.shingle_count)
+        local max_s = math.max(a.shingle_count, b.shingle_count)
+        if min_s / max_s >= threshold then
+          local pass = true
+          if use_minhash_prefilter then
+            pass = minhash_est(a.minhash, b.minhash) >= prefilter_floor
+          end
+          if pass then
+            local sim = exact_jaccard(a, b)
+            if sim >= threshold then
+              unite(i, j)
+              table.insert(edges, { i = i, j = j, sim = sim })
+            end
+          end
+        end
+      end
+    end
+  end
+
+  local groups = {}
+  for i = 1, n do
+    local r = find(i)
+    groups[r] = groups[r] or {}
+    table.insert(groups[r], eligible[i])
+  end
+  for _, e in ipairs(edges) do
+    local r = find(e.i)
+    pair_sims[r] = pair_sims[r] or {}
+    table.insert(pair_sims[r], e.sim)
+  end
+
+  local clusters = {}
+  for r, members in pairs(groups) do
+    if #members >= 2 then
+      table.sort(members, function(a, b)
+        return a.path < b.path
+      end)
+      -- Pick representative: highest in_degree, then newest mtime, then largest lines, then path
+      local rep = members[1]
+      for k = 2, #members do
+        local m = members[k]
+        if m.in_degree ~= rep.in_degree then
+          if m.in_degree > rep.in_degree then
+            rep = m
+          end
+        elseif m.mtime ~= rep.mtime then
+          if m.mtime > rep.mtime then
+            rep = m
+          end
+        elseif m.lines ~= rep.lines then
+          if m.lines > rep.lines then
+            rep = m
+          end
+        end
+      end
+      local sims = pair_sims[r] or {}
+      local sum = 0
+      for _, s in ipairs(sims) do
+        sum = sum + s
+      end
+      local avg = #sims > 0 and (sum / #sims) or threshold
+
+      local sym_lists, dep_lists, file_paths = {}, {}, {}
+      for _, m in ipairs(members) do
+        table.insert(file_paths, m.path)
+        table.insert(sym_lists, m.symbols)
+        table.insert(dep_lists, m.deps)
+      end
+
+      table.insert(clusters, {
+        files = file_paths,
+        representative = rep.path,
+        avg_similarity = math.floor(avg * 100 + 0.5) / 100,
+        lang = members[1].lang,
+        shared_symbols = vim.list_slice(intersect_lists(sym_lists), 1, 8),
+        shared_deps = vim.list_slice(intersect_lists(dep_lists), 1, 6),
+      })
+    end
+  end
+
+  table.sort(clusters, function(a, b)
+    if #a.files ~= #b.files then
+      return #a.files > #b.files
+    end
+    if a.avg_similarity ~= b.avg_similarity then
+      return a.avg_similarity > b.avg_similarity
+    end
+    return a.files[1] < b.files[1]
+  end)
+  for idx, cl in ipairs(clusters) do
+    cl.id = idx
+  end
+  return clusters
+end
+
+------------------------------------------------------------------------------
+-- Repository-wide static analysis
+------------------------------------------------------------------------------
+
+--- Analyze all code files in `paths` locally with 0 LLM requests.
+---@param ws Coagent.Workspace
+---@param paths string[] workspace-relative file paths
+---@param opts {max_files:integer?, max_file_read_bytes:integer?, similarity_threshold:number?, force_fallback:boolean?}?
+---@return table analysis
+function M.analyze_repo(ws, paths, opts)
+  opts = opts or {}
+  local max_files = opts.max_files or 1000
+  local max_read = opts.max_file_read_bytes or 256 * 1024
+  local sim_threshold = opts.similarity_threshold or 0.45
+
+  local code_paths = {}
+  for _, p in ipairs(paths or {}) do
+    if M.lang_for_path(p) then
+      table.insert(code_paths, p)
+      if #code_paths >= max_files then
+        break
+      end
+    end
+  end
+
+  local cards = {}
+  local by_path = {}
+  local parser_counts = { treesitter = 0, fallback = 0 }
+  local skipped = 0
+
+  for _, p in ipairs(code_paths) do
+    local info = ws:check(p)
+    local st = info.inside and not info.protected and vim.uv.fs_stat(info.real)
+    if st and st.type == 'file' and (st.size or 0) <= max_read then
+      local content = util.read_file(info.real)
+      if content and not content:find('\0', 1, true) then
+        local mtime = (st.mtime and st.mtime.sec) or 0
+        local card = M.analyze_file(p, content, {
+          mtime = mtime,
+          force_fallback = opts.force_fallback,
+        })
+        table.insert(cards, card)
+        by_path[p] = card
+        parser_counts[card.parser] = (parser_counts[card.parser] or 0) + 1
+      else
+        skipped = skipped + 1
+      end
+    else
+      skipped = skipped + 1
+    end
+  end
+
+  -- Build local dependency graph across all analyzed files
+  local idx = build_module_index(code_paths)
+  for _, card in ipairs(cards) do
+    local dep_seen = {}
+    for _, imp in ipairs(card.imports) do
+      local target = resolve_import(card, imp, idx)
+      if target and by_path[target] and not dep_seen[target] then
+        dep_seen[target] = true
+        table.insert(card.deps, target)
+        table.insert(by_path[target].dependents, card.path)
+      end
+    end
+    table.sort(card.deps)
+  end
+  for _, card in ipairs(cards) do
+    table.sort(card.dependents)
+    card.in_degree = #card.dependents
+  end
+
+  -- Classify hubs, standalone scripts, isolated scripts, and duplicate symbols
+  local hubs, standalone, isolated = {}, {}, {}
+  local sym_locations = {}
+  local basename_locations = {}
+  for _, card in ipairs(cards) do
+    if not card.is_test then
+      local base = vim.fs.basename(card.path)
+      basename_locations[base] = basename_locations[base] or {}
+      table.insert(basename_locations[base], card.path)
+
+      for _, sym in ipairs(card.symbols) do
+        sym_locations[sym] = sym_locations[sym] or {}
+        table.insert(sym_locations[sym], card.path)
+      end
+
+      if card.in_degree > 0 then
+        table.insert(hubs, card)
+      else
+        table.insert(standalone, card)
+        if #card.deps == 0 then
+          table.insert(isolated, card)
+        end
+      end
+    end
+  end
+
+  table.sort(hubs, function(a, b)
+    if a.in_degree ~= b.in_degree then
+      return a.in_degree > b.in_degree
+    end
+    return a.path < b.path
+  end)
+  table.sort(standalone, function(a, b)
+    if a.is_entrypoint ~= b.is_entrypoint then
+      return a.is_entrypoint
+    end
+    if a.mtime ~= b.mtime then
+      return a.mtime > b.mtime
+    end
+    return a.path < b.path
+  end)
+  table.sort(isolated, function(a, b)
+    return a.path < b.path
+  end)
+
+  local clusters = cluster_similar(cards, sim_threshold)
+
+  -- Map path -> cluster metadata
+  local cluster_by_path = {}
+  for _, cl in ipairs(clusters) do
+    for _, p in ipairs(cl.files) do
+      cluster_by_path[p] = {
+        id = cl.id,
+        size = #cl.files,
+        is_representative = (p == cl.representative),
+        representative = cl.representative,
+        avg_similarity = cl.avg_similarity,
+      }
+    end
+  end
+
+  -- Duplicate symbol locations (non-test)
+  local duplicate_symbols = {}
+  for sym, locs in pairs(sym_locations) do
+    if #locs >= 2 then
+      table.sort(locs)
+      table.insert(duplicate_symbols, { symbol = sym, files = locs })
+    end
+  end
+  table.sort(duplicate_symbols, function(a, b)
+    if #a.files ~= #b.files then
+      return #a.files > #b.files
+    end
+    return a.symbol < b.symbol
+  end)
+
+  local shared_basenames = {}
+  for base, locs in pairs(basename_locations) do
+    if #locs >= 2 and base ~= '__init__.py' and base ~= 'init.lua' and base ~= 'index.js' and base ~= 'index.ts' and base ~= 'mod.rs' then
+      table.sort(locs)
+      table.insert(shared_basenames, { basename = base, files = locs })
+    end
+  end
+  table.sort(shared_basenames, function(a, b)
+    return a.basename < b.basename
+  end)
+
+  -- Free raw shingle tables after clustering to keep memory lean
+  for _, card in ipairs(cards) do
+    card.shingles = nil
+    card.minhash = nil
+  end
+
+  return {
+    total_paths = #(paths or {}),
+    total_code_files = #code_paths,
+    analyzed_files = #cards,
+    skipped_files = skipped,
+    parsers = parser_counts,
+    files = cards,
+    by_path = by_path,
+    hubs = hubs,
+    standalone = standalone,
+    isolated = isolated,
+    clusters = clusters,
+    cluster_by_path = cluster_by_path,
+    duplicate_symbols = duplicate_symbols,
+    shared_basenames = shared_basenames,
+  }
+end
+
+------------------------------------------------------------------------------
+-- Smart file priority scorer for LLM audit budget
+------------------------------------------------------------------------------
+
+--- Build a scoring function for `Ledger:_read_files` that prioritizes:
+---   1. Core project manifests/README
+---   2. Shared dependency hubs (higher in_degree first)
+---   3. Cluster representatives (1 rep per near-duplicate script cluster)
+---   4. Unique standalone scripts / entrypoints
+---   5. Non-representative cluster members & tests (demoted so clones don't
+---      exhaust the byte budget; their metadata is already in `<static_analysis>`)
+---@param analysis table
+---@param base_score fun(p:string):integer
+---@return fun(p:string):integer
+function M.audit_file_scorer(analysis, base_score)
+  return function(p)
+    local base = base_score(p)
+    if base <= 0 then
+      return 0
+    end
+    local card = analysis and analysis.by_path and analysis.by_path[p]
+    if not card then
+      -- Non-code files (README, pyproject.toml, configs, etc.) keep base score
+      return base
+    end
+    if card.is_test then
+      return math.min(base, 15)
+    end
+    local cl = analysis.cluster_by_path[p]
+    if cl and not cl.is_representative then
+      -- Near-duplicate member: demote below unique scripts and cluster reps
+      -- so we inspect unique logic first instead of reading 10 copies of the same script
+      return 12
+    end
+    -- Shared dependency hubs get highest code priority
+    if card.in_degree > 0 then
+      return 140 + math.min(card.in_degree * 10, 60)
+    end
+    -- Cluster representative (covers a whole family of similar scripts in 1 read)
+    if cl and cl.is_representative then
+      return 125 + math.min(cl.size * 3, 25)
+    end
+    -- Unique standalone script / entrypoint
+    if card.is_entrypoint then
+      return math.max(base, 95)
+    end
+    return math.max(base, 70)
+  end
+end
+
+------------------------------------------------------------------------------
+-- Compact prompt formatting (<static_analysis>) & local audit report
+------------------------------------------------------------------------------
+
+local function format_card_line(card, cluster_info)
+  local tags = {}
+  table.insert(tags, string.format('%dL', card.lines))
+  if card.is_entrypoint then
+    table.insert(tags, 'entry')
+  end
+  if card.in_degree > 0 then
+    table.insert(tags, 'in:' .. card.in_degree)
+  end
+  if #card.deps > 0 then
+    local shown = vim.list_slice(card.deps, 1, 4)
+    local extra = #card.deps > 4 and ('+' .. (#card.deps - 4)) or ''
+    table.insert(tags, 'deps:' .. table.concat(shown, ',') .. extra)
+  end
+  if cluster_info then
+    table.insert(tags, string.format('cluster#%d%s', cluster_info.id, cluster_info.is_representative and '*' or ''))
+  end
+
+  local parts = { string.format('- `%s` [%s]', card.path, table.concat(tags, ', ')) }
+  if #card.symbols > 0 then
+    local syms = vim.list_slice(card.symbols, 1, 6)
+    local extra = #card.symbols > 6 and (' +' .. (#card.symbols - 6)) or ''
+    table.insert(parts, 'defs: ' .. table.concat(syms, ', ') .. extra)
+  end
+  if #card.cli_flags > 0 then
+    table.insert(parts, 'flags: ' .. table.concat(vim.list_slice(card.cli_flags, 1, 5), ' '))
+  end
+  if card.summary then
+    table.insert(parts, '— ' .. card.summary)
+  end
+  return table.concat(parts, ' | ')
+end
+
+--- Render the static analysis into a compact, bounded block for LLM prompts.
+---@param analysis table
+---@param max_bytes integer?
+---@return string
+function M.format_for_prompt(analysis, max_bytes)
+  max_bytes = max_bytes or 36 * 1024
+  local lines = {}
+  local bytes = 0
+  local function emit(line)
+    if bytes + #line + 1 > max_bytes then
+      return false
+    end
+    table.insert(lines, line)
+    bytes = bytes + #line + 1
+    return true
+  end
+
+  emit(string.format(
+    'Static code analysis summary: %d code file(s) analyzed (treesitter: %d, fallback: %d), %d shared hub(s), %d standalone script(s) (%d isolated), %d similar-script cluster(s), %d cross-file duplicate symbol(s).',
+    analysis.analyzed_files,
+    analysis.parsers.treesitter or 0,
+    analysis.parsers.fallback or 0,
+    #analysis.hubs,
+    #analysis.standalone,
+    #analysis.isolated,
+    #analysis.clusters,
+    #analysis.duplicate_symbols
+  ))
+
+  if #analysis.hubs > 0 then
+    emit('')
+    emit('Dependency hubs (shared modules imported by other local files):')
+    for i = 1, math.min(#analysis.hubs, 30) do
+      local h = analysis.hubs[i]
+      local who = vim.list_slice(h.dependents, 1, 6)
+      local extra = #h.dependents > 6 and (' (+' .. (#h.dependents - 6) .. ' more)') or ''
+      if not emit(string.format('- `%s` (imported by %d: %s%s)', h.path, h.in_degree, table.concat(who, ', '), extra)) then
+        break
+      end
+    end
+  end
+
+  if #analysis.clusters > 0 then
+    emit('')
+    emit('Similar-script clusters (detected statically via normalized code shingles; * = representative read in full):')
+    for i = 1, math.min(#analysis.clusters, 25) do
+      local cl = analysis.clusters[i]
+      local shown = vim.list_slice(cl.files, 1, 10)
+      local extra = #cl.files > 10 and (' (+' .. (#cl.files - 10) .. ' more)') or ''
+      local detail = string.format(
+        '- Cluster #%d (%d files, ~%d%% structural similarity, rep: `%s`): %s%s',
+        cl.id,
+        #cl.files,
+        math.floor(cl.avg_similarity * 100 + 0.5),
+        cl.representative,
+        table.concat(shown, ', '),
+        extra
+      )
+      if #cl.shared_symbols > 0 then
+        detail = detail .. ' | shared defs: ' .. table.concat(cl.shared_symbols, ', ')
+      end
+      if #cl.shared_deps > 0 then
+        detail = detail .. ' | shared deps: ' .. table.concat(cl.shared_deps, ', ')
+      end
+      if not emit(detail) then
+        break
+      end
+    end
+  end
+
+  if #analysis.duplicate_symbols > 0 then
+    emit('')
+    emit('Duplicate symbol definitions across files (verify semantics before consolidating):')
+    for i = 1, math.min(#analysis.duplicate_symbols, 20) do
+      local d = analysis.duplicate_symbols[i]
+      local locs = vim.list_slice(d.files, 1, 6)
+      local extra = #d.files > 6 and (' (+' .. (#d.files - 6) .. ' more)') or ''
+      if not emit(string.format('- `%s`: %s%s', d.symbol, table.concat(locs, ', '), extra)) then
+        break
+      end
+    end
+  end
+
+  -- Complete per-file structural index (non-test first, then tests)
+  emit('')
+  emit('All code files index (* = cluster representative):')
+  local ordered = {}
+  for _, c in ipairs(analysis.files) do
+    if not c.is_test then
+      table.insert(ordered, c)
+    end
+  end
+  for _, c in ipairs(analysis.files) do
+    if c.is_test then
+      table.insert(ordered, c)
+    end
+  end
+  local omitted = 0
+  for idx, c in ipairs(ordered) do
+    if not emit(format_card_line(c, analysis.cluster_by_path[c.path])) then
+      omitted = #ordered - idx + 1
+      break
+    end
+  end
+  if omitted > 0 then
+    table.insert(lines, string.format('... (%d more files omitted from static index due to byte cap)', omitted))
+  end
+
+  return table.concat(lines, '\n')
+end
+
+--- Build deterministic Markdown sections for `/ledger audit --local` (0 LLM requests).
+---@param analysis table
+---@param scope_label string
+---@return table<string,string> sections
+function M.format_local_audit_sections(analysis, scope_label)
+  local existing = {}
+  table.insert(existing, string.format(
+    '- Analyzed **%d** code file(s) statically (Tree-sitter: %d, fallback: %d): **%d** shared hub(s), **%d** standalone script(s) (%d isolated), **%d** similar-script cluster(s).',
+    analysis.analyzed_files,
+    analysis.parsers.treesitter or 0,
+    analysis.parsers.fallback or 0,
+    #analysis.hubs,
+    #analysis.standalone,
+    #analysis.isolated,
+    #analysis.clusters
+  ))
+  if #analysis.hubs > 0 then
+    table.insert(existing, '- **Shared modules / dependency hubs**:')
+    for i = 1, math.min(#analysis.hubs, 25) do
+      local h = analysis.hubs[i]
+      local syms = #h.symbols > 0 and (' (`' .. table.concat(vim.list_slice(h.symbols, 1, 5), '`, `') .. '`)') or ''
+      local sum = h.summary and (' — ' .. h.summary) or ''
+      table.insert(existing, string.format('  * `%s` (imported by %d)%s%s', h.path, h.in_degree, syms, sum))
+    end
+  end
+  if #analysis.standalone > 0 then
+    table.insert(existing, '- **Standalone / runnable scripts** (not imported by other local files):')
+    for i = 1, math.min(#analysis.standalone, 40) do
+      local s = analysis.standalone[i]
+      local cl = analysis.cluster_by_path[s.path]
+      local cl_tag = cl and string.format(' [cluster #%d%s]', cl.id, cl.is_representative and ', rep' or '') or ''
+      local deps = #s.deps > 0 and (' -> uses ' .. table.concat(vim.list_slice(s.deps, 1, 3), ', ')) or ' (isolated)'
+      local flags = #s.cli_flags > 0 and (' | flags: `' .. table.concat(vim.list_slice(s.cli_flags, 1, 4), ' ') .. '`') or ''
+      local sum = s.summary and (' — ' .. s.summary) or ''
+      table.insert(existing, string.format('  * `%s` (%dL%s)%s%s%s', s.path, s.lines, cl_tag, deps, flags, sum))
+    end
+    if #analysis.standalone > 40 then
+      table.insert(existing, string.format('  * ... and %d more standalone file(s)', #analysis.standalone - 40))
+    end
+  end
+
+  local duplication = {}
+  if #analysis.clusters > 0 then
+    table.insert(duplication, '- **Similar-script clusters** (normalized AST/token similarity):')
+    for _, cl in ipairs(analysis.clusters) do
+      local shown = vim.list_slice(cl.files, 1, 10)
+      local extra = #cl.files > 10 and (' (+' .. (#cl.files - 10) .. ' more)') or ''
+      local line = string.format(
+        '  * **Cluster #%d** (%d files, ~%d%% similar, representative: `%s`): `%s`%s',
+        cl.id,
+        #cl.files,
+        math.floor(cl.avg_similarity * 100 + 0.5),
+        cl.representative,
+        table.concat(shown, '`, `'),
+        extra
+      )
+      if #cl.shared_symbols > 0 then
+        line = line .. ' — shared defs: `' .. table.concat(cl.shared_symbols, '`, `') .. '`'
+      end
+      table.insert(duplication, line)
+    end
+  end
+  if #analysis.duplicate_symbols > 0 then
+    table.insert(duplication, '- **Same symbol defined in multiple files** (verify semantics before consolidating):')
+    for i = 1, math.min(#analysis.duplicate_symbols, 20) do
+      local d = analysis.duplicate_symbols[i]
+      table.insert(duplication, string.format('  * `%s`: `%s`', d.symbol, table.concat(vim.list_slice(d.files, 1, 6), '`, `')))
+    end
+  end
+  if #duplication == 0 then
+    table.insert(duplication, '- No high-similarity script clusters or duplicate symbol definitions detected statically.')
+  end
+
+  local consistency = {}
+  if #analysis.isolated > 0 then
+    table.insert(consistency, string.format(
+      '- **%d isolated script(s)** neither import any local module nor are imported by any other file (check whether they reimplement shared logic or are one-off probes):',
+      #analysis.isolated
+    ))
+    for i = 1, math.min(#analysis.isolated, 15) do
+      local iso = analysis.isolated[i]
+      table.insert(consistency, string.format('  * `%s` (%dL)', iso.path, iso.lines))
+    end
+    if #analysis.isolated > 15 then
+      table.insert(consistency, string.format('  * ... and %d more isolated file(s)', #analysis.isolated - 15))
+    end
+  else
+    table.insert(consistency, '- All non-test modules participate in the local dependency graph.')
+  end
+
+  local recs = {}
+  if #analysis.clusters > 0 then
+    table.insert(recs, string.format('- Inspect the %d similar-script cluster(s) above and consider consolidating near-duplicates behind CLI flags or shared helpers.', #analysis.clusters))
+  end
+  table.insert(recs, '- Run `/ledger audit` (1 LLM request) when you want semantic descriptions and `capabilities.md` entries built on top of this static analysis.')
+  table.insert(recs, '- Run `/ledger consolidate` to draft a read-only refactoring plan before editing any code.')
+
+  return {
+    ['Scope'] = string.format(
+      'Local static audit of `%s` on %s (%d code files analyzed of %d total; 0 LLM requests; Tree-sitter: %d, fallback: %d). Read-only: no source files were modified.',
+      scope_label,
+      os.date('%Y-%m-%d %H:%M'),
+      analysis.analyzed_files,
+      analysis.total_paths,
+      analysis.parsers.treesitter or 0,
+      analysis.parsers.fallback or 0
+    ),
+    ['Existing functionality'] = table.concat(existing, '\n'),
+    ['Duplication and reusability'] = table.concat(duplication, '\n'),
+    ['Consistency'] = table.concat(consistency, '\n'),
+    ['Recommendations'] = table.concat(recs, '\n'),
+  }
+end
+
+return M

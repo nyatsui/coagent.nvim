@@ -1780,7 +1780,7 @@ end
 -- Project ledger (/ledger)
 ------------------------------------------------------------------------------
 
-M.LEDGER_USAGE = '/ledger [init [--audit [path]] | audit [path] | search <query> | consolidate [path] | check [path] | refresh[!] | capture [chat|sessions|code|docs|all] [paths] | note <text> | decision <title> [-- reason [-- alternatives]] | finding <title> [-- evidence] | update | review | undo | log [decisions|findings|subtasks] | open <file> | bundle | info]'
+M.LEDGER_USAGE = '/ledger [init [--audit [path]] | audit [--local] [path] | search <query> | consolidate [path] | check [path] | refresh[!] | capture [chat|sessions|code|docs|all] [paths] | note <text> | decision <title> [-- reason [-- alternatives]] | finding <title> [-- evidence] | update | review | undo | log [decisions|findings|subtasks] | open <file> | bundle | info]'
 M.LEDGER_ARGS = { 'init', 'audit', 'search', 'consolidate', 'check', 'refresh', 'capture', 'note', 'decision', 'finding', 'update', 'review', 'undo', 'log', 'open', 'bundle', 'info' }
 
 --- Conversations for /ledger capture: this session, and the newest saved
@@ -1860,11 +1860,25 @@ local function ledger_cmd(arg)
     end
     return ok
   elseif verb == 'audit' then
-    local ok, err = l:audit({ path = rest ~= '' and rest or nil })
-    if not ok then
-      notice('error', '/ledger audit: ' .. tostring(err))
+    local local_only, audit_path = false, nil
+    if rest ~= '' then
+      local tokens = {}
+      for tok in rest:gmatch('%S+') do
+        if tok == '--local' then
+          local_only = true
+        else
+          table.insert(tokens, tok)
+        end
+      end
+      if #tokens > 0 then
+        audit_path = table.concat(tokens, ' ')
+      end
     end
-    return ok
+    local ok, res_or_err = l:audit({ path = audit_path, local_only = local_only })
+    if not ok then
+      notice('error', '/ledger audit: ' .. tostring(res_or_err))
+    end
+    return ok, res_or_err
   elseif verb == 'search' then
     local ri = require('coagent.agent.repo_intel')
     if not ri.enabled(l) then

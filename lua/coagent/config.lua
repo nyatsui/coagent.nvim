@@ -847,6 +847,9 @@ local defaults = {
       digest_capabilities = 10, -- max capability entries in the task digest
       digest_capability_bytes = 2000, -- byte cap for capabilities in the digest
       audit_max_bytes = 180 * 1024, -- source bytes sent by /ledger audit (1 request)
+      analysis_max_files = 1000, -- max code files scanned locally by static analyzer
+      analysis_max_bytes = 36 * 1024, -- max bytes for <static_analysis> block in /ledger audit
+      similarity_threshold = 0.45, -- normalized shingle Jaccard threshold for similar-script clusters
     },
   },
 

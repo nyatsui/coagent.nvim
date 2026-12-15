@@ -145,7 +145,7 @@ M.COMMANDS = {
   {
     name = 'ledger',
     args = '[init|audit|search|consolidate|check|refresh|note|decision|update|review|log|open|bundle|info ...]',
-    desc = 'Project ledger & repository intelligence: open, init [--audit], audit, search, consolidate, check, refresh, notes',
+    desc = 'Project ledger & repository intelligence: open, init [--audit], audit [--local], search, consolidate, check, refresh, notes',
     complete = function()
       return require('coagent').LEDGER_ARGS
     end,
