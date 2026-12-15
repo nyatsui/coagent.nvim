@@ -1347,10 +1347,71 @@ end
 
 local SKIP_DIRS = {
   ['.git'] = true, ['node_modules'] = true, ['__pycache__'] = true, ['.venv'] = true, ['venv'] = true,
+  ['.conda'] = true, ['virtualenv'] = true, ['site-packages'] = true, ['dist-packages'] = true,
+  ['conda-meta'] = true, ['__pypackages__'] = true, ['.eggs'] = true, ['.nox'] = true,
   ['.mypy_cache'] = true, ['.pytest_cache'] = true, ['.ruff_cache'] = true, ['.ipynb_checkpoints'] = true,
   ['.tox'] = true, ['.coagent'] = true, ['wandb'] = true, ['mlruns'] = true, ['lightning_logs'] = true,
   ['.dependencies'] = true, ['.cache'] = true, ['.idea'] = true, ['.vscode'] = true,
 }
+
+--- Return true when `abs_dir` looks like a Python/Conda virtual environment
+--- regardless of its folder name (e.g. `env`, `venv_ml`, `py311`, `my_conda`).
+local function is_virtualenv_dir(abs_dir)
+  if vim.uv.fs_stat(abs_dir .. '/pyvenv.cfg') or vim.uv.fs_stat(abs_dir .. '/conda-meta') then
+    return true
+  end
+  if vim.uv.fs_stat(abs_dir .. '/bin/activate') and (vim.uv.fs_stat(abs_dir .. '/bin/python') or vim.uv.fs_stat(abs_dir .. '/bin/python3')) then
+    return true
+  end
+  if vim.uv.fs_stat(abs_dir .. '/Scripts/activate') and vim.uv.fs_stat(abs_dir .. '/Scripts/python.exe') then
+    return true
+  end
+  return false
+end
+
+--- Detect workspace-local virtual environment directories (depth <= 2) so
+--- `git ls-files` and directory scans never walk into installed packages.
+---@param root string
+---@return string[] rel_dirs
+function M.detect_venv_dirs(root)
+  local found, seen = {}, {}
+  local function scan(abs_base, rel_base, depth)
+    if depth > 2 then
+      return
+    end
+    local handle = vim.uv.fs_scandir(abs_base)
+    if not handle then
+      return
+    end
+    while true do
+      local name, ftype = vim.uv.fs_scandir_next(handle)
+      if not name then
+        break
+      end
+      if not SKIP_DIRS[name] and not name:match('%.egg%-info$') then
+        local abs_child = abs_base .. '/' .. name
+        if not ftype or ftype == 'link' then
+          local st = vim.uv.fs_stat(abs_child)
+          ftype = st and st.type or nil
+        end
+        if ftype == 'directory' then
+          local rel_child = rel_base ~= '' and (rel_base .. '/' .. name) or name
+          if is_virtualenv_dir(abs_child) then
+            if not seen[rel_child] then
+              seen[rel_child] = true
+              table.insert(found, rel_child)
+            end
+          elseif depth < 2 then
+            scan(abs_child, rel_child, depth + 1)
+          end
+        end
+      end
+    end
+  end
+  scan(root, '', 1)
+  table.sort(found)
+  return found
+end
 local BINARY = {
   pt = true, pth = true, ckpt = true, bin = true, safetensors = true, onnx = true, npy = true, npz = true, pkl = true,
   pickle = true, h5 = true, hdf5 = true, parquet = true, arrow = true, feather = true, png = true, jpg = true, jpeg = true,
@@ -1361,12 +1422,129 @@ local BINARY = {
 }
 local DATA_DIRS = { data = true, datasets = true, dataset = true, outputs = true, output = true, checkpoints = true, runs = true, logs = true, results = true }
 
+local function normalize_exclude_entry(raw)
+  local s = vim.trim(tostring(raw or ''))
+  s = s:gsub('\\', '/'):gsub('^%./+', ''):gsub('/+$', '')
+  if s == '' or s == '.' then
+    return nil
+  end
+  return s
+end
+
+local function compile_exclude_matchers(exclude_dirs)
+  local exact_prefixes, bare_names, globs = {}, {}, {}
+  local raw_clean = {}
+  local seen = {}
+  for _, entry in ipairs(exclude_dirs or {}) do
+    local d = normalize_exclude_entry(entry)
+    if d and not seen[d] then
+      seen[d] = true
+      table.insert(raw_clean, d)
+      if d:find('[%*%?%[]') then
+        local ok_g, lpeg = pcall(vim.glob.to_lpeg, d)
+        if ok_g and lpeg then
+          table.insert(globs, { pattern = d, lpeg = lpeg, has_slash = d:find('/', 1, true) ~= nil })
+        end
+      elseif d:find('/', 1, true) then
+        table.insert(exact_prefixes, d)
+      else
+        bare_names[d] = true
+      end
+    end
+  end
+  return {
+    raw = raw_clean,
+    prefixes = exact_prefixes,
+    bare = bare_names,
+    globs = globs,
+  }
+end
+
+local function matches_exclude(rel_path, m, is_dir)
+  if not m or #m.raw == 0 then
+    return false
+  end
+  local dir_part
+  if is_dir then
+    dir_part = rel_path
+  else
+    dir_part = rel_path:match('^(.+)/[^/]+$') or ''
+  end
+  for _, pref in ipairs(m.prefixes) do
+    if is_dir then
+      if rel_path == pref or vim.startswith(rel_path, pref .. '/') then
+        return true
+      end
+    else
+      if vim.startswith(rel_path, pref .. '/') then
+        return true
+      end
+    end
+  end
+  if dir_part ~= '' and next(m.bare) ~= nil then
+    for part in dir_part:gmatch('[^/]+') do
+      if m.bare[part] then
+        return true
+      end
+    end
+  end
+  if dir_part ~= '' then
+    for _, g in ipairs(m.globs) do
+      if g.has_slash then
+        local acc = nil
+        for part in dir_part:gmatch('[^/]+') do
+          acc = acc and (acc .. '/' .. part) or part
+          if g.lpeg:match(acc) ~= nil then
+            return true
+          end
+        end
+      else
+        for part in dir_part:gmatch('[^/]+') do
+          if g.lpeg:match(part) ~= nil then
+            return true
+          end
+        end
+      end
+    end
+  end
+  return false
+end
+
 --- Workspace files, relative, sorted (git's view when available).
 ---@param root string
+---@param opts {exclude_dirs:string[]?}?
 ---@return string[]
-function M.list_files(root)
+function M.list_files(root, opts)
+  opts = opts or {}
+  local venv_dirs = M.detect_venv_dirs(root)
+  local user_ex = compile_exclude_matchers(opts.exclude_dirs)
+  local pathspec = Workspace.git_pathspec(true)
+  -- Exclude known heavy/venv dirs at git level so untracked envs never exhaust the 20k cap
+  for _, d in ipairs({ '.venv', 'venv', '.conda', 'virtualenv', 'node_modules', '__pycache__', 'site-packages', 'dist-packages' }) do
+    table.insert(pathspec, ':(exclude)' .. d)
+    table.insert(pathspec, ':(glob,exclude)**/' .. d .. '/**')
+  end
+  for _, vdir in ipairs(venv_dirs) do
+    table.insert(pathspec, ':(exclude)' .. vdir)
+  end
+  for _, d in ipairs(user_ex.raw) do
+    if d:find('[%*%?%[]') then
+      if d:find('/', 1, true) then
+        table.insert(pathspec, ':(glob,exclude)' .. d .. '/**')
+      else
+        table.insert(pathspec, ':(glob,exclude)' .. d .. '/**')
+        table.insert(pathspec, ':(glob,exclude)**/' .. d .. '/**')
+      end
+    elseif d:find('/', 1, true) then
+      table.insert(pathspec, ':(exclude)' .. d .. '/')
+    else
+      table.insert(pathspec, ':(exclude)' .. d .. '/')
+      table.insert(pathspec, ':(glob,exclude)**/' .. d .. '/**')
+    end
+  end
+
   local out = {}
-  local res = vim.system(vim.list_extend({ 'git', '-C', root, 'ls-files', '-co', '--exclude-standard' }, Workspace.git_pathspec(true)), { text = true }):wait(5000)
+  local res = vim.system(vim.list_extend({ 'git', '-C', root, 'ls-files', '-co', '--exclude-standard' }, pathspec), { text = true }):wait(5000)
   if res and res.code == 0 then
     for line in (res.stdout or ''):gmatch('[^\n]+') do
       table.insert(out, line)
@@ -1378,7 +1556,17 @@ function M.list_files(root)
     for name, type in vim.fs.dir(root, {
       depth = 8,
       skip = function(dir)
-        return not SKIP_DIRS[vim.fs.basename(dir)]
+        local base = vim.fs.basename(dir)
+        if SKIP_DIRS[base] or base:match('%.egg%-info$') then
+          return false
+        end
+        if matches_exclude(dir, user_ex, true) then
+          return false
+        end
+        if is_virtualenv_dir(root .. '/' .. dir) then
+          return false
+        end
+        return true
       end,
     }) do
       if type == 'file' then
@@ -1392,10 +1580,21 @@ function M.list_files(root)
   local kept = {}
   for _, p in ipairs(out) do
     local skip = false
-    for part in p:gmatch('[^/]+') do
-      if SKIP_DIRS[part] then
+    for _, vdir in ipairs(venv_dirs) do
+      if p == vdir or vim.startswith(p, vdir .. '/') then
         skip = true
         break
+      end
+    end
+    if not skip and matches_exclude(p, user_ex, false) then
+      skip = true
+    end
+    if not skip then
+      for part in p:gmatch('[^/]+') do
+        if SKIP_DIRS[part] or part:match('%.egg%-info$') then
+          skip = true
+          break
+        end
       end
     end
     if not skip then
@@ -1404,6 +1603,127 @@ function M.list_files(root)
   end
   table.sort(kept)
   return kept
+end
+
+--- Effective excluded directories for this project ledger:
+--- merges global `ledger.exclude_dirs`, per-project `meta.exclude_dirs`,
+--- and any one-shot `extra` entries.
+---@param extra string[]?
+---@return string[]
+function Ledger:exclude_dirs(extra)
+  local out, seen = {}, {}
+  local function add_all(list)
+    if type(list) ~= 'table' then
+      return
+    end
+    for _, raw in ipairs(list) do
+      local d = normalize_exclude_entry(raw)
+      if d and not seen[d] then
+        seen[d] = true
+        table.insert(out, d)
+      end
+    end
+  end
+  add_all(self.config and self.config.exclude_dirs)
+  if self:exists() then
+    local meta = self:_meta()
+    add_all(meta and meta.exclude_dirs)
+  end
+  add_all(extra)
+  return out
+end
+
+--- Project-specific excluded directories saved in `meta.json`.
+---@return string[]
+function Ledger:project_exclude_dirs()
+  if not self:exists() then
+    return {}
+  end
+  local meta = self:_meta()
+  local out, seen = {}, {}
+  for _, raw in ipairs(type(meta.exclude_dirs) == 'table' and meta.exclude_dirs or {}) do
+    local d = normalize_exclude_entry(raw)
+    if d and not seen[d] then
+      seen[d] = true
+      table.insert(out, d)
+    end
+  end
+  return out
+end
+
+--- Add one or more directories/globs to this project's persistent `exclude_dirs`.
+---@param dirs string[]
+---@return string[] added, string[] current
+function Ledger:add_exclude_dirs(dirs)
+  self:ensure()
+  local meta = self:_meta()
+  local cur = self:project_exclude_dirs()
+  local seen = {}
+  for _, d in ipairs(cur) do
+    seen[d] = true
+  end
+  local added = {}
+  for _, raw in ipairs(dirs or {}) do
+    local d = normalize_exclude_entry(raw)
+    if d and not seen[d] then
+      seen[d] = true
+      table.insert(cur, d)
+      table.insert(added, d)
+    end
+  end
+  table.sort(cur)
+  meta.exclude_dirs = #cur > 0 and cur or nil
+  self:_save_meta(meta)
+  return added, cur
+end
+
+--- Remove one or more directories/globs from this project's persistent `exclude_dirs`.
+---@param dirs string[]
+---@return string[] removed, string[] current
+function Ledger:remove_exclude_dirs(dirs)
+  if not self:exists() then
+    return {}, {}
+  end
+  local drop = {}
+  for _, raw in ipairs(dirs or {}) do
+    local d = normalize_exclude_entry(raw)
+    if d then
+      drop[d] = true
+    end
+  end
+  local meta = self:_meta()
+  local cur = self:project_exclude_dirs()
+  local kept, removed = {}, {}
+  for _, d in ipairs(cur) do
+    if drop[d] then
+      table.insert(removed, d)
+    else
+      table.insert(kept, d)
+    end
+  end
+  meta.exclude_dirs = #kept > 0 and kept or nil
+  self:_save_meta(meta)
+  return removed, kept
+end
+
+--- Clear this project's persistent `exclude_dirs`.
+---@return integer cleared
+function Ledger:clear_exclude_dirs()
+  if not self:exists() then
+    return 0
+  end
+  local cur = self:project_exclude_dirs()
+  local meta = self:_meta()
+  meta.exclude_dirs = nil
+  self:_save_meta(meta)
+  return #cur
+end
+
+--- Workspace files for this project ledger, honoring global + project + one-shot exclusions.
+---@param extra_excludes string[]?
+---@return string[]
+function Ledger:list_files(extra_excludes)
+  return M.list_files(self.ws.root, { exclude_dirs = self:exclude_dirs(extra_excludes) })
 end
 
 --- Indented tree of `paths` (directories first; long directories collapsed).
@@ -1753,7 +2073,7 @@ function Ledger:init(opts_or_cb, cb)
   end
   self:ensure()
   self:_job('init', function()
-    local paths = M.list_files(self.ws.root)
+    local paths = self:list_files()
     local files, considered = self:_read_files(paths, {
       max_bytes = self.config.init_max_bytes or 160 * 1024,
       max_file_bytes = self.config.max_file_bytes or 24 * 1024,
@@ -1827,7 +2147,7 @@ function Ledger:refresh(opts, cb)
   end
   stale = stale or { changed = {}, missing = {} }
   self:_job('refresh', function()
-    local paths = M.list_files(self.ws.root)
+    local paths = self:list_files()
     local only = vim.deepcopy(stale.changed)
     if opts.force then
       for _, s in ipairs(self:_meta().sources or {}) do
@@ -2307,7 +2627,7 @@ function Ledger:capture(opts, cb)
     want[s] = true
   end
   self:_job('capture', function()
-    local all = M.list_files(self.ws.root)
+    local all = self:list_files()
     local first, missing = {}, {}
     for _, p in ipairs(opts.paths or {}) do
       local info = self.ws:check(p)

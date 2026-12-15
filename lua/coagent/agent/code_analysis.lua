@@ -834,14 +834,252 @@ end
 -- Single-file analysis
 ------------------------------------------------------------------------------
 
---- Analyze one source file statically (Tree-sitter first, fallback otherwise).
+------------------------------------------------------------------------------
+-- Batch Python stdlib AST + tokenize extractor (zero external dependencies)
+------------------------------------------------------------------------------
+
+local PY_AST_SCRIPT = [=[
+import ast, io, json, re, sys, tokenize
+
+IGNORE_SYMS = {"init", "__init__", "main", "new", "setup", "run", "get", "set"}
+FLAG_RE = re.compile(r"^--[A-Za-z0-9][A-Za-z0-9_-]*$")
+
+def clean_summary(s):
+    if not s:
+        return None
+    for line in s.splitlines():
+        line = line.strip()
+        if line:
+            line = re.sub(r"\s+", " ", line)
+            return line[:120]
+    return None
+
+def leading_comment(src):
+    for line in src.splitlines()[:15]:
+        st = line.strip()
+        if not st or st.startswith("#!") or "coding" in st[:30]:
+            continue
+        if st.startswith("#"):
+            txt = st.lstrip("#").strip()
+            if txt and not txt.startswith(("type:", "@")):
+                return txt[:120]
+        break
+    return None
+
+def is_main_guard(node):
+    if not isinstance(node, ast.If):
+        return False
+    test = node.test
+    if isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq) and len(test.comparators) == 1:
+        left, right = test.left, test.comparators[0]
+        def is_name_dunder(n):
+            return isinstance(n, ast.Name) and n.id == "__name__"
+        def is_main_str(n):
+            return isinstance(n, ast.Constant) and n.value == "__main__"
+        return (is_name_dunder(left) and is_main_str(right)) or (is_main_str(left) and is_name_dunder(right))
+    return False
+
+def analyze_one(real_path):
+    try:
+        with open(real_path, "r", encoding="utf-8", errors="replace") as fh:
+            src = fh.read()
+    except Exception:
+        return {"ok": False}
+    if "\x00" in src:
+        return {"ok": False}
+    try:
+        tree = ast.parse(src, filename=real_path)
+    except SyntaxError:
+        return {"ok": False}
+
+    symbols, sym_seen = [], set()
+    imports, imp_seen = [], set()
+    cli_flags, flag_seen = [], set()
+    is_entry = src.startswith("#!")
+
+    def add_sym(nm):
+        if nm and len(nm) >= 3 and nm not in IGNORE_SYMS and nm not in sym_seen and len(symbols) < 40:
+            sym_seen.add(nm)
+            symbols.append(nm)
+
+    def add_imp(mod):
+        if mod and mod not in imp_seen and len(imports) < 50:
+            imp_seen.add(mod)
+            imports.append(mod)
+
+    def add_flag(fl):
+        if fl and FLAG_RE.match(fl) and fl not in flag_seen and len(cli_flags) < 12:
+            flag_seen.add(fl)
+            cli_flags.append(fl)
+
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            add_sym(stmt.name)
+        elif isinstance(stmt, ast.ClassDef):
+            add_sym(stmt.name)
+            for item in stmt.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and not item.name.startswith("_"):
+                    add_sym(item.name)
+        elif is_main_guard(stmt):
+            is_entry = True
+
+    doc_spans = set()
+    def mark_doc(node):
+        body = getattr(node, "body", None)
+        if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
+            doc_spans.add((body[0].lineno, body[0].col_offset))
+
+    mark_doc(tree)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            mark_doc(node)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                add_imp(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            dots = "." * (node.level or 0)
+            if node.module:
+                add_imp(dots + node.module)
+            elif dots:
+                for alias in node.names:
+                    if alias.name != "*":
+                        add_imp(dots + alias.name)
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            fn_name = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+            if fn_name == "ArgumentParser":
+                is_entry = True
+            elif fn_name == "run" and isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and fn.value.id == "typer":
+                is_entry = True
+            elif fn_name == "command" and isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and fn.value.id == "click":
+                is_entry = True
+            elif fn_name in ("add_argument", "option"):
+                for arg in node.args[:3]:
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                        add_flag(arg.value)
+
+    summary = clean_summary(ast.get_docstring(tree)) or leading_comment(src)
+
+    tokens = []
+    skip_types = {
+        tokenize.ENCODING, tokenize.NL, tokenize.NEWLINE, tokenize.INDENT,
+        tokenize.DEDENT, tokenize.COMMENT, tokenize.ENDMARKER,
+    }
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+            if len(tokens) >= 1500:
+                break
+            tt = tok.type
+            if tt in skip_types:
+                continue
+            if tt == tokenize.STRING:
+                if tok.start in doc_spans:
+                    continue
+                tokens.append("<STR>")
+            elif tt == tokenize.NUMBER:
+                tokens.append("<NUM>")
+            else:
+                s = tok.string.strip()
+                if s:
+                    tokens.append(s)
+    except tokenize.TokenError:
+        pass
+
+    return {
+        "ok": True,
+        "symbols": symbols,
+        "imports": imports,
+        "summary": summary,
+        "cli_flags": cli_flags,
+        "is_entrypoint": is_entry,
+        "tokens": tokens,
+        "lines": src.count("\n") + (1 if src else 0),
+        "bytes": len(src.encode("utf-8")),
+    }
+
+items = json.loads(sys.stdin.read() or "[]")
+out = {}
+for it in items:
+    out[it["path"]] = analyze_one(it["real"])
+sys.stdout.write(json.dumps(out))
+]=]
+
+local function find_python()
+  if vim.fn.executable('python3') == 1 then
+    return 'python3'
+  end
+  if vim.fn.executable('python') == 1 then
+    return 'python'
+  end
+  return nil
+end
+
+--- Parse a batch of Python files in ONE python3 stdlib `ast` + `tokenize` call.
+---@param items {path:string, real:string}[]
+---@return table<string,table>
+function M.analyze_python_batch(items)
+  if not items or #items == 0 then
+    return {}
+  end
+  local py = find_python()
+  if not py then
+    return {}
+  end
+  local ok_enc, payload = pcall(vim.json.encode, items)
+  if not ok_enc or not payload then
+    return {}
+  end
+  local ok_run, res = pcall(function()
+    return vim.system({ py, '-c', PY_AST_SCRIPT }, { stdin = payload, text = true }):wait(15000)
+  end)
+  if not ok_run or not res or res.code ~= 0 or not res.stdout or res.stdout == '' then
+    return {}
+  end
+  local ok_dec, decoded = pcall(vim.json.decode, res.stdout)
+  if not ok_dec or type(decoded) ~= 'table' then
+    return {}
+  end
+  return decoded
+end
+
+------------------------------------------------------------------------------
+-- Single-file analysis
+------------------------------------------------------------------------------
+
+--- Analyze one source file statically (preparsed Python AST, Tree-sitter, or fallback).
 ---@param path string workspace-relative path
----@param content string
----@param opts {mtime:integer?, force_fallback:boolean?}?
+---@param content string?
+---@param opts {mtime:integer?, force_fallback:boolean?, preparsed:table?}?
 ---@return table card
 function M.analyze_file(path, content, opts)
   opts = opts or {}
   local lang = M.lang_for_path(path)
+  local pre = opts.preparsed
+  if pre and pre.ok == true then
+    local shingles, shingle_count, sig = build_shingles(pre.tokens or {})
+    return {
+      path = path,
+      lang = lang or 'python',
+      parser = 'python_ast',
+      lines = tonumber(pre.lines) or 0,
+      bytes = tonumber(pre.bytes) or 0,
+      mtime = opts.mtime or 0,
+      summary = type(pre.summary) == 'string' and pre.summary or nil,
+      symbols = type(pre.symbols) == 'table' and pre.symbols or {},
+      imports = type(pre.imports) == 'table' and pre.imports or {},
+      cli_flags = type(pre.cli_flags) == 'table' and pre.cli_flags or {},
+      is_entrypoint = pre.is_entrypoint == true,
+      is_test = M.is_test_path(path),
+      token_count = type(pre.tokens) == 'table' and #pre.tokens or 0,
+      shingles = shingles,
+      shingle_count = shingle_count,
+      minhash = sig,
+      deps = {},
+      dependents = {},
+      in_degree = 0,
+    }
+  end
+
   local text = tostring(content or '')
   local line_count = select(2, text:gsub('\n', '\n')) + (text ~= '' and 1 or 0)
 
@@ -1270,10 +1508,37 @@ end
 -- Repository-wide static analysis
 ------------------------------------------------------------------------------
 
+local VENV_PATH_SEGMENTS = {
+  ['.venv'] = true,
+  ['venv'] = true,
+  ['.conda'] = true,
+  ['virtualenv'] = true,
+  ['site-packages'] = true,
+  ['dist-packages'] = true,
+  ['conda-meta'] = true,
+  ['__pypackages__'] = true,
+  ['node_modules'] = true,
+  ['__pycache__'] = true,
+}
+
+local function is_ignored_env_path(p, venv_prefixes)
+  for _, vdir in ipairs(venv_prefixes or {}) do
+    if p == vdir or vim.startswith(p, vdir .. '/') then
+      return true
+    end
+  end
+  for part in tostring(p or ''):gmatch('[^/]+') do
+    if VENV_PATH_SEGMENTS[part] or part:match('%.egg%-info$') then
+      return true
+    end
+  end
+  return false
+end
+
 --- Analyze all code files in `paths` locally with 0 LLM requests.
 ---@param ws Coagent.Workspace
 ---@param paths string[] workspace-relative file paths
----@param opts {max_files:integer?, max_file_read_bytes:integer?, similarity_threshold:number?, force_fallback:boolean?}?
+---@param opts {max_files:integer?, max_file_read_bytes:integer?, similarity_threshold:number?, force_fallback:boolean?, no_python_ast:boolean?}?
 ---@return table analysis
 function M.analyze_repo(ws, paths, opts)
   opts = opts or {}
@@ -1281,9 +1546,14 @@ function M.analyze_repo(ws, paths, opts)
   local max_read = opts.max_file_read_bytes or 256 * 1024
   local sim_threshold = opts.similarity_threshold or 0.45
 
+  -- Defensively skip any workspace-local virtualenv or site-packages paths
+  -- even when callers pass raw path lists directly to analyze_repo().
+  local Ledger = require('coagent.agent.ledger')
+  local venv_prefixes = ws and ws.root and Ledger.detect_venv_dirs(ws.root) or {}
+
   local code_paths = {}
   for _, p in ipairs(paths or {}) do
-    if M.lang_for_path(p) then
+    if M.lang_for_path(p) and not is_ignored_env_path(p, venv_prefixes) then
       table.insert(code_paths, p)
       if #code_paths >= max_files then
         break
@@ -1291,30 +1561,58 @@ function M.analyze_repo(ws, paths, opts)
     end
   end
 
-  local cards = {}
-  local by_path = {}
-  local parser_counts = { treesitter = 0, fallback = 0 }
+  -- Collect stat info & batch-parse Python files in one python3 stdlib AST call
+  local entries = {}
+  local py_batch_items = {}
   local skipped = 0
-
   for _, p in ipairs(code_paths) do
     local info = ws:check(p)
     local st = info.inside and not info.protected and vim.uv.fs_stat(info.real)
     if st and st.type == 'file' and (st.size or 0) <= max_read then
-      local content = util.read_file(info.real)
+      local entry = {
+        path = p,
+        real = info.real,
+        lang = M.lang_for_path(p),
+        mtime = (st.mtime and st.mtime.sec) or 0,
+      }
+      table.insert(entries, entry)
+      if entry.lang == 'python' and not opts.force_fallback and not opts.no_python_ast then
+        table.insert(py_batch_items, { path = p, real = info.real })
+      end
+    else
+      skipped = skipped + 1
+    end
+  end
+
+  local py_parsed = #py_batch_items > 0 and M.analyze_python_batch(py_batch_items) or {}
+
+  local cards = {}
+  local by_path = {}
+  local parser_counts = { python_ast = 0, treesitter = 0, fallback = 0 }
+
+  for _, entry in ipairs(entries) do
+    local pre = py_parsed[entry.path]
+    if pre and pre.ok == true then
+      local card = M.analyze_file(entry.path, nil, {
+        mtime = entry.mtime,
+        preparsed = pre,
+      })
+      table.insert(cards, card)
+      by_path[entry.path] = card
+      parser_counts[card.parser] = (parser_counts[card.parser] or 0) + 1
+    else
+      local content = util.read_file(entry.real)
       if content and not content:find('\0', 1, true) then
-        local mtime = (st.mtime and st.mtime.sec) or 0
-        local card = M.analyze_file(p, content, {
-          mtime = mtime,
+        local card = M.analyze_file(entry.path, content, {
+          mtime = entry.mtime,
           force_fallback = opts.force_fallback,
         })
         table.insert(cards, card)
-        by_path[p] = card
+        by_path[entry.path] = card
         parser_counts[card.parser] = (parser_counts[card.parser] or 0) + 1
       else
         skipped = skipped + 1
       end
-    else
-      skipped = skipped + 1
     end
   end
 
@@ -1535,6 +1833,21 @@ local function format_card_line(card, cluster_info)
   return table.concat(parts, ' | ')
 end
 
+local function format_parsers(parsers)
+  local parts = {}
+  local py_n = parsers and parsers.python_ast or 0
+  local ts_n = parsers and parsers.treesitter or 0
+  local fb_n = parsers and parsers.fallback or 0
+  if py_n > 0 then
+    table.insert(parts, 'python_ast: ' .. py_n)
+  end
+  if ts_n > 0 or py_n == 0 then
+    table.insert(parts, 'treesitter: ' .. ts_n)
+  end
+  table.insert(parts, 'fallback: ' .. fb_n)
+  return table.concat(parts, ', ')
+end
+
 --- Render the static analysis into a compact, bounded block for LLM prompts.
 ---@param analysis table
 ---@param max_bytes integer?
@@ -1553,10 +1866,9 @@ function M.format_for_prompt(analysis, max_bytes)
   end
 
   emit(string.format(
-    'Static code analysis summary: %d code file(s) analyzed (treesitter: %d, fallback: %d), %d shared hub(s), %d standalone script(s) (%d isolated), %d similar-script cluster(s), %d cross-file duplicate symbol(s).',
+    'Static code analysis summary: %d code file(s) analyzed (%s), %d shared hub(s), %d standalone script(s) (%d isolated), %d similar-script cluster(s), %d cross-file duplicate symbol(s).',
     analysis.analyzed_files,
-    analysis.parsers.treesitter or 0,
-    analysis.parsers.fallback or 0,
+    format_parsers(analysis.parsers),
     #analysis.hubs,
     #analysis.standalone,
     #analysis.isolated,
@@ -1653,10 +1965,9 @@ end
 function M.format_local_audit_sections(analysis, scope_label)
   local existing = {}
   table.insert(existing, string.format(
-    '- Analyzed **%d** code file(s) statically (Tree-sitter: %d, fallback: %d): **%d** shared hub(s), **%d** standalone script(s) (%d isolated), **%d** similar-script cluster(s).',
+    '- Analyzed **%d** code file(s) statically (%s): **%d** shared hub(s), **%d** standalone script(s) (%d isolated), **%d** similar-script cluster(s).',
     analysis.analyzed_files,
-    analysis.parsers.treesitter or 0,
-    analysis.parsers.fallback or 0,
+    format_parsers(analysis.parsers),
     #analysis.hubs,
     #analysis.standalone,
     #analysis.isolated,
@@ -1745,13 +2056,12 @@ function M.format_local_audit_sections(analysis, scope_label)
 
   return {
     ['Scope'] = string.format(
-      'Local static audit of `%s` on %s (%d code files analyzed of %d total; 0 LLM requests; Tree-sitter: %d, fallback: %d). Read-only: no source files were modified.',
+      'Local static audit of `%s` on %s (%d code files analyzed of %d total; 0 LLM requests; %s). Read-only: no source files were modified.',
       scope_label,
       os.date('%Y-%m-%d %H:%M'),
       analysis.analyzed_files,
       analysis.total_paths,
-      analysis.parsers.treesitter or 0,
-      analysis.parsers.fallback or 0
+      format_parsers(analysis.parsers)
     ),
     ['Existing functionality'] = table.concat(existing, '\n'),
     ['Duplication and reusability'] = table.concat(duplication, '\n'),

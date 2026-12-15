@@ -322,4 +322,124 @@ describe('static code analysis and ledger audit integration', function()
     assert.is_truthy(summary:find('Static structure:', 1, true))
     assert.is_truthy(summary:find('similar-script cluster #1', 1, true))
   end)
+
+  it('excludes custom-named venvs and site-packages while keeping legitimate project folders', function()
+    local files_with_venv = vim.tbl_extend('force', {}, FLAT_REPO_FILES, {
+      -- Custom-named virtualenv with pyvenv.cfg (not named .venv or venv!)
+      ['my_ml_env/pyvenv.cfg'] = 'home = /usr/bin\nversion = 3.11.0\n',
+      ['my_ml_env/lib/python3.11/site-packages/fake_pkg/core.py'] = 'def third_party_fn():\n    return 1\n',
+      ['my_ml_env/bin/activate'] = '#!/bin/sh\n',
+      -- Standard nested venv
+      ['sub/.venv/pyvenv.cfg'] = 'home = /usr/bin\n',
+      ['sub/.venv/lib/python3.11/site-packages/other.py'] = 'def nested_pkg_fn():\n    return 2\n',
+      -- Legitimate user directory named `env/` (NOT a virtualenv - no pyvenv.cfg/activate)
+      ['env/sim_env.py'] = '"""Simulation environment."""\ndef step_simulation(state):\n    return state\n',
+    })
+
+    for _, use_git in ipairs({ true, false }) do
+      local c = setup({}, { files = files_with_venv, git = use_git })
+      local listed = Ledger.list_files(root)
+      for _, p in ipairs(listed) do
+        assert.is_nil(p:find('my_ml_env', 1, true), 'custom venv leaked into list_files (git=' .. tostring(use_git) .. '): ' .. p)
+        assert.is_nil(p:find('site-packages', 1, true), 'site-packages leaked: ' .. p)
+        assert.is_nil(p:find('sub/.venv', 1, true), 'nested .venv leaked: ' .. p)
+      end
+      assert.is_true(vim.tbl_contains(listed, 'env/sim_env.py'), 'legitimate env/ source dir must be preserved')
+
+      local ok, res = agent.ledger('audit --local')
+      assert.is_true(ok)
+      assert.are.equal(8, res.files) -- 7 FLAT_REPO_FILES + env/sim_env.py; zero venv files
+      assert.is_nil(res.analysis.by_path['my_ml_env/lib/python3.11/site-packages/fake_pkg/core.py'])
+      assert.is_truthy(res.analysis.by_path['env/sim_env.py'])
+    end
+  end)
+
+  it('uses Python stdlib AST for .py files in batch and falls back gracefully on syntax errors', function()
+    if vim.fn.executable('python3') ~= 1 and vim.fn.executable('python') ~= 1 then
+      pending('python3 not available in test environment')
+      return
+    end
+    local files = vim.tbl_extend('force', {}, FLAT_REPO_FILES, {
+      ['broken_syntax.py'] = 'def incomplete_fn(:\n    pass\n',
+    })
+    local dir = h.workspace(files, { git = false })
+    local ws = Workspace.new(dir)
+    local paths = Ledger.list_files(dir)
+
+    local analysis = CA.analyze_repo(ws, paths)
+    -- All 7 valid .py files parsed with python_ast (zero fallback for valid Python!)
+    assert.are.equal(7, analysis.parsers.python_ast)
+    assert.are.equal('python_ast', analysis.by_path['common_utils.py'].parser)
+    assert.are.equal('python_ast', analysis.by_path['run_exp_v1.py'].parser)
+    assert.are.equal('Shared I/O and metric utilities.', analysis.by_path['common_utils.py'].summary)
+    assert.is_true(vim.tbl_contains(analysis.by_path['run_exp_v1.py'].cli_flags, '--lr'))
+    -- Broken syntax file falls back gracefully without crashing the batch
+    assert.is_truthy(analysis.by_path['broken_syntax.py'])
+    assert.is_not.equal('python_ast', analysis.by_path['broken_syntax.py'].parser)
+  end)
+
+  it('supports excluding directories via config, /ledger exclude (per-project), and --exclude flags', function()
+    local files = vim.tbl_extend('force', {}, FLAT_REPO_FILES, {
+      ['third_party/lib_a.py'] = 'def vendor_fn():\n    return 1\n',
+      ['src/legacy/old_runner.py'] = 'def legacy_fn():\n    return 2\n',
+      ['old_scratch/tmp_script.py'] = 'def scratch_fn():\n    return 3\n',
+      ['archive/backup.py'] = 'def archive_fn():\n    return 4\n',
+    })
+
+    for _, use_git in ipairs({ true, false }) do
+      -- 1. Global config excludes `third_party` and glob `old_*`
+      local c = setup({
+        ledger = {
+          exclude_dirs = { 'third_party', 'old_*' },
+        },
+      }, { files = files, git = use_git })
+
+      local ok1, r1 = agent.ledger('audit --local')
+      assert.is_true(ok1)
+      assert.is_nil(r1.analysis.by_path['third_party/lib_a.py'])
+      assert.is_nil(r1.analysis.by_path['old_scratch/tmp_script.py'])
+      assert.is_truthy(r1.analysis.by_path['src/legacy/old_runner.py'])
+      assert.is_truthy(r1.analysis.by_path['archive/backup.py'])
+
+      -- 2. One-shot `--exclude` on `/ledger audit --local` and `/ledger check`
+      local ok2, r2 = agent.ledger('audit --local --exclude archive,src/legacy')
+      assert.is_true(ok2)
+      assert.is_nil(r2.analysis.by_path['archive/backup.py'])
+      assert.is_nil(r2.analysis.by_path['src/legacy/old_runner.py'])
+      assert.are.equal(7, r2.files)
+
+      local ok_chk, rep = agent.ledger('check --exclude=archive')
+      assert.is_true(ok_chk)
+      assert.is_nil(rep.analysis.by_path['archive/backup.py'])
+      assert.is_truthy(rep.analysis.by_path['src/legacy/old_runner.py'])
+
+      -- 3. Persistent per-project `/ledger exclude add|list|rm|clear`
+      local ok_add, cur = agent.ledger('exclude add src/legacy archive')
+      assert.is_true(ok_add)
+      assert.are.same({ 'archive', 'src/legacy' }, cur)
+
+      local ok_list, info = agent.ledger('exclude')
+      assert.is_true(ok_list)
+      assert.are.same({ 'archive', 'src/legacy' }, info.project)
+
+      local ok3, r3 = agent.ledger('audit --local')
+      assert.is_true(ok3)
+      assert.is_nil(r3.analysis.by_path['src/legacy/old_runner.py'])
+      assert.is_nil(r3.analysis.by_path['archive/backup.py'])
+      assert.are.equal(7, r3.files)
+
+      local ok_rm, after_rm = agent.ledger('exclude rm archive')
+      assert.is_true(ok_rm)
+      assert.are.same({ 'src/legacy' }, after_rm)
+
+      local ok4, r4 = agent.ledger('audit --local')
+      assert.is_true(ok4)
+      assert.is_nil(r4.analysis.by_path['src/legacy/old_runner.py'])
+      assert.is_truthy(r4.analysis.by_path['archive/backup.py'])
+
+      local ok_clr = agent.ledger('exclude clear')
+      assert.is_true(ok_clr)
+      assert.are.same({}, c.ledger:project_exclude_dirs())
+    end
+  end)
 end)

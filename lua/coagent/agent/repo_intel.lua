@@ -776,7 +776,7 @@ end
 ---     writes the deterministic static analysis report directly to `audit.md`.
 --- Source code is never touched.
 ---@param ledger Coagent.Ledger
----@param opts {path:string?, local_only:boolean?}?
+---@param opts {path:string?, local_only:boolean?, exclude_dirs:string[]?}?
 ---@param cb fun(ok:boolean, res:any)?
 ---@return boolean started, string? err
 function M.audit(ledger, opts, cb)
@@ -796,7 +796,7 @@ function M.audit(ledger, opts, cb)
 
   -- Local-only static audit (0 LLM requests, synchronous, no job lock needed)
   if opts.local_only then
-    local all_paths = Ledger.list_files(ledger.ws.root)
+    local all_paths = ledger:list_files(opts.exclude_dirs)
     local scoped_paths = filter_paths_by_scope(all_paths, rel_scope)
     if #scoped_paths == 0 then
       ledger:_notice('warn', 'Ledger audit --local: no readable files found in scope' .. (rel_scope and (' "' .. rel_scope .. '"') or '') .. '.')
@@ -853,7 +853,7 @@ function M.audit(ledger, opts, cb)
   end
 
   ledger:_job('audit', function()
-    local all_paths = Ledger.list_files(ledger.ws.root)
+    local all_paths = ledger:list_files(opts.exclude_dirs)
     local scoped_paths = filter_paths_by_scope(all_paths, rel_scope)
     if #scoped_paths == 0 then
       ledger:_notice('warn', 'Ledger audit: no readable files found in scope' .. (rel_scope and (' "' .. rel_scope .. '"') or '') .. '.')
@@ -1168,7 +1168,7 @@ end
 
 --- Run a local, read-only Repository Check (0 LLM requests; works with or without git).
 ---@param ledger Coagent.Ledger
----@param opts {path:string?, save:boolean?}?
+---@param opts {path:string?, save:boolean?, exclude_dirs:string[]?}?
 ---@return table? report, string? err
 function M.check(ledger, opts)
   opts = opts or {}
@@ -1179,8 +1179,7 @@ function M.check(ledger, opts)
   if serr then
     return nil, serr
   end
-  local Ledger = ledger_mod()
-  local all_paths = Ledger.list_files(ledger.ws.root)
+  local all_paths = ledger:list_files(opts.exclude_dirs)
   local scoped_paths = filter_paths_by_scope(all_paths, rel_scope)
 
   local exists = ledger:exists()

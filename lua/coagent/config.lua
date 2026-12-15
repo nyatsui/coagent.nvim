@@ -840,6 +840,11 @@ local defaults = {
     init_max_bytes = 160 * 1024, -- core file text sent by /ledger init (quality first)
     max_file_bytes = 24 * 1024, -- per file
     tree_max_entries = 300, -- lines of the directory tree
+    -- Extra directory names, relative paths, or globs to exclude from ledger
+    -- scans (/ledger init, refresh, capture, audit, check), e.g.
+    -- { 'third_party', 'archive', 'src/legacy', 'old_*' }.
+    -- Per-project exclusions can also be managed with `/ledger exclude`.
+    exclude_dirs = {},
     -- Repository Intelligence: read-only /ledger audit, capabilities.md catalog,
     -- /ledger search, /ledger consolidate (plan-first), and local /ledger check.
     repo_intelligence = {
@@ -1119,6 +1124,9 @@ function M.setup(opts)
   end
   if opts and opts.terminal and opts.terminal.local_commands then
     M.options.terminal.local_commands = opts.terminal.local_commands
+  end
+  if opts and opts.ledger and opts.ledger.exclude_dirs then
+    M.options.ledger.exclude_dirs = opts.ledger.exclude_dirs
   end
   local target = (M.options.commands or {}).target
   if target ~= nil and target ~= 'terminal' and target ~= 'local' then

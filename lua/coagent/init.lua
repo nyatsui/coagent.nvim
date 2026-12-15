@@ -1780,8 +1780,8 @@ end
 -- Project ledger (/ledger)
 ------------------------------------------------------------------------------
 
-M.LEDGER_USAGE = '/ledger [init [--audit [path]] | audit [--local] [path] | search <query> | consolidate [path] | check [path] | refresh[!] | capture [chat|sessions|code|docs|all] [paths] | note <text> | decision <title> [-- reason [-- alternatives]] | finding <title> [-- evidence] | update | review | undo | log [decisions|findings|subtasks] | open <file> | bundle | info]'
-M.LEDGER_ARGS = { 'init', 'audit', 'search', 'consolidate', 'check', 'refresh', 'capture', 'note', 'decision', 'finding', 'update', 'review', 'undo', 'log', 'open', 'bundle', 'info' }
+M.LEDGER_USAGE = '/ledger [init [--audit [path]] | audit [--local] [--exclude <dirs>] [path] | exclude [add|rm|clear] [dirs...] | search <query> | consolidate [path] | check [--exclude <dirs>] [path] | refresh[!] | capture [chat|sessions|code|docs|all] [paths] | note <text> | decision <title> [-- reason [-- alternatives]] | finding <title> [-- evidence] | update | review | undo | log [decisions|findings|subtasks] | open <file> | bundle | info]'
+M.LEDGER_ARGS = { 'init', 'audit', 'exclude', 'search', 'consolidate', 'check', 'refresh', 'capture', 'note', 'decision', 'finding', 'update', 'review', 'undo', 'log', 'open', 'bundle', 'info' }
 
 --- Conversations for /ledger capture: this session, and the newest saved
 --- sessions of the project (ledger.capture_sessions of them).
@@ -1834,6 +1834,48 @@ local function ledger_cmd(arg)
   end
   arg = vim.trim(arg or '')
   local verb, rest = arg:match('^(%S+)%s*(.-)$')
+  local function parse_audit_check_args(text, allow_local)
+    local local_only = false
+    local excludes, path_tokens = {}, {}
+    local raw = {}
+    for tok in tostring(text or ''):gmatch('%S+') do
+      table.insert(raw, tok)
+    end
+    local function push_csv(s)
+      for part in tostring(s or ''):gmatch('[^,]+') do
+        local d = vim.trim(part)
+        if d ~= '' then
+          table.insert(excludes, d)
+        end
+      end
+    end
+    local i = 1
+    while i <= #raw do
+      local tok = raw[i]
+      if allow_local and tok == '--local' then
+        local_only = true
+        i = i + 1
+      elseif tok == '--exclude' or tok == '-x' then
+        if raw[i + 1] then
+          push_csv(raw[i + 1])
+          i = i + 2
+        else
+          i = i + 1
+        end
+      elseif vim.startswith(tok, '--exclude=') then
+        push_csv(tok:sub(#'--exclude=' + 1))
+        i = i + 1
+      else
+        table.insert(path_tokens, tok)
+        i = i + 1
+      end
+    end
+    return {
+      local_only = local_only,
+      exclude_dirs = #excludes > 0 and excludes or nil,
+      path = #path_tokens > 0 and table.concat(path_tokens, ' ') or nil,
+    }
+  end
   if arg == '' then
     local bufs = ui.open(l)
     notice('info', table.concat(l:info_lines(), '\n') .. '\nOther files: /ledger open overview|decisions|subtasks; /ledger log shows the recent entries.')
@@ -1860,25 +1902,75 @@ local function ledger_cmd(arg)
     end
     return ok
   elseif verb == 'audit' then
-    local local_only, audit_path = false, nil
-    if rest ~= '' then
-      local tokens = {}
-      for tok in rest:gmatch('%S+') do
-        if tok == '--local' then
-          local_only = true
-        else
-          table.insert(tokens, tok)
-        end
-      end
-      if #tokens > 0 then
-        audit_path = table.concat(tokens, ' ')
-      end
-    end
-    local ok, res_or_err = l:audit({ path = audit_path, local_only = local_only })
+    local parsed = parse_audit_check_args(rest, true)
+    local ok, res_or_err = l:audit(parsed)
     if not ok then
       notice('error', '/ledger audit: ' .. tostring(res_or_err))
     end
     return ok, res_or_err
+  elseif verb == 'exclude' then
+    local tokens = {}
+    for tok in rest:gmatch('%S+') do
+      table.insert(tokens, tok)
+    end
+    local sub = tokens[1]
+    local function collect_dirs(start_i)
+      local out = {}
+      for i = start_i, #tokens do
+        for part in tokens[i]:gmatch('[^,]+') do
+          local d = vim.trim(part)
+          if d ~= '' then
+            table.insert(out, d)
+          end
+        end
+      end
+      return out
+    end
+    if not sub or sub == 'list' then
+      local proj = l:project_exclude_dirs()
+      local global_cfg = type(l.config and l.config.exclude_dirs) == 'table' and l.config.exclude_dirs or {}
+      local venvs = Ledger.detect_venv_dirs(l.ws.root)
+      local lines = {
+        'Ledger excluded directories:',
+        '- Project (/ledger exclude add|rm|clear): ' .. (#proj > 0 and table.concat(proj, ', ') or '(none)'),
+        '- Global config (ledger.exclude_dirs): ' .. (#global_cfg > 0 and table.concat(global_cfg, ', ') or '(none)'),
+        '- Auto-detected venvs: ' .. (#venvs > 0 and table.concat(venvs, ', ') or '(none)'),
+        'Usage: /ledger exclude add <dir> [dir2 ...] | /ledger exclude rm <dir> | /ledger exclude clear',
+      }
+      notice('info', table.concat(lines, '\n'))
+      return true, { project = proj, global = global_cfg, venvs = venvs, effective = l:exclude_dirs() }
+    elseif sub == 'clear' then
+      local n = l:clear_exclude_dirs()
+      notice('info', string.format('Ledger exclude: cleared %d project exclusion(s).', n))
+      return true, {}
+    elseif sub == 'rm' or sub == 'remove' or sub == 'del' then
+      local dirs = collect_dirs(2)
+      if #dirs == 0 then
+        notice('error', 'Usage: /ledger exclude rm <dir> [dir2 ...]')
+        return false
+      end
+      local removed, cur = l:remove_exclude_dirs(dirs)
+      notice('info', string.format(
+        'Ledger exclude: removed %s. Project exclusions: %s',
+        #removed > 0 and table.concat(removed, ', ') or '(none matched)',
+        #cur > 0 and table.concat(cur, ', ') or '(none)'
+      ))
+      return true, cur
+    else
+      local start_i = sub == 'add' and 2 or 1
+      local dirs = collect_dirs(start_i)
+      if #dirs == 0 then
+        notice('error', 'Usage: /ledger exclude add <dir> [dir2 ...]')
+        return false
+      end
+      local added, cur = l:add_exclude_dirs(dirs)
+      notice('info', string.format(
+        'Ledger exclude: added %s. Project exclusions: %s',
+        #added > 0 and table.concat(added, ', ') or '(already excluded)',
+        #cur > 0 and table.concat(cur, ', ') or '(none)'
+      ))
+      return true, cur
+    end
   elseif verb == 'search' then
     local ri = require('coagent.agent.repo_intel')
     if not ri.enabled(l) then
@@ -1904,7 +1996,8 @@ local function ledger_cmd(arg)
     end
     return ok
   elseif verb == 'check' then
-    local report, err = l:check({ path = rest ~= '' and rest or nil })
+    local parsed = parse_audit_check_args(rest, false)
+    local report, err = l:check({ path = parsed.path, exclude_dirs = parsed.exclude_dirs })
     if not report then
       notice('error', '/ledger check: ' .. tostring(err))
       return false
