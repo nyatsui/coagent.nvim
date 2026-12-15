@@ -1888,6 +1888,9 @@ function M.format_for_prompt(analysis, max_bytes)
         break
       end
     end
+    if #analysis.hubs > 30 then
+      emit(string.format('- ... (+%d more hubs)', #analysis.hubs - 30))
+    end
   end
 
   if #analysis.clusters > 0 then
@@ -1916,18 +1919,24 @@ function M.format_for_prompt(analysis, max_bytes)
         break
       end
     end
+    if #analysis.clusters > 25 then
+      emit(string.format('- ... (+%d more clusters)', #analysis.clusters - 25))
+    end
   end
 
   if #analysis.duplicate_symbols > 0 then
     emit('')
-    emit('Duplicate symbol definitions across files (verify semantics before consolidating):')
+    emit('Duplicate symbol definitions across files (sorted by occurrence count; verify semantics before consolidating):')
     for i = 1, math.min(#analysis.duplicate_symbols, 20) do
       local d = analysis.duplicate_symbols[i]
       local locs = vim.list_slice(d.files, 1, 6)
       local extra = #d.files > 6 and (' (+' .. (#d.files - 6) .. ' more)') or ''
-      if not emit(string.format('- `%s`: %s%s', d.symbol, table.concat(locs, ', '), extra)) then
+      if not emit(string.format('- `%s` (%d files): %s%s', d.symbol, #d.files, table.concat(locs, ', '), extra)) then
         break
       end
+    end
+    if #analysis.duplicate_symbols > 20 then
+      emit(string.format('- ... (+%d more duplicate symbols)', #analysis.duplicate_symbols - 20))
     end
   end
 
@@ -1975,44 +1984,36 @@ function M.format_local_audit_sections(analysis, scope_label)
     #analysis.clusters
   ))
   if #analysis.hubs > 0 then
-    table.insert(existing, '- **Shared modules / dependency hubs**:')
-    for i = 1, math.min(#analysis.hubs, 25) do
-      local h = analysis.hubs[i]
-      local syms = #h.symbols > 0 and (' (`' .. table.concat(vim.list_slice(h.symbols, 1, 5), '`, `') .. '`)') or ''
+    table.insert(existing, string.format('- **Shared modules / dependency hubs** (%d, sorted by dependent count):', #analysis.hubs))
+    for _, h in ipairs(analysis.hubs) do
+      local syms = #h.symbols > 0 and (' (`' .. table.concat(h.symbols, '`, `') .. '`)') or ''
       local sum = h.summary and (' — ' .. h.summary) or ''
       table.insert(existing, string.format('  * `%s` (imported by %d)%s%s', h.path, h.in_degree, syms, sum))
     end
   end
   if #analysis.standalone > 0 then
-    table.insert(existing, '- **Standalone / runnable scripts** (not imported by other local files):')
-    for i = 1, math.min(#analysis.standalone, 40) do
-      local s = analysis.standalone[i]
+    table.insert(existing, string.format('- **Standalone / runnable scripts** (%d, entrypoints & newest first):', #analysis.standalone))
+    for _, s in ipairs(analysis.standalone) do
       local cl = analysis.cluster_by_path[s.path]
       local cl_tag = cl and string.format(' [cluster #%d%s]', cl.id, cl.is_representative and ', rep' or '') or ''
-      local deps = #s.deps > 0 and (' -> uses ' .. table.concat(vim.list_slice(s.deps, 1, 3), ', ')) or ' (isolated)'
-      local flags = #s.cli_flags > 0 and (' | flags: `' .. table.concat(vim.list_slice(s.cli_flags, 1, 4), ' ') .. '`') or ''
+      local deps = #s.deps > 0 and (' -> uses ' .. table.concat(s.deps, ', ')) or ' (isolated)'
+      local flags = #s.cli_flags > 0 and (' | flags: `' .. table.concat(s.cli_flags, ' ') .. '`') or ''
       local sum = s.summary and (' — ' .. s.summary) or ''
       table.insert(existing, string.format('  * `%s` (%dL%s)%s%s%s', s.path, s.lines, cl_tag, deps, flags, sum))
-    end
-    if #analysis.standalone > 40 then
-      table.insert(existing, string.format('  * ... and %d more standalone file(s)', #analysis.standalone - 40))
     end
   end
 
   local duplication = {}
   if #analysis.clusters > 0 then
-    table.insert(duplication, '- **Similar-script clusters** (normalized AST/token similarity):')
+    table.insert(duplication, string.format('- **Similar-script clusters** (%d, sorted by cluster size & similarity):', #analysis.clusters))
     for _, cl in ipairs(analysis.clusters) do
-      local shown = vim.list_slice(cl.files, 1, 10)
-      local extra = #cl.files > 10 and (' (+' .. (#cl.files - 10) .. ' more)') or ''
       local line = string.format(
-        '  * **Cluster #%d** (%d files, ~%d%% similar, representative: `%s`): `%s`%s',
+        '  * **Cluster #%d** (%d files, ~%d%% similar, representative: `%s`): `%s`',
         cl.id,
         #cl.files,
         math.floor(cl.avg_similarity * 100 + 0.5),
         cl.representative,
-        table.concat(shown, '`, `'),
-        extra
+        table.concat(cl.files, '`, `')
       )
       if #cl.shared_symbols > 0 then
         line = line .. ' — shared defs: `' .. table.concat(cl.shared_symbols, '`, `') .. '`'
@@ -2021,10 +2022,9 @@ function M.format_local_audit_sections(analysis, scope_label)
     end
   end
   if #analysis.duplicate_symbols > 0 then
-    table.insert(duplication, '- **Same symbol defined in multiple files** (verify semantics before consolidating):')
-    for i = 1, math.min(#analysis.duplicate_symbols, 20) do
-      local d = analysis.duplicate_symbols[i]
-      table.insert(duplication, string.format('  * `%s`: `%s`', d.symbol, table.concat(vim.list_slice(d.files, 1, 6), '`, `')))
+    table.insert(duplication, string.format('- **Same symbol defined in multiple files** (%d, sorted by occurrence count; verify semantics before consolidating):', #analysis.duplicate_symbols))
+    for _, d in ipairs(analysis.duplicate_symbols) do
+      table.insert(duplication, string.format('  * `%s` (%d files): `%s`', d.symbol, #d.files, table.concat(d.files, '`, `')))
     end
   end
   if #duplication == 0 then
@@ -2037,12 +2037,8 @@ function M.format_local_audit_sections(analysis, scope_label)
       '- **%d isolated script(s)** neither import any local module nor are imported by any other file (check whether they reimplement shared logic or are one-off probes):',
       #analysis.isolated
     ))
-    for i = 1, math.min(#analysis.isolated, 15) do
-      local iso = analysis.isolated[i]
+    for _, iso in ipairs(analysis.isolated) do
       table.insert(consistency, string.format('  * `%s` (%dL)', iso.path, iso.lines))
-    end
-    if #analysis.isolated > 15 then
-      table.insert(consistency, string.format('  * ... and %d more isolated file(s)', #analysis.isolated - 15))
     end
   else
     table.insert(consistency, '- All non-test modules participate in the local dependency graph.')

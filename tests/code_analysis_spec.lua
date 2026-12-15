@@ -460,4 +460,39 @@ describe('static code analysis and ledger audit integration', function()
     assert.is_truthy(res.analysis.by_path['untracked_script.py'], 'untracked script must be audited')
     assert.are.equal(8, res.files)
   end)
+
+  it('writes uncapped local audit entries sorted by impact and clips per section for /ledger consolidate', function()
+    -- Create 2 files sharing 25 duplicate symbol names (> old 20-item cap)
+    local fn_lines = {}
+    for i = 1, 25 do
+      table.insert(fn_lines, string.format('def shared_func_%02d(x):\n    return x + %d\n', i, i))
+    end
+    local body = table.concat(fn_lines, '\n')
+    local c = setup({}, {
+      files = {
+        ['mod_a.py'] = body,
+        ['mod_b.py'] = body,
+      },
+      git = false,
+    })
+
+    local ok, res = agent.ledger('audit --local')
+    assert.is_true(ok)
+    assert.are.equal(25, #res.analysis.duplicate_symbols)
+    local audit_md = c.ledger:read('audit')
+    for i = 1, 25 do
+      assert.is_truthy(audit_md:find(string.format('shared_func_%02d', i), 1, true), 'missing duplicate symbol #' .. i)
+    end
+
+    -- Even when Existing functionality is huge (>16k chars), consolidate_prompt clips per section
+    -- so Duplication and reusability still reaches the LLM and includes the on-demand read hint.
+    c.ledger:update_sections('audit', {
+      ['Existing functionality'] = string.rep('- `script_long_entry.py` description line\n', 450),
+      ['Duplication and reusability'] = '- **Cluster #1**: `mod_a.py`, `mod_b.py`',
+    })
+    local prompt = RepoIntel.consolidate_prompt(c.ledger)
+    assert.is_truthy(prompt:find('## Duplication and reusability', 1, true))
+    assert.is_truthy(prompt:find('Cluster #1', 1, true))
+    assert.is_truthy(prompt:find('ledger(action="read", file="audit")', 1, true))
+  end)
 end)

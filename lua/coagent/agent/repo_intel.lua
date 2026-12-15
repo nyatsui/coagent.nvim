@@ -1048,7 +1048,35 @@ function M.consolidate_prompt(ledger, opts)
     '- Verify equivalence before and after refactoring using tests or explicit checks.',
   }
   if has_audit then
-    table.insert(parts, '\n<ledger_audit>\n' .. util.clip(Ledger.strip_comments(ledger:read('audit')), 16000) .. '\n</ledger_audit>')
+    -- Clip per section so a large uncapped `audit --local` report still shows
+    -- the highest-priority entries of every section (hubs, clusters, duplicate
+    -- symbols, consistency, recommendations) within the prompt budget, while
+    -- letting the agent read the full `audit.md` on demand if needed.
+    local section_caps = {
+      ['Scope'] = 1000,
+      ['Existing functionality'] = 5000,
+      ['Duplication and reusability'] = 6000,
+      ['Consistency'] = 2500,
+      ['Recommendations'] = 2000,
+    }
+    local sec_blocks, any_clipped = {}, false
+    for _, sec in ipairs(audit_doc.sections) do
+      local body = Ledger.strip_comments(sec.body or '')
+      if not Ledger.is_placeholder(body) then
+        local cap = section_caps[sec.name] or 3000
+        if #body > cap then
+          any_clipped = true
+          body = util.clip(body, cap)
+        end
+        table.insert(sec_blocks, '## ' .. sec.name .. '\n' .. body)
+      end
+    end
+    local audit_excerpt = #sec_blocks > 0 and table.concat(sec_blocks, '\n\n')
+      or util.clip(Ledger.strip_comments(ledger:read('audit')), 16000)
+    table.insert(parts, '\n<ledger_audit>\n' .. audit_excerpt .. '\n</ledger_audit>')
+    if any_clipped then
+      table.insert(parts, 'Note: `<ledger_audit>` above was clipped per section to the highest-impact entries (sorted by dependent count / cluster size / occurrence count). Call `ledger(action="read", file="audit")` or `ledger(action="search", query="...")` if you need to inspect the remaining entries.')
+    end
   else
     table.insert(parts, '\nNote: `audit.md` is currently empty. Inspect the target scope first (read-only) to identify concrete duplication and consistency issues before proposing consolidation changes.')
   end
