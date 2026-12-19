@@ -28,6 +28,7 @@ local M = {}
 ---@field usage_totals Coagent.UsageAcc? requests/tokens over the session's lifetime
 ---@field checkpoints Coagent.Checkpoint[] one per user prompt (/rewind)
 ---@field plan table? plan phase: {phase='planning'|'ready', start, item, reviewed, advice}
+---@field director_pending table? Prompt Director review-mode pending execution state
 ---@field skills_disabled table<string,true> skills disabled for this session (/skills)
 ---@field todo table? the agent's step list {cp = checkpoint id of its prompt, items = {{text, status, note?}}, nudges}
 ---@field ledger_pass table? the automatic ledger pass: {item = timeline index it read up to, tasks = finished tasks since}
@@ -104,6 +105,7 @@ function Session:checkpoint(text)
     items = #self.items,
     changes = self.changes:mark(),
     plan = self.plan and vim.deepcopy(self.plan) or nil,
+    director_pending = self.director_pending and vim.deepcopy(self.director_pending) or nil,
     created_at = os.time(),
   }
   table.insert(self.checkpoints, cp)
@@ -145,6 +147,11 @@ function Session:truncate(cp)
   local item = self.plan and self.plan.item and self:get_item(self.plan.item)
   if item and self.plan.phase == 'ready' then
     item.status = 'ready'
+  end
+  self.director_pending = cp.director_pending and vim.deepcopy(cp.director_pending) or nil
+  local ditem = self.director_pending and self.director_pending.item and self:get_item(self.director_pending.item)
+  if ditem then
+    ditem.status = 'review'
   end
 end
 
@@ -204,6 +211,10 @@ function Session:repair(note)
     if item.type == 'plan' and item.status == 'reviewing' then
       item.status = 'interrupted'
     end
+    if item.type == 'director' and item.status == 'running' then
+      item.streaming = false
+      item.status = 'interrupted'
+    end
   end
   return repaired
 end
@@ -237,6 +248,9 @@ function Session:serialize(opts)
       c.content = opts.save_tool_output == false and '[tool output not saved]' or clean(c.content, 32 * 1024)
     else
       c.content = clean(c.content)
+      if c.director_guidance then
+        c.director_guidance = clean(c.director_guidance)
+      end
     end
     table.insert(messages, c)
   end
@@ -279,6 +293,11 @@ function Session:serialize(opts)
     budget_offset = self.budget_offset,
     rewind_note = self.rewind_note,
     plan = self.plan and vim.tbl_extend('force', self.plan, { advice = clean(self.plan.advice) }) or nil,
+    director_pending = self.director_pending and vim.tbl_extend('force', vim.deepcopy(self.director_pending), {
+      text = clean(self.director_pending.text),
+      clean = clean(self.director_pending.clean),
+      content = clean(self.director_pending.content),
+    }) or nil,
     waiting = self.waiting and vim.tbl_extend('force', self.waiting, {
       results = vim.tbl_map(function(r)
         return { call_id = r.call_id, content = clean(r.content, 32 * 1024) }
@@ -334,6 +353,7 @@ function M.deserialize(data)
   s.checkpoints = data.checkpoints or {}
   s.rewind_note = data.rewind_note
   s.plan = data.plan
+  s.director_pending = data.director_pending
   s.waiting = data.waiting
   s.judge_log = data.judge_log
   s.todo = data.todo

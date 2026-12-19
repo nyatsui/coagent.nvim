@@ -378,6 +378,9 @@ function actions.approve(action, ask_reason)
   local c = M.controller()
   local p = c:pending()
   if not p then
+    if c:director_pending() and not c:busy() then
+      return M.director((action == 'approve' or action == 'approve_always') and 'approve' or 'discard')
+    end
     if c:plan_phase() == 'ready' and not c:busy() then
       -- approve / deny keys act on the plan waiting for approval
       return M.plan((action == 'approve' or action == 'approve_always') and 'approve' or 'discard')
@@ -419,6 +422,9 @@ end
 --- focus the input to type it there).
 function actions.plan_revise()
   local c = M.controller()
+  if c:director_pending() and not c:busy() then
+    return M.director('edit')
+  end
   if c:plan_phase() ~= 'ready' or c:busy() then
     notify('no plan is waiting for approval')
     return
@@ -1043,6 +1049,159 @@ function M.supervise(arg, opts)
   return true
 end
 
+--- One line describing the effective Prompt Director state.
+---@param c Coagent.Controller
+---@return string
+function M._director_text(c)
+  local r = c:roles()
+  local pd = r.prompt_director or {}
+  local PromptDirector = require('coagent.agent.prompt_director')
+  local why = PromptDirector.problem(r)
+  if not pd.enabled then
+    return string.format(
+      'Prompt Director: off (mode: %s, model: %s). /director on, /director review, or /director <task> enables it.',
+      tostring(pd.mode or 'auto'),
+      tostring(pd.model or '?')
+    )
+  end
+  if why then
+    return string.format('Prompt Director: on, NOT RUNNING: %s.', why)
+  end
+  return string.format(
+    'Prompt Director: on (%s, mode: %s, effort: %s, max_tool_calls: %d, on_error: %s).',
+    tostring(pd.model or '?'),
+    tostring(pd.mode or 'auto'),
+    tostring(pd.effort or 'off'),
+    tonumber(pd.max_tool_calls) or 5,
+    tostring(pd.on_error or 'passthrough')
+  )
+end
+
+--- `/director [on|off|auto|review|default|approve|edit [text]|skip|discard|<task>]`:
+--- control Prompt Director for this session, act on a pending review, or run
+--- one task with Prompt Director enabled.
+---@param arg string?
+---@param opts {range:integer[]?, open:boolean?}?
+---@return boolean ok
+function M.director(arg, opts)
+  opts = opts or {}
+  local c = M.controller()
+  local trimmed = vim.trim(arg or '')
+  if trimmed == 'on' or trimmed == 'off' or trimmed == 'default' then
+    local ok, err = c:set_director(trimmed == 'default' and { reset = true } or { enabled = trimmed == 'on' })
+    if not ok then
+      c:notice('error', '/director: ' .. tostring(err))
+      return false
+    end
+    c:notice('info', M._director_text(c))
+    return true
+  end
+  if trimmed == 'auto' or trimmed == 'review' then
+    local ok, err = c:set_director({ mode = trimmed })
+    if not ok then
+      c:notice('error', '/director: ' .. tostring(err))
+      return false
+    end
+    c:notice('info', M._director_text(c))
+    return true
+  end
+  if trimmed == 'approve' then
+    local ok, err = c:director_approve()
+    if not ok then
+      c:notice('warn', '/director approve: ' .. tostring(err))
+    end
+    return ok
+  end
+  if trimmed == 'skip' then
+    local ok, err = c:director_skip()
+    if not ok then
+      c:notice('warn', '/director skip: ' .. tostring(err))
+    end
+    return ok
+  end
+  if trimmed == 'discard' then
+    local ok, err = c:director_discard()
+    if not ok then
+      c:notice('warn', '/director discard: ' .. tostring(err))
+    end
+    return ok
+  end
+  if trimmed == 'edit' or trimmed:match('^edit%s+') then
+    local body = vim.trim(trimmed:gsub('^edit%s*', '', 1))
+    local pending = c:director_pending()
+    if not pending then
+      c:notice('warn', '/director edit: no Prompt Director review is waiting')
+      return false
+    end
+    if body ~= '' then
+      local ok, err = c:director_edit(body)
+      if not ok then
+        c:notice('warn', '/director edit: ' .. tostring(err))
+      end
+      return ok
+    end
+    local TaskSpec = require('coagent.agent.task_spec')
+    vim.ui.input({
+      prompt = 'Edit Prompt Director guidance: ',
+      default = TaskSpec.to_editable_text(pending.spec),
+    }, function(text)
+      if text == nil then
+        return
+      end
+      local ok, err = c:director_edit(text)
+      if not ok then
+        notify(err, vim.log.levels.WARN)
+      end
+    end)
+    return true
+  end
+  if trimmed ~= '' then
+    if opts.open then
+      track_editor()
+      capture_selection(opts.range)
+      M.view():open()
+    end
+    c.source = source()
+    local sel = state.selection
+    state.selection = nil
+    local text = trimmed
+    if sel and opts.range and not text:find('#selection', 1, true) then
+      text = text .. ' #selection'
+    end
+    local ok, err = c:submit(text, { director = true, source = c.source, selection = sel, input = '/director ' .. trimmed })
+    if not ok then
+      c:notice('warn', '/director: ' .. tostring(err))
+    end
+    return ok
+  end
+  local pd = c:roles().prompt_director or {}
+  local cur = (pd.enabled and 'on' or 'off') .. ', ' .. tostring(pd.mode or 'auto')
+  local choices = c:director_pending() and { 'approve', 'edit', 'skip', 'discard', 'on', 'off', 'auto', 'review', 'default' }
+    or { 'on', 'off', 'auto', 'review', 'default' }
+  vim.ui.select(choices, {
+    prompt = 'Prompt Director (current: ' .. cur .. ')',
+    format_item = function(choice)
+      local desc = ({
+        approve = 'approve pending Prompt Director guidance and execute',
+        edit = 'edit pending Prompt Director guidance before executing',
+        skip = 'skip Prompt Director guidance and execute original prompt',
+        discard = 'discard pending Prompt Director review',
+        on = 'enable Prompt Director for this session',
+        off = 'disable Prompt Director for this session',
+        auto = 'inject generated Task Spec automatically before execution',
+        review = 'pause for approve / edit / skip before execution',
+        default = 'back to the config',
+      })[choice]
+      return string.format('%-8s %s', choice, desc or '')
+    end,
+  }, function(choice)
+    if choice then
+      M.director(choice)
+    end
+  end)
+  return true
+end
+
 --- `/finalcheck [name|default] [task]`: how a result is checked before a task
 --- finishes. With a task: for that task only. No argument: show / pick.
 ---@param arg string?
@@ -1221,7 +1380,7 @@ function M.code_review(arg)
       c:notice('error', '/review fix: ' .. err)
       return false
     end
-    local ok, serr = c:submit(prompt, { input = '/review fix' .. (fix ~= '' and (' ' .. fix) or ''), skip_plan = true })
+    local ok, serr = c:submit(prompt, { input = '/review fix' .. (fix ~= '' and (' ' .. fix) or ''), skip_plan = true, skip_director = true })
     if not ok then
       c:notice('error', '/review fix: ' .. tostring(serr))
     end
@@ -1634,7 +1793,7 @@ local function exp_watch(c, ref)
     .. 'Call wait_process with id "%s" and decide at every checkpoint whether it continues or stops, following the rules for '
     .. 'experiment runs (stop_process with a reason when it should stop). Do not start other runs or change files. '
     .. 'When it exits or you stop it, report the result in a few lines.', p.exp_id, p.id, util.ellipsize(p.command, 300), p.id)
-  local ok, err = c:submit(text, { source = c.source, skip_plan = true, input = '/exp watch ' .. vim.trim(ref) })
+  local ok, err = c:submit(text, { source = c.source, skip_plan = true, skip_director = true, input = '/exp watch ' .. vim.trim(ref) })
   if not ok then
     p.watched = nil
     c:notice('warn', '/exp watch: ' .. tostring(err))
@@ -2295,7 +2454,7 @@ function M.receive(arg, opts)
     local auto = Delegate.auto_followup(list, mode)
     if auto and Delegate.import_ok(info) then
       c:notice('info', string.format('Starting the follow-up of subtask #%d (delegate.auto_followup = %s): %s', sub.id, tostring(mode), auto.label))
-      local ok, ferr = c:submit(auto.prompt, { input = auto.prompt })
+      local ok, ferr = c:submit(auto.prompt, { input = auto.prompt, skip_director = true })
       if ok then
         return
       end
@@ -2305,7 +2464,7 @@ function M.receive(arg, opts)
       return opts.followup(list)
     end
     ui.followups(list, function(choice)
-      local ok, ferr = c:submit(choice.prompt, { input = choice.prompt })
+      local ok, ferr = c:submit(choice.prompt, { input = choice.prompt, skip_director = true })
       if not ok then
         c:notice('warn', 'Follow-up not started: ' .. tostring(ferr))
       end
@@ -2436,7 +2595,15 @@ function M._apply_carry(n, keep)
     end)
     for _, k in ipairs(keys) do
       local v = keep.roles[k]
-      if type(v) ~= 'table' and v ~= croles[k] and not (k == 'preset' and v == 'single' and croles.preset == nil) then
+      if k == 'prompt_director' and type(v) == 'table' then
+        local cpd = type(croles.prompt_director) == 'table' and croles.prompt_director or {}
+        if v.enabled ~= nil and v.enabled ~= (cpd.enabled == true) then
+          table.insert(kept, 'director ' .. (v.enabled and 'on' or 'off'))
+        end
+        if v.mode ~= nil and v.mode ~= (cpd.mode or 'auto') then
+          table.insert(kept, 'director mode ' .. tostring(v.mode))
+        end
+      elseif type(v) ~= 'table' and v ~= croles[k] and not (k == 'preset' and v == 'single' and croles.preset == nil) then
         table.insert(kept, (ROLE_LABELS[k] or k:gsub('_', ' ')) .. ' ' .. tostring(v))
       end
     end
@@ -2748,9 +2915,9 @@ function M.select_model(role)
   local c = M.controller()
   local roles = c:roles()
   local function current_of(r)
-    return ({ builder = roles.builder_model, explorer = roles.explorer_model, advisor = roles.advisor_model, lead = roles.lead_model, worker_strong = roles.worker_strong_model, strong = roles.strong_model, gate = roles.gate_model, critic = roles.critic_model, supervisor = roles.supervisor_model })[r]
+    return ({ builder = roles.builder_model, explorer = roles.explorer_model, advisor = roles.advisor_model, lead = roles.lead_model, worker_strong = roles.worker_strong_model, strong = roles.strong_model, gate = roles.gate_model, critic = roles.critic_model, supervisor = roles.supervisor_model, director = roles.prompt_director and roles.prompt_director.model or nil })[r]
   end
-  if not role and (roles.preset ~= 'single' or roles.final_check ~= 'off' or roles.supervisor) then
+  if not role and (roles.preset ~= 'single' or roles.final_check ~= 'off' or roles.supervisor or (roles.prompt_director and roles.prompt_director.enabled)) then
     local choices = { 'builder' }
     if roles.lead_wanted then
       table.insert(choices, 1, 'lead')
@@ -2769,6 +2936,9 @@ function M.select_model(role)
     end
     if roles.supervisor then
       table.insert(choices, 'supervisor')
+    end
+    if roles.prompt_director and roles.prompt_director.enabled then
+      table.insert(choices, 'director')
     end
     vim.ui.select(choices, {
       prompt = 'Model for which role?',
@@ -2810,6 +2980,8 @@ function M.select_model(role)
         end
         if role == 'builder' then
           c:set_model(m.id)
+        elseif role == 'director' then
+          c:set_roles(roles.preset, { prompt_director_model = m.id })
         else
           c:set_roles(roles.preset, { [role .. '_model'] = m.id })
         end
@@ -3749,7 +3921,7 @@ function M.usage(arg)
       table.insert(lines, '')
       table.insert(lines, '  Requests by role (this session)')
       -- known roles in this order, then any other (summary, skills, ...)
-      local order = { 'builder', 'worker', 'explorer', 'advisor', 'gate', 'critic', 'supervisor', 'review_gate', 'judge', 'judge_review', 'progress', 'keepalive', 'ledger' }
+      local order = { 'director', 'builder', 'worker', 'explorer', 'advisor', 'gate', 'critic', 'supervisor', 'review_gate', 'judge', 'judge_review', 'progress', 'keepalive', 'ledger' }
       local listed = {}
       for _, r in ipairs(order) do
         listed[r] = true

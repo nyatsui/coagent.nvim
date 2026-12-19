@@ -120,6 +120,21 @@ local defaults = {
       max_brief_bytes = 24000,
       judge_timeout_ms = 25000,
     },
+    -- Prompt Director (`/director [on|off|auto|review|default|<task>]`, `:CoagentDirector`):
+    -- pre-execution role that clarifies WHAT should be achieved and gathers
+    -- concise context (conversation, Project Ledger, Capability Catalog, Skills)
+    -- with bounded read-only tools into a structured Task Spec (v1) before Lead
+    -- or Builder starts. Independent of role presets; disabled by default.
+    prompt_director = {
+      enabled = false,
+      model = nil, -- nil = strong_model -> lead_model -> advisor_model -> critic_model -> builder_model
+      effort = 'medium',
+      mode = 'auto', -- 'auto' (inject guidance & run) | 'review' (approve / edit / skip before running)
+      max_tool_calls = 5,
+      max_context_bytes = 16000,
+      max_output_tokens = 2000,
+      on_error = 'passthrough', -- 'passthrough' (fallback to original prompt) | 'stop'
+    },
     -- Per-role reasoning effort (nil = use `reasoning_effort`; 'off' = never send).
     builder_effort = nil,
     explorer_effort = nil,
@@ -1113,6 +1128,16 @@ function M.setup(opts)
   if not require('coagent.agent.review_gate').valid_mode(rgm) then
     vim.notify(string.format("[coagent] roles.review_gate.mode = %q is not 'auto' | 'edits_only' | 'always'; 'auto' is used", tostring(rgm)), vim.log.levels.WARN)
   end
+  local pd = (M.options.roles or {}).prompt_director
+  if type(pd) == 'table' then
+    local PD = require('coagent.agent.prompt_director')
+    if pd.mode ~= nil and not PD.valid_mode(pd.mode) then
+      vim.notify(string.format("[coagent] roles.prompt_director.mode = %q is not 'auto' | 'review'; 'auto' is used", tostring(pd.mode)), vim.log.levels.WARN)
+    end
+    if pd.on_error ~= nil and not PD.valid_on_error(pd.on_error) then
+      vim.notify(string.format("[coagent] roles.prompt_director.on_error = %q is not 'passthrough' | 'stop'; 'passthrough' is used", tostring(pd.on_error)), vim.log.levels.WARN)
+    end
+  end
   if opts and opts.auto and opts.auto.protected_globs then
     M.options.auto.protected_globs = opts.auto.protected_globs
   end
@@ -1154,6 +1179,9 @@ function M.setup(opts)
   check('reasoning_effort', M.options.reasoning_effort)
   for _, role in ipairs(Roles.ROLES) do
     check('roles.' .. role .. '_effort', (M.options.roles or {})[role .. '_effort'])
+  end
+  if type(pd) == 'table' and pd.effort ~= nil then
+    check('roles.prompt_director.effort', pd.effort)
   end
   -- /config set, /update-config: saved settings on top of opts
   local Settings = require('coagent.agent.settings')

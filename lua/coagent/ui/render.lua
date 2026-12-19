@@ -371,11 +371,107 @@ local function plan(b, item, o)
   end
 end
 
+local DIRECTOR_STATUS = {
+  running = { 'preparing task spec', 'CoagentRunning' },
+  applied = { 'applied', 'CoagentOk' },
+  passthrough = { 'passthrough', 'CoagentDim' },
+  review = { 'awaiting review', 'CoagentApproval' },
+  clarify = { 'clarification needed', 'CoagentApproval' },
+  approved = { 'approved', 'CoagentOk' },
+  edited = { 'edited & approved', 'CoagentOk' },
+  skipped = { 'skipped (original prompt)', 'CoagentDim' },
+  discarded = { 'discarded', 'CoagentDim' },
+  fallback = { 'fallback to original', 'CoagentWarn' },
+  failed = { 'failed', 'CoagentError' },
+  cancelled = { 'cancelled', 'CoagentDim' },
+  interrupted = { 'interrupted', 'CoagentWarn' },
+}
+
+--- Collapsible Prompt Director timeline item (distinct from user input).
+local function director(b, item, o)
+  local i = o.icons
+  local st = DIRECTOR_STATUS[item.status] or DIRECTOR_STATUS.applied
+  local label = (i.advisor or '#') .. ' Prompt Director'
+  local meta = { st[1] }
+  if item.intent and item.intent ~= '' then
+    table.insert(meta, item.intent)
+  end
+  if item.model and item.model ~= '' then
+    table.insert(meta, tostring(item.model))
+  end
+  local head = label .. ' ' .. i.dot .. ' ' .. table.concat(meta, ' ' .. i.dot .. ' ')
+  local expanded = item.expanded == true or ((item.status == 'review' or item.status == 'clarify') and item.expanded ~= false)
+  if not expanded and item.summary and item.summary ~= '' then
+    head = head .. '  ' .. item.summary
+  end
+  local r = b.line(head)
+  b.hl(r, 0, #label, 'CoagentSummary')
+  b.hl(r, #label, -1, st[2])
+  if item.streaming or item.status == 'running' then
+    b.icon_row = r
+  end
+  local has_details = (item.text and item.text ~= '') or (item.children and #item.children > 0) or (item.error and item.error ~= '')
+  if has_details then
+    b.virt_eol(r, expanded and i.expanded or i.collapsed, 'CoagentDim')
+  end
+
+  if item.children and #item.children > 0 and (expanded or item.streaming or item.status == 'running') then
+    for _, ch in ipairs(item.children) do
+      local cst = STATUS[ch.status] or STATUS.pending
+      local line = '    ' .. i[cst[1]] .. ' ' .. tostring(ch.title) .. (ch.summary and ('  ' .. ch.summary) or '')
+      local cr = b.line(line)
+      b.hl(cr, 4, 4 + #i[cst[1]], cst[2])
+      b.hl(cr, 4 + #i[cst[1]], -1, 'CoagentDim')
+    end
+  end
+
+  if item.streaming or item.status == 'running' then
+    b.line('  ' .. i.ellipsis .. ' analyzing request & context', 'CoagentDim')
+  elseif expanded then
+    if item.error and item.error ~= '' then
+      b.line('  ' .. i.warn .. ' ' .. item.error, item.status == 'failed' and 'CoagentError' or 'CoagentWarn')
+    end
+    local text = item.text or ''
+    if text ~= '' then
+      if o.markdown == 'rich' then
+        local md = require('coagent.ui.markdown').render(text, { width = o.width, icons = o.icons_mode, table_row_separator = o.table_row_separator })
+        local base_row = #b.lines
+        for _, l in ipairs(md.lines) do
+          b.line('  ' .. l)
+        end
+        for _, h in ipairs(md.hls) do
+          b.hl(base_row + h[1], h[2] + 2, h[3] == -1 and -1 or (h[3] + 2), h[4])
+        end
+      else
+        for _, l in ipairs(vim.split(text, '\n', { plain = true })) do
+          b.line('  ' .. l, item.status == 'passthrough' and 'CoagentDim' or nil)
+        end
+      end
+    end
+  end
+
+  if item.status == 'review' then
+    local k = o.keys or {}
+    local parts = {
+      (key(k, 'approve') or 'a') .. ' approve',
+      (key(k, 'plan_revise') or 'gi') .. ' edit',
+      '/director skip (original)',
+      (key(k, 'deny') or 'd') .. ' discard',
+    }
+    local rr = b.line('  ' .. i.running .. ' ' .. table.concat(parts, ' ' .. i.dot .. ' '))
+    b.hl(rr, 0, -1, 'CoagentApproval')
+  end
+end
+
 local function summary(b, item, o)
   local i = o.icons
   local title, group, icon
   if item.plan then
     title, group, icon = 'Plan ready', 'CoagentApproval', i.plan or i.task
+  elseif item.director_review then
+    title, group, icon = 'Director review ready', 'CoagentApproval', i.advisor or i.task
+  elseif item.director_clarify then
+    title, group, icon = 'Director needs clarification', 'CoagentApproval', i.advisor or i.task
   elseif item.state == 'COMPLETED' then
     title, group, icon = 'Task completed', 'CoagentOk', i.task
   elseif item.state == 'CANCELLED' then
@@ -413,6 +509,9 @@ local function summary(b, item, o)
   end
   if item.supervisor then
     b.line('  Supervisor: ' .. item.supervisor, 'CoagentDim')
+  end
+  if item.director then
+    b.line('  Director: ' .. item.director, 'CoagentDim')
   end
   if item.supervision and #item.supervision > 0 then
     -- every advisor checkpoint of the task and its result
@@ -558,6 +657,8 @@ function M.item(item, o)
     end
   elseif item.type == 'plan' then
     plan(b, item, o)
+  elseif item.type == 'director' then
+    director(b, item, o)
   elseif item.type == 'summary' then
     summary(b, item, o)
   end

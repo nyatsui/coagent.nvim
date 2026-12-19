@@ -43,6 +43,7 @@ WHEN TO CONTINUE:
   - The agent fixed a narrow local detail without checking whether the larger objective in the session request / project ledger is satisfied.
 - Make the CONTINUE instruction specific, actionable, and concise (at most 6 short lines). Do not nitpick style or invent scope the user did not ask for.
 - Precedence: when the latest user request overrides or moves past an earlier phase-specific constraint in earlier session messages or the project ledger (e.g., earlier "do not retrain during evaluation" vs current "train on new inputs"), treat the latest user request as authoritative.
+- Prompt Director Task Spec: when a Task Spec from Prompt Director is included, treat it as auxiliary reference alongside the original user request. NEVER issue CONTINUE solely to satisfy extra criteria added by Prompt Director that the user did not ask for; the user's original request always takes precedence.
 
 If read-only tools are offered, you may use a few calls to verify files, diffs, or experiment outputs instead of guessing.
 
@@ -268,6 +269,13 @@ local function build_brief(ctrl, answer, opts, round, max_rounds)
     table.insert(parts, string.format('Supervisor checkpoint (round %d of at most %d).', round, max_rounds))
     local overall_req = util.clip(Judge.user_request(ctrl, 4000), 4000)
     table.insert(parts, 'Overall session request:\n' .. overall_req)
+    if t.director_spec then
+      local TaskSpec = require('coagent.agent.task_spec')
+      local spec_text = TaskSpec.format_for_supervisor(t.director_spec, 2400)
+      if spec_text then
+        table.insert(parts, 'Prompt Director Task Spec (auxiliary reference; original user request above takes precedence):\n' .. spec_text)
+      end
+    end
     local goal_ctx = FinalCheck.ledger_goal_context(ctrl, 4000, overall_req)
     if goal_ctx then
       table.insert(parts, 'Project goals & status (ledger):\n' .. goal_ctx)

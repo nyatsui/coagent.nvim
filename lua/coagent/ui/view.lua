@@ -147,6 +147,10 @@ function View:attach(c)
     self:refresh_bar()
     self:input_statusline()
   end)
+  on('director', function()
+    self:refresh_bar()
+    self:input_statusline()
+  end)
   on('plan_ready', function()
     if not self:visible() then
       vim.notify('[coagent] plan ready for approval (:CoagentPlan approve / discard)', vim.log.levels.WARN)
@@ -414,6 +418,10 @@ function View:bar()
     state_group = 'CoagentBarAlert'
   end
   if State.is_busy(st) then
+    local last_item = c.session and c.session.items and c.session.items[#c.session.items]
+    if last_item and last_item.type == 'director' and last_item.status == 'running' then
+      label = 'director'
+    end
     state_group = st == 'WAITING_APPROVAL' and 'CoagentBarAlert' or 'CoagentBarBusy'
     if st ~= 'WAITING_APPROVAL' then
       label = ic.spinner[self.frame] .. ' ' .. label
@@ -434,6 +442,8 @@ function View:bar()
   end
   if plan == 'ready' and not State.is_busy(st) then
     label, state_group = 'plan ready', 'CoagentBarAlert'
+  elseif c.director_pending and c:director_pending() and not State.is_busy(st) then
+    label, state_group = 'director review', 'CoagentBarAlert'
   end
   -- Optional segments: {display order, priority (lower = more important), text}
   local segs = {}
@@ -484,6 +494,9 @@ function View:bar()
   end
   if roles.supervisor or (c.task and c.task.supervisor == true) then
     table.insert(segs, { 3.2, 2.2, 'sup' })
+  end
+  if roles.prompt_director and roles.prompt_director.enabled then
+    table.insert(segs, { 3.1, 2.3, roles.prompt_director.mode == 'review' and 'dir:review' or 'dir' })
   end
   -- advisor checkpoints of the current / last task: "adv 3✓ 1!" or "adv BLOCK"
   local sup = c.task and c.task.sup
@@ -620,10 +633,10 @@ end
 
 function View:toggle_details(item)
   item = item or self:item_under_cursor()
-  if not item or item.type ~= 'tool' then
+  if not item or (item.type ~= 'tool' and item.type ~= 'director') then
     return
   end
-  local awaiting = item.status == 'awaiting_approval'
+  local awaiting = item.status == 'awaiting_approval' or (item.type == 'director' and (item.status == 'review' or item.status == 'clarify'))
   local expanded = item.expanded or (awaiting and item.expanded ~= false)
   item.expanded = not expanded
   self.panel:update(item)
@@ -642,7 +655,7 @@ function View:open_details(item)
     output.show(item, self.config.ui.output_height)
   elseif item.type == 'tool' and item.kind == 'write' then
     self:diff(item)
-  elseif item.type == 'tool' then
+  elseif item.type == 'tool' or item.type == 'director' then
     self:toggle_details(item)
   elseif item.type == 'summary' then
     self:changes()
@@ -1006,6 +1019,8 @@ function View:input_statusline()
   local line
   if self.deny_pending then
     line = '%#CoagentApproval# deny: type the reason (several lines)' .. d .. k(ik.submit) .. ' deny' .. d .. k(ik.stop) .. ' cancel'
+  elseif self.c and not self.c:busy() and self.c.director_pending and self.c:director_pending() then
+    line = '%#CoagentApproval# director: ' .. k(ik.approve) .. ' approve' .. d .. '/director edit' .. d .. '/director skip' .. d .. k(ik.deny) .. ' discard'
   elseif self.c and not self.c:busy() and self.c:plan_phase() == 'ready' then
     line = '%#CoagentApproval# plan: ' .. k(ik.approve) .. ' approve' .. d .. k(ik.deny) .. ' discard' .. d .. 'type feedback to revise'
   elseif self.c and self.c:state() == 'WAITING_APPROVAL' then

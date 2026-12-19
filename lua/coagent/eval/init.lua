@@ -35,6 +35,11 @@ M.CONDITIONS = {
   { id = 'E', harness = 'minimal', context_management = 'agent', repo_intelligence = true, label = 'Minimal + SelfCtx + RepoIntel' },
 }
 
+M.DIRECTOR_CONDITIONS = {
+  { id = 'Director_OFF', harness = 'standard', context_management = 'auto', repo_intelligence = true, prompt_director = false, label = 'Prompt Director OFF' },
+  { id = 'Director_ON', harness = 'standard', context_management = 'auto', repo_intelligence = true, prompt_director = true, label = 'Prompt Director ON (auto)' },
+}
+
 local function create_workspace(files)
   local root = vim.fn.tempname()
   vim.fn.mkdir(root, 'p')
@@ -154,6 +159,13 @@ function M.run_trial(cond, task, opts)
       auto_create = false,
       repo_intelligence = { enabled = cond.repo_intelligence },
     },
+    roles = {
+      prompt_director = {
+        enabled = cond.prompt_director == true,
+        mode = cond.director_mode or 'auto',
+      },
+      supervisor = cond.supervisor == true,
+    },
     experiments = { dir = state_dir .. '/experiments' },
     session = { persist = false, dir = state_dir .. '/sessions' },
     ui = { render_throttle_ms = 0 },
@@ -206,6 +218,8 @@ function M.run_trial(cond, task, opts)
   local requests = (usage and usage.requests) or (backend.requests and #backend.requests) or 0
   local tool_calls = (ctrl.task and ctrl.task.tool_calls) or 0
   local compactions = auto_compactions + (stats.drops or 0) + (stats.replaces or 0) + (stats.compacts or 0)
+  local dir_stats = ctrl.session and ctrl.session.role_stats and ctrl.session.role_stats.director or nil
+  local dir_spec = ctrl.task and ctrl.task.director_spec or nil
 
   local trial = {
     condition = cond.id,
@@ -215,8 +229,13 @@ function M.run_trial(cond, task, opts)
     mode = mode,
     passed = v.passed == true and not timed_out and submitted == true,
     tests_passed = v.tests_passed == true,
+    intent_aligned = v.intent_aligned == nil and vim.NIL or v.intent_aligned,
+    scope_creep = v.scope_creep == nil and vim.NIL or v.scope_creep,
     reused_capability = v.reused_capability == nil and vim.NIL or v.reused_capability,
     unnecessary_reimpl = v.unnecessary_reimpl == nil and vim.NIL or v.unnecessary_reimpl,
+    supervisor_continuations = (ctrl.task and ctrl.task.supervisor_rounds) or 0,
+    director_requests = (dir_stats and dir_stats.requests) or 0,
+    director_action = (dir_spec and dir_spec.action) or vim.NIL,
     -- API-reported token fields: nil/null when backend did not report breakdown
     input_tokens = num_or_nil(usage and usage.input_tokens),
     output_tokens = num_or_nil(usage and usage.output_tokens),
@@ -248,8 +267,8 @@ end
 function M.run(opts)
   opts = opts or {}
   local mode = opts.mode or 'mock'
-  local conditions = select_list(M.CONDITIONS, opts.conditions)
-  local tasks = select_list(Tasks.TASKS, opts.tasks)
+  local conditions = opts._conditions or select_list(M.CONDITIONS, opts.conditions)
+  local tasks = opts._tasks or select_list(Tasks.TASKS, opts.tasks)
 
   local trials = {}
   local by_cond = {}
@@ -262,9 +281,14 @@ function M.run(opts)
       repo_intelligence = cond.repo_intelligence,
       total = 0,
       passed = 0,
+      intent_aligned = 0,
+      intent_applicable = 0,
+      scope_creep = 0,
       reused = 0,
       reused_applicable = 0,
       unnecessary_reimpl = 0,
+      supervisor_continuations = 0,
+      director_requests = 0,
       requests = 0,
       tool_calls = 0,
       max_context_tokens_est = 0,
@@ -282,6 +306,17 @@ function M.run(opts)
       if tr.passed then
         agg.passed = agg.passed + 1
       end
+      if tr.intent_aligned ~= vim.NIL then
+        agg.intent_applicable = agg.intent_applicable + 1
+        if tr.intent_aligned == true then
+          agg.intent_aligned = agg.intent_aligned + 1
+        end
+      end
+      if tr.scope_creep == true then
+        agg.scope_creep = agg.scope_creep + 1
+      end
+      agg.supervisor_continuations = agg.supervisor_continuations + (tr.supervisor_continuations or 0)
+      agg.director_requests = agg.director_requests + (tr.director_requests or 0)
       if tr.reused_capability ~= vim.NIL then
         agg.reused_applicable = agg.reused_applicable + 1
         if tr.reused_capability == true then
@@ -395,6 +430,19 @@ function M.format_markdown(report)
   end
   table.insert(lines, '')
   return table.concat(lines, '\n')
+end
+
+--- Run Prompt Director ON vs OFF comparison across `Tasks.DIRECTOR_TASKS`.
+---@param opts {mode:'mock'|'live'?, conditions:string[]?, tasks:string[]?, out_dir:string?, model:string?, timeout_ms:integer?}?
+---@return table report
+function M.run_director_comparison(opts)
+  opts = opts or {}
+  local conds = select_list(M.DIRECTOR_CONDITIONS, opts.conditions)
+  local tasks = select_list(Tasks.DIRECTOR_TASKS, opts.tasks)
+  return M.run(vim.tbl_extend('force', opts, {
+    _conditions = conds,
+    _tasks = tasks,
+  }))
 end
 
 return M

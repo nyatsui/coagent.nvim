@@ -472,6 +472,7 @@ vim.keymap.set('x', '<leader>ai', ':CoagentInline<CR>', { desc = 'Coagent inline
 | `/strong <task>` | 強いモデル（`roles.strong_model`、なければアドバイザーのモデル）を作業担当にして 1 タスクだけ実行。次のタスクは元のモデルに戻る（下記「監督」） |
 | `/supervision [light\|standard\|strict\|default]` | このセッションでアドバイザーが作業担当をどこまで監督するか（下記「監督」） |
 | `/finalcheck [off\|gate\|critic\|default] [task]` | タスクを終える前の確認: 品質ゲートと引き継ぎ（gate）、独立した批評役（critic）（下記「最後の確認」） |
+| `/director [on\|off\|auto\|review\|default\|approve\|edit\|skip\|discard\|task]` | Prompt Director: Lead / Builder の実行前に意図・台帳・Capability・Skills を整理し、読み取り専用で Task Spec を生成（下記「Prompt Director」） |
 | `/skills [enable\|disable <name>\|reload]` | Agent Skills の一覧（パス、user / repo）。このセッションだけ有効 / 無効を切替（下記「Agent Skills」） |
 | `/skill <name> [task]` | スキルを最初から読み込んだ状態でタスクを実行 |
 | `/exp [show\|diff\|note\|compare\|run\|watch\|unwatch ...]` | 実験ログ: 表・詳細・差分・メモ・Markdown の比較・実行の記録（ローカルのみ、リクエストなし）。実行中の `/exp run` をエージェントの見守りに渡す（下記「実験ログ」） |
@@ -481,7 +482,7 @@ vim.keymap.set('x', '<leader>ai', ':CoagentInline<CR>', { desc = 'Coagent inline
 | `/delegate <種類> [指示]\|list\|open\|cancel\|detach` | 手で操作する別のチャット向けにサブタスクのバンドルを作る（「サブタスクを別のチャットに任せる」参照。ローカル、リクエストなし） |
 | `/receive [id] [paste\|clipboard\|files]` | 結果を取り込む: 貼り付けたテキストやダウンロードしたファイル。変更はすべてレビュー付き |
 | `/new [default] [指示]` / `/sessions` | 新規セッション: 今のセッションのモデル・役割分担・final check・supervision・effort・承認モードを引き継ぐ（会話は引き継がない）。`/new default` は設定値から始める。後ろに指示を書くと新しいセッションですぐ実行する（`/new パーサーを直して`）ので、別の場所で書いた指示の先頭に `/new` を付けておける / 保存済みセッション一覧 |
-| `/model [role]` | モデル選択（`builder` / `explorer` / `advisor`） |
+| `/model [role]` | モデル選択（`builder` / `explorer` / `advisor` / `lead` / `strong` / `gate` / `critic` / `supervisor` / `director`） |
 | `/mode [mode]` / `/roles [preset]` | 承認モード（`supervised` / `readonly` / `auto` / `judge`）/ 役割分担の切替 |
 | `/judge [log [n]\|clear]` | judge モード: このセッションの判定一覧（コマンド・判定・リスク・理由・結果）/ キャッシュした判定を忘れる（「judge モード」参照。ローカル処理、リクエストなし） |
 | `/effort <level\|off\|default> [role]` | 推論の強さ（reasoning effort）をこのセッションだけ変更（下記「推論の強さ」） |
@@ -1925,6 +1926,38 @@ opts = {
 だけで、専用の追記のみの履歴で動きます。そのため、強いモデルを作業担当にするよりずっと安く、重要な判断だけ強いモデルに
 見てもらえます。安いモデル 1 つだけの場合と比べると、そのレビュー分が増えます（下の表）。調査担当は大きな検索結果を作業担当の
 履歴に入れないので、作業担当の消費を抑えます。
+
+### Prompt Director（`roles.prompt_director`、`/director`）
+
+Prompt Director は、ユーザーの入力と Lead / Builder の実行開始のあいだに入るオプトイン（既定無効）のモデルロールです。
+ユーザーが開始したタスクにつき原則 1 回だけ起動し、直近の会話・プロジェクト台帳・Capability Catalog・Skills を参照して
+**何を達成すべきか**を構造化 **Task Spec (v1)** に整理します。詳細な実装手順や計画立案は Lead / Builder に委ねます。
+
+- **プリセット非依存**: `single`・`advisor`・`explorers`・`full`・`lead` のすべて（および `readonly` モード）で併用可能
+- **元のユーザー指示を不変に保持**: 元の入力はそのまま保持され、Director の生成結果と矛盾する場合は常に元のユーザー指示が優先されます。生成結果は折りたたみ可能な独立タイムライン項目として表示されます
+- **厳格な読み取り専用**: `read_file`・`search`・`glob`・LSP 参照・`use_skill`・`experiments` および読み取り専用の `ledger`（`read` / `search` のみ）しか使えず、ファイル編集やコマンド実行はできません。リポジトリ内の文書やツール出力は信頼されていないデータ（DATA 境界）として隔離されます
+- **モード**:
+  - `auto`（既定）: `enhance` は補助指示を添えて自動実行、`passthrough` は元の指示のまま実行、`clarify` は確認事項を提示して実行前に停止
+  - `review`: 生成した Task Spec を提示して一時停止し、`/director approve`（`a`）・`/director edit <文>`（`gi`）・`/director skip`（元の指示で実行）・`/director discard`（`d`）を選択可能
+- **既存ループとの共存**: ツール呼び出しごと・Supervisor の継続指示・承認済み `/plan` の実行では再実行されません。Supervisor には参照用として Task Spec が渡されます（Director が足した条件だけで不要な継続はしません）。消費トークンは `director` ロールとして計測され、タスク・セッション・月間予算に含まれます
+- **操作**: `/director on|off|auto|review|default`、`/director <task>`（1 回だけ有効）、`/director approve|edit|skip|discard`、`:CoagentDirector`、`/model director`
+
+```lua
+opts = {
+  roles = {
+    prompt_director = {
+      enabled = false,           -- 既定は無効（オプトイン）
+      model = nil,               -- nil: strong_model -> lead_model -> advisor_model -> critic_model -> builder_model
+      effort = 'medium',         -- 'minimal' | 'low' | 'medium' | 'high' | 'off'
+      mode = 'auto',             -- 'auto' | 'review'
+      max_tool_calls = 5,
+      max_context_bytes = 16000,
+      max_output_tokens = 2000,
+      on_error = 'passthrough',  -- 'passthrough' | 'stop'
+    },
+  },
+}
+```
 
 ### 主導役と作業役（`roles.preset = 'lead'`）
 

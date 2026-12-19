@@ -15,7 +15,7 @@ local function notice(level, text)
   app().controller():notice(level, text)
 end
 
-local ROLES = { 'builder', 'explorer', 'advisor', 'lead', 'strong', 'gate', 'critic', 'supervisor' }
+local ROLES = { 'builder', 'explorer', 'advisor', 'lead', 'strong', 'gate', 'critic', 'supervisor', 'director' }
 
 ---@class Coagent.SlashCommand
 ---@field name string
@@ -100,6 +100,15 @@ M.COMMANDS = {
     complete = { 'on', 'off', 'default' },
     run = function(arg)
       return app().supervise(arg)
+    end,
+  },
+  {
+    name = 'director',
+    args = '[on|off|auto|review|default|approve|edit|skip|discard|task]',
+    desc = 'Prompt Director: clarify intent & assemble a read-only Task Spec before Lead/Builder runs',
+    complete = { 'on', 'off', 'auto', 'review', 'default', 'approve', 'edit', 'skip', 'discard' },
+    run = function(arg)
+      return app().director(arg)
     end,
   },
   {
@@ -197,7 +206,7 @@ M.COMMANDS = {
   {
     name = 'model',
     args = '[role]',
-    desc = 'Pick the model (of a role: builder | explorer | advisor | lead | strong | gate | critic | supervisor)',
+    desc = 'Pick the model (of a role: builder | explorer | advisor | lead | strong | gate | critic | supervisor | director)',
     complete = ROLES,
     run = function(arg)
       if arg ~= '' and not vim.tbl_contains(ROLES, arg) then

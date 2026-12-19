@@ -140,10 +140,13 @@ function M.attach(c, get_cfg)
     c.events:on('plan_ready', function()
       M.signal(get_cfg(), 'approval', 'plan')
     end),
+    c.events:on('director_review', function()
+      M.signal(get_cfg(), 'approval', 'director')
+    end),
     c.events:on('done', function(s)
-      if s.followup or s.plan then
-        -- a queued message starts the next task right away; a plan waiting
-        -- for approval was signalled as 'approval'
+      if s.followup or s.plan or s.director_review or s.director_clarify then
+        -- a queued message starts the next task right away; a plan or director
+        -- review / clarification waiting on the user was signalled as 'approval'
         return
       end
       if s.state == 'COMPLETED' then

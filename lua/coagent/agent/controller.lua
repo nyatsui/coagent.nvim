@@ -19,6 +19,8 @@ local subagent = require('coagent.agent.subagent')
 local Advisor = require('coagent.agent.advisor')
 local FinalCheck = require('coagent.agent.final_check')
 local Supervisor = require('coagent.agent.supervisor')
+local PromptDirector = require('coagent.agent.prompt_director')
+local TaskSpec = require('coagent.agent.task_spec')
 local Judge = require('coagent.agent.judge')
 local Usage = require('coagent.agent.usage')
 local Monthly = require('coagent.agent.monthly')
@@ -413,6 +415,54 @@ function Controller:set_supervisor(enabled)
   return true
 end
 
+--- Prompt Director session configuration (`/director`):
+---   opts = { enabled = true|false|nil, mode = 'auto'|'review'|nil, reset = boolean? }
+---@param opts table
+---@return boolean ok, string? err
+function Controller:set_director(opts)
+  opts = opts or {}
+  if opts.reset then
+    if self.session.roles then
+      self.session.roles.prompt_director = nil
+    end
+    self.events:emit('roles', self:roles())
+    self:save()
+    return true
+  end
+  if opts.enabled ~= nil and type(opts.enabled) ~= 'boolean' then
+    return false, 'expected on, off, or default'
+  end
+  if opts.mode ~= nil and not PromptDirector.valid_mode(opts.mode) then
+    return false, 'unknown director mode: ' .. tostring(opts.mode) .. ' (auto | review)'
+  end
+  self.session.roles = self.session.roles or {}
+  local cur = self.session.roles.prompt_director
+  if type(cur) ~= 'table' then
+    cur = type(cur) == 'boolean' and { enabled = cur } or {}
+  end
+  if opts.enabled ~= nil then
+    cur.enabled = opts.enabled
+  end
+  if opts.mode ~= nil then
+    cur.mode = opts.mode
+  end
+  self.session.roles.prompt_director = cur
+  self.events:emit('roles', self:roles())
+  self:save()
+  return true
+end
+
+--- Pending Prompt Director review state (nil when nothing is awaiting review).
+---@return table?
+function Controller:director_pending()
+  return self.session and self.session.director_pending or nil
+end
+
+function Controller:_set_director_pending(pending)
+  self.session.director_pending = pending
+  self.events:emit('director', pending)
+end
+
 --- Per-role request/token accounting (shown in :CoagentUsage), plus the
 --- running task's and the session's totals.
 function Controller:_record_role(role, model, res)
@@ -504,7 +554,7 @@ end
 
 ---@param force boolean? save even an empty conversation (after /rewind)
 function Controller:save(force)
-  if self.store and self.config.session.persist and (force or #self.session.messages > 0) then
+  if self.store and self.config.session.persist and (force or #self.session.messages > 0 or self.session.director_pending ~= nil) then
     self.session:touch()
     local ok, err = self.store:save(self.session, { save_tool_output = self.config.session.save_tool_output })
     if not ok then
@@ -549,7 +599,7 @@ function Controller:submit(text, opts)
     end
   end
   if self:busy() then
-    if opts.plan or opts.plan_approved or opts.skill or opts.strong or opts.final_check or opts.supervisor ~= nil then
+    if opts.plan or opts.plan_approved or opts.skill or opts.strong or opts.final_check or opts.supervisor ~= nil or opts.director ~= nil then
       return false, 'the agent is busy; wait for it or stop it first (<C-c>)'
     end
     -- Follow-up while the agent works: delivered at the next step boundary
@@ -576,6 +626,19 @@ function Controller:submit(text, opts)
     local why = Supervisor.problem(self:roles())
     if why then
       return false, why
+    end
+  end
+  if self.session.director_pending and not opts.generated then
+    local old = self.session.director_pending
+    local ditem = old.item and self.session:get_item(old.item)
+    if ditem and ditem.status == 'review' then
+      ditem.status = 'discarded'
+      ditem.expanded = false
+      self:_update(ditem)
+    end
+    self:_set_director_pending(nil)
+    if old.opts and old.opts.planning and self:plan_phase() == 'planning' then
+      self:_set_plan(old.prev_plan and vim.deepcopy(old.prev_plan) or nil)
     end
   end
   local phase = self:plan_phase()
@@ -612,6 +675,7 @@ function Controller:submit(text, opts)
   local note = self.session.rewind_note
   self.session.rewind_note = nil
   local prefix = ''
+  local prev_plan = self.session.plan and vim.deepcopy(self.session.plan) or nil
   if leave_plan then
     self:_set_plan(nil)
     self:notice('info', 'Plan phase left (/go): this task runs without a plan.')
@@ -691,7 +755,105 @@ function Controller:submit(text, opts)
     -- what the user typed (not a text the agent generated, like a plan
     -- approval): summaries keep it word for word
     local own = not opts.generated
-    local msg = { role = 'user', content = content, from_user = own or nil, user_text = own and text or nil }
+    if self.gen ~= gen then
+      return
+    end
+    local director_spec = nil
+    local director_guidance = nil
+    if
+      PromptDirector.should_run(self, {
+        generated = opts.generated,
+        plan_approved = approved,
+        skip_director = opts.skip_director,
+        director = opts.director,
+        planning = planning,
+      })
+    then
+      local dres
+      while true do
+        dres = PromptDirector.run(self, gen, text, {
+          clean = clean,
+          atts = atts,
+          images = images,
+          planning = planning,
+          director_mode = opts.director_mode,
+        })
+        if self.gen ~= gen or dres.cancelled then
+          return
+        end
+        if dres.budget_err then
+          local resumed = self:_pause_for_limit(gen, dres.budget_kind, dres.budget_err)
+          if not resumed or self.gen ~= gen then
+            return
+          end
+        else
+          break
+        end
+      end
+      if dres.stop then
+        self:_finish_now(S.FAILED, { message = 'Prompt Director failed: ' .. tostring(dres.error) })
+        return
+      end
+      if dres.spec then
+        director_spec = dres.spec
+        self.task.director_spec = director_spec
+        self.task.director_result = string.format('%s (%s, %s)', tostring(director_spec.action), tostring(director_spec.intent), tostring(dres.model or ''))
+        if director_spec.action == 'clarify' then
+          local msg = { role = 'user', content = content, from_user = own or nil, user_text = own and text or nil }
+          self:_attach_images(msg, user_item, images)
+          table.insert(self.session.messages, msg)
+          table.insert(self.session.messages, {
+            role = 'assistant',
+            content = TaskSpec.format_clarify(director_spec),
+            from_director = true,
+          })
+          self:notice('info', 'Prompt Director paused before execution — answer the questions above to proceed.')
+          self.events:emit('director_review', { kind = 'clarify', spec = director_spec })
+          self:_finish_now(S.COMPLETED, { director_clarify = true })
+          return
+        elseif director_spec.action == 'enhance' and dres.mode == 'review' then
+          self:_set_director_pending({
+            item = dres.item and dres.item.id or nil,
+            spec = director_spec,
+            model = dres.model,
+            text = text,
+            clean = clean,
+            content = content,
+            own = own,
+            images = images,
+            user_item = user_item.id,
+            prev_plan = prev_plan,
+            opts = {
+              planning = planning ~= nil,
+              brief_from = brief_from,
+              strong = strong,
+              final_check = opts.final_check,
+              supervisor = opts.supervisor,
+              skill_tools = skill and skill.tools and vim.deepcopy(skill.tools) or nil,
+              skill_names = skill and skill.tools and { skill.name } or nil,
+              forced_tools = skill and skill.tools and vim.deepcopy(skill.tools) or nil,
+              readonly = opts.readonly or nil,
+            },
+          })
+          self:notice('info', 'Prompt Director review ready: /director approve (a), /director edit <text> (gi), /director skip, or /director discard (d).')
+          self.events:emit('director_review', { kind = 'review', spec = director_spec })
+          self:_finish_now(S.COMPLETED, { director_review = true })
+          return
+        elseif director_spec.action == 'enhance' then
+          director_guidance = TaskSpec.format_for_execution(director_spec)
+        end
+      elseif dres.fallback then
+        self.task.director_result = 'fallback (' .. tostring(dres.reason or 'error') .. ')'
+      end
+    end
+    local msg = {
+      role = 'user',
+      content = content,
+      from_user = own or nil,
+      user_text = own and text or nil,
+      director_spec = director_spec,
+      director_guidance = director_guidance,
+    }
     self:_attach_images(msg, user_item, images)
     table.insert(self.session.messages, msg)
     self:_loop(gen)
@@ -939,6 +1101,135 @@ function Controller:plan_discard()
   return true
 end
 
+--- Launch execution from a pending Prompt Director review state.
+---@param pending table
+---@param opts {use_spec:boolean, status:string}
+---@return boolean ok, string? err
+function Controller:_execute_director_pending(pending, opts)
+  if self:busy() then
+    return false, 'the agent is busy'
+  end
+  local item = pending.item and self.session:get_item(pending.item)
+  if item then
+    item.status = opts.status
+    item.expanded = false
+    item.spec = pending.spec
+    item.text = TaskSpec.format_display(pending.spec)
+    self:_update(item)
+  end
+  self:_set_director_pending(nil)
+  local po = pending.opts or {}
+  self.permissions:set_task_readonly(po.readonly or po.planning or false)
+  local content = pending.content or pending.text or ''
+  local spec = opts.use_spec and pending.spec or nil
+  local guidance = spec and TaskSpec.format_for_execution(spec, { edited = spec.edited }) or nil
+  local user_item = pending.user_item and self.session:get_item(pending.user_item) or nil
+  return self:_start(function(gen)
+    local msg = {
+      role = 'user',
+      content = content,
+      from_user = pending.own or nil,
+      user_text = pending.own and pending.text or nil,
+      director_spec = spec,
+      director_guidance = guidance,
+    }
+    self:_attach_images(msg, user_item, pending.images)
+    table.insert(self.session.messages, msg)
+    self:_loop(gen)
+  end, {
+    planning = po.planning == true,
+    brief_from = po.brief_from,
+    skill_tools = po.skill_tools and vim.deepcopy(po.skill_tools) or nil,
+    skill_names = po.skill_names and vim.deepcopy(po.skill_names) or nil,
+    forced_tools = po.forced_tools and vim.deepcopy(po.forced_tools) or nil,
+    strong = po.strong,
+    final_check = po.final_check,
+    supervisor = po.supervisor,
+    director_spec = spec,
+    director_result = spec
+        and string.format('%s (%s, %s)', opts.status, tostring(spec.intent or '?'), tostring(pending.model or ''))
+      or 'skipped (original prompt)',
+  })
+end
+
+--- Approve the pending Prompt Director guidance and start execution.
+---@return boolean ok, string? err
+function Controller:director_approve()
+  local pending = self:director_pending()
+  if not pending then
+    return false, 'no Prompt Director review is waiting'
+  end
+  return self:_execute_director_pending(pending, { use_spec = true, status = 'approved' })
+end
+
+--- Edit the pending Prompt Director guidance (preserving original user input)
+--- and optionally start execution immediately (default `run = true`).
+---@param edited string
+---@param opts {run:boolean?}?
+---@return boolean ok, string? err
+function Controller:director_edit(edited, opts)
+  opts = opts or {}
+  local pending = self:director_pending()
+  if not pending then
+    return false, 'no Prompt Director review is waiting'
+  end
+  if self:busy() then
+    return false, 'the agent is busy'
+  end
+  local updated, err = TaskSpec.apply_edited_text(pending.spec, edited)
+  if not updated then
+    return false, err
+  end
+  pending.spec = updated
+  if opts.run == false then
+    local item = pending.item and self.session:get_item(pending.item)
+    if item then
+      item.spec = updated
+      item.text = TaskSpec.format_display(updated)
+      item.summary = TaskSpec.one_line(updated)
+      self:_update(item)
+    end
+    self:save(true)
+    return true
+  end
+  return self:_execute_director_pending(pending, { use_spec = true, status = 'edited' })
+end
+
+--- Skip Prompt Director guidance and execute with the immutable original prompt.
+---@return boolean ok, string? err
+function Controller:director_skip()
+  local pending = self:director_pending()
+  if not pending then
+    return false, 'no Prompt Director review is waiting'
+  end
+  return self:_execute_director_pending(pending, { use_spec = false, status = 'skipped' })
+end
+
+--- Discard a pending Prompt Director review without executing anything.
+---@return boolean ok, string? err
+function Controller:director_discard()
+  local pending = self:director_pending()
+  if not pending then
+    return false, 'no Prompt Director review is waiting'
+  end
+  if self:busy() then
+    return false, 'the agent is busy'
+  end
+  local item = pending.item and self.session:get_item(pending.item)
+  if item then
+    item.status = 'discarded'
+    item.expanded = false
+    self:_update(item)
+  end
+  self:_set_director_pending(nil)
+  if pending.opts and pending.opts.planning and self:plan_phase() == 'planning' then
+    self:_set_plan(pending.prev_plan and vim.deepcopy(pending.prev_plan) or nil)
+  end
+  self:notice('info', 'Prompt Director review discarded; nothing was executed.')
+  self:save(true)
+  return true
+end
+
 --- The planning task ended with a plan (a reply without tool calls): it
 --- becomes the plan item, reviewed by the advisor first when that role is on.
 function Controller:_plan_ready(gen, res)
@@ -1117,6 +1408,10 @@ function Controller:stop(reason)
     elseif item.type == 'plan' and item.status == 'reviewing' then
       item.status = 'interrupted'
       self:_update(item)
+    elseif item.type == 'director' and item.status == 'running' then
+      item.streaming = false
+      item.status = 'cancelled'
+      self:_update(item)
     end
   end
   if self.session.waiting and reason ~= 'dispose' then
@@ -1253,7 +1548,7 @@ function Controller:_deliver_queue(gen)
       self:_update(item)
     end
   end
-  local msg = { role = 'user', content = table.concat(parts, '\n\n'), from_user = true, user_text = table.concat(typed, '\n\n') }
+  local msg = { role = 'user', content = table.concat(parts, '\n\n'), from_user = true, followup = true, user_text = table.concat(typed, '\n\n') }
   self:_attach_images(msg, nil, batch_images)
   table.insert(self.session.messages, msg)
 end
@@ -3308,8 +3603,33 @@ function Controller:_request(gen)
   local ContextManager = require('coagent.agent.context_manager')
   local ctx_mgmt = ContextManager.mode(self.config)
   local archiver = self:_archiver()
+  local function project_director_guidance(msgs)
+    local active_idx = nil
+    for i = #msgs, 1, -1 do
+      local m = msgs[i]
+      if m.role == 'user' and not m.injected and not m.followup then
+        active_idx = i
+        break
+      end
+    end
+    if not active_idx or not (msgs[active_idx] and msgs[active_idx].director_guidance) then
+      return msgs
+    end
+    local out = {}
+    for i, m in ipairs(msgs) do
+      if i == active_idx then
+        local copy = vim.tbl_extend('force', {}, m)
+        copy.content = (m.content or '') .. '\n\n' .. m.director_guidance
+        out[i] = copy
+      else
+        out[i] = m
+      end
+    end
+    return out
+  end
   local function compact(lossless)
     local projected = ContextManager.project(self.session.messages, self.session.compact_summary, self.session.context_ops)
+    projected = project_director_guidance(projected)
     return context.compact(projected, budget, {
       system_prompt = system_prompt,
       watermark = ctx_mgmt == 'agent' and 0 or self.session.compact_watermark,
@@ -4385,7 +4705,7 @@ function Controller:judge_allow(n)
   e.outcome = 'sent back to the agent, then approved by the user'
   self:_judge_approved(true)
   local cwd = e.cwd and e.cwd ~= '.' and (' (in ' .. e.cwd .. ')') or ''
-  local ok, err = self:submit(string.format('I approved the command the judge blocked: `%s`%s. Run it again if it is still needed.', tostring(e.command), cwd))
+  local ok, err = self:submit(string.format('I approved the command the judge blocked: `%s`%s. Run it again if it is still needed.', tostring(e.command), cwd), { skip_director = true })
   if not ok then
     return false, err
   end
@@ -4515,6 +4835,9 @@ function Controller:_finish_now(state, info)
     escalated = t.escalated,
     final_check = t.final_check_result,
     supervisor = t.supervisor_result,
+    director = t.director_result,
+    director_review = info.director_review or nil,
+    director_clarify = info.director_clarify or nil,
   }
   local u = t.usage
   if u and u.requests > 0 then
@@ -4530,7 +4853,7 @@ function Controller:_finish_now(state, info)
     end
   end
   self:_add(summary)
-  if state == S.COMPLETED and not summary.followup then
+  if state == S.COMPLETED and not summary.followup and not summary.director_review and not summary.director_clarify then
     self:_suggest_new_session()
   end
   if self.machine:can(state) then
@@ -5011,7 +5334,7 @@ end
 --- Ledger event of the task that just ended (nil: nothing worth recording).
 ---@return Coagent.LedgerEvent?
 function Controller:_ledger_task_event(state, summary, t)
-  if not (state == S.COMPLETED or state == S.FAILED) or summary.plan or summary.reason == 'detached' or t.receive or (t.steps or 0) + (t.prior_steps or 0) == 0 then
+  if not (state == S.COMPLETED or state == S.FAILED) or summary.plan or summary.director_review or summary.director_clarify or summary.reason == 'detached' or t.receive or (t.steps or 0) + (t.prior_steps or 0) == 0 then
     return nil
   end
   local request = self:_task_brief()

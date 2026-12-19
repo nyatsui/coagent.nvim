@@ -1100,7 +1100,7 @@ function M.consolidate(ctrl, path)
   if ctrl.permissions and ctrl.permissions.mode == 'readonly' then
     ctrl:notice('warn', 'Ledger consolidate: currently in readonly mode. Drafting a read-only consolidation plan; switch to supervised/auto/judge mode to apply edits.')
   end
-  return ctrl:submit(prompt, { plan = true })
+  return ctrl:submit(prompt, { plan = true, skip_director = true })
 end
 
 ------------------------------------------------------------------------------

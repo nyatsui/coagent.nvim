@@ -56,4 +56,26 @@ describe('evaluation harness', function()
 
     vim.fn.delete(out_dir, 'rf')
   end)
+
+  it('compares Prompt Director ON vs OFF across general-purpose tasks', function()
+    local report = Eval.run_director_comparison({ mode = 'mock' })
+    assert.are.equal(2, #report.conditions)
+    assert.are.equal(6, #report.trials)
+
+    local by_id = {}
+    for _, c in ipairs(report.conditions) do
+      by_id[c.id] = c
+    end
+    -- Director ON reused capability, aligned with ledger constraints, avoided scope creep
+    assert.are.equal(3, by_id.Director_ON.passed)
+    assert.are.equal(3, by_id.Director_ON.intent_aligned)
+    assert.are.equal(0, by_id.Director_ON.scope_creep)
+    assert.are.equal(0, by_id.Director_ON.unnecessary_reimpl)
+    assert.are.equal(3, by_id.Director_ON.director_requests)
+
+    -- Director OFF made 0 director requests, missed capability reuse & ledger constraint
+    assert.are.equal(0, by_id.Director_OFF.director_requests)
+    assert.is_true(by_id.Director_OFF.unnecessary_reimpl >= 1)
+    assert.is_true(by_id.Director_OFF.scope_creep >= 1)
+  end)
 end)

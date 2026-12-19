@@ -231,7 +231,7 @@ function Loop:_fire()
   end
   self.in_iteration = true
   -- with plan.default, an unattended iteration must not stop at a plan approval
-  local ok, err = self.ctrl:submit(spec.prompt .. '\n\n' .. self:_note(), { input = spec.prompt, skip_plan = true })
+  local ok, err = self.ctrl:submit(spec.prompt .. '\n\n' .. self:_note(), { input = spec.prompt, skip_plan = true, skip_director = true })
   if not ok then
     self.in_iteration = false
     return self:stop('the prompt was not sent: ' .. tostring(err))

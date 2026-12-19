@@ -84,6 +84,19 @@ end, {
     return { 'on', 'off', 'default' }
   end,
 })
+cmd('CoagentDirector', function(a)
+  local trimmed = vim.trim(a.args or '')
+  local sub = trimmed:match('^%S+') or ''
+  local known = { [''] = true, on = true, off = true, auto = true, review = true, default = true, approve = true, edit = true, skip = true, discard = true }
+  agent().director(a.args, { range = a.range > 0 and { a.line1, a.line2 } or nil, open = not known[sub] })
+end, {
+  nargs = '*',
+  range = true,
+  desc = 'Prompt Director: on | off | auto | review | default | approve | edit | skip | discard, or <task> for one run',
+  complete = function()
+    return { 'on', 'off', 'auto', 'review', 'default', 'approve', 'edit', 'skip', 'discard' }
+  end,
+})
 cmd('CoagentSkills', function(a)
   agent().skills(a.args)
 end, {

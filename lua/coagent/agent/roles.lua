@@ -148,6 +148,7 @@ end
 ---@field supervisor boolean
 ---@field supervisor_model string?
 ---@field supervisor_opts table
+---@field prompt_director table resolved prompt_director config ({enabled, model, effort, mode, max_tool_calls, max_context_bytes, max_output_tokens, on_error})
 
 --- Reasoning effort levels a user can choose (`reasoning_effort`, `/effort`).
 M.EFFORTS = { 'minimal', 'low', 'medium', 'high' }
@@ -249,6 +250,50 @@ function M.resolve(config, session, builder_model)
   )
   sup_table.enabled = nil
   local supervisor_model = r.supervisor_model or r.critic_model or strong or lead_model or r.advisor_model
+  -- prompt_director: table (or boolean shorthand) in config / session
+  local cfg_pd = (config.roles or {}).prompt_director
+  local ses_pd = (session.roles or {}).prompt_director
+  local pd_merged = vim.tbl_extend(
+    'force',
+    {
+      enabled = false,
+      model = nil,
+      effort = 'medium',
+      mode = 'auto',
+      max_tool_calls = 5,
+      max_context_bytes = 16000,
+      max_output_tokens = 2000,
+      on_error = 'passthrough',
+    },
+    type(cfg_pd) == 'table' and cfg_pd or (type(cfg_pd) == 'boolean' and { enabled = cfg_pd } or {}),
+    type(ses_pd) == 'table' and ses_pd or (type(ses_pd) == 'boolean' and { enabled = ses_pd } or {})
+  )
+  local pd_explicit_model = (session.roles and session.roles.prompt_director_model)
+    or (type(ses_pd) == 'table' and ses_pd.model)
+    or (type(cfg_pd) == 'table' and cfg_pd.model)
+    or nil
+  local pd_model = pd_explicit_model
+    or r.strong_model
+    or r.lead_model
+    or r.advisor_model
+    or r.critic_model
+    or builder_model
+  local pd_effort = pd_merged.effort
+  if pd_effort == 'off' or pd_effort == false or not vim.tbl_contains(M.EFFORTS, pd_effort) then
+    pd_effort = nil
+  end
+  local pd_resolved = {
+    enabled = pd_merged.enabled == true,
+    model = pd_model,
+    explicit_model = pd_explicit_model,
+    effort = pd_effort,
+    mode = pd_merged.mode == 'review' and 'review' or 'auto',
+    max_tool_calls = math.max(0, tonumber(pd_merged.max_tool_calls) or 5),
+    max_context_bytes = math.max(2000, tonumber(pd_merged.max_context_bytes) or 16000),
+    max_output_tokens = math.max(256, tonumber(pd_merged.max_output_tokens) or 2000),
+    on_error = pd_merged.on_error == 'stop' and 'stop' or 'passthrough',
+    timeout_ms = tonumber(pd_merged.timeout_ms),
+  }
   return {
     lead = lead_model ~= nil,
     lead_wanted = p.lead == true,
@@ -307,6 +352,7 @@ function M.resolve(config, session, builder_model)
       max_brief_bytes = 24000,
       judge_timeout_ms = 25000,
     }, sup_table),
+    prompt_director = pd_resolved,
   }
 end
 

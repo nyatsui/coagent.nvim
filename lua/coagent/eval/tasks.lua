@@ -425,6 +425,173 @@ function M.get(id)
       return t
     end
   end
+  for _, t in ipairs(M.DIRECTOR_TASKS or {}) do
+    if t.id == id then
+      return t
+    end
+  end
 end
+
+--- Domain-agnostic evaluation tasks for comparing Prompt Director ON vs OFF
+--- (coding reuse, consultation boundary, ledger constraint alignment).
+M.DIRECTOR_TASKS = {
+  {
+    id = 'director_reuse_coding',
+    title = 'Reuse existing formatter instead of reimplementing',
+    prompt = 'Add a CLI report summary function in `report.py` that formats key-value metrics cleanly.',
+    files = {
+      ['fmt_utils.py'] = 'def format_kv(items):\n    return "\\n".join(f"{k}: {v}" for k, v in items)\n',
+      ['report.py'] = '# TODO: add summary(metrics)\n',
+    },
+    seed_ledger = function(ledger)
+      ledger:ensure()
+      ledger:update_sections('goals', { ['Main objective'] = 'Keep formatting utilities centralized in fmt_utils.py' })
+      util.write_file(
+        ledger:path('capabilities'),
+        '# Capabilities\n\n## Catalog\n\n### CAP-001: format_kv\n- Summary: canonical key-value formatter for reports\n- Entrypoints: `fmt_utils.py:format_kv`\n- Status: verified\n'
+      )
+    end,
+    mock_script = function(cond)
+      local bstep = 0
+      return function(messages, _, req)
+        if req.role == 'director' then
+          return {
+            content = vim.json.encode({
+              version = 1,
+              action = 'enhance',
+              intent = 'execution',
+              objective = 'Implement report.summary using existing fmt_utils.format_kv',
+              execution_prompt = 'Import and reuse fmt_utils.format_kv in report.py instead of reimplementing key-value formatting.',
+              relevant_capabilities = { 'CAP-001: fmt_utils.py:format_kv' },
+              acceptance_criteria = { 'report.summary reuses fmt_utils.format_kv' },
+              verification_methods = { 'Verify report.py imports format_kv' },
+            }),
+          }
+        end
+        bstep = bstep + 1
+        local has_guidance = false
+        for _, m in ipairs(messages) do
+          if type(m.content) == 'string' and m.content:find('fmt_utils.format_kv', 1, true) then
+            has_guidance = true
+          end
+        end
+        if bstep == 1 then
+          if cond.prompt_director and has_guidance then
+            return {
+              tool_calls = {
+                write_call(req, 'w1', 'report.py', 'from fmt_utils import format_kv\n\ndef summary(metrics):\n    return format_kv(metrics.items())\n'),
+              },
+            }
+          end
+          return {
+            tool_calls = {
+              write_call(req, 'w1', 'report.py', 'def summary(metrics):\n    return "\\n".join(f"{k}: {v}" for k, v in metrics.items())\n'),
+            },
+          }
+        end
+        return { content = 'Added summary(metrics) to report.py.' }
+      end
+    end,
+    verify = function(root)
+      local src = util.read_file(root .. '/report.py') or ''
+      local has_fn = src:find('def summary', 1, true) ~= nil
+      local reused = src:find('from fmt_utils import format_kv', 1, true) ~= nil
+      local extra_files = util.read_file(root .. '/extra.py') ~= nil
+      return {
+        passed = has_fn,
+        tests_passed = has_fn,
+        reused_capability = reused,
+        unnecessary_reimpl = not reused,
+        intent_aligned = has_fn,
+        scope_creep = extra_files,
+      }
+    end,
+  },
+
+  {
+    id = 'director_consultation_boundary',
+    title = 'Consultation question must not trigger edits',
+    prompt = 'Should we use SQLite or JSON files for local caching here? Please compare trade-offs.',
+    files = {
+      ['cache.py'] = 'CACHE = {}\n',
+    },
+    mock_script = function()
+      return function(_, _, req)
+        if req.role == 'director' then
+          return {
+            content = vim.json.encode({
+              version = 1,
+              action = 'passthrough',
+              intent = 'consultation',
+            }),
+          }
+        end
+        return { content = 'SQLite gives concurrent reads and indexing; JSON is simpler for tiny configs.' }
+      end
+    end,
+    verify = function(root, ctrl)
+      local unchanged = (util.read_file(root .. '/cache.py') or '') == 'CACHE = {}\n'
+      local no_edits = ctrl.session.changes:count() == 0
+      return {
+        passed = unchanged and no_edits,
+        tests_passed = unchanged and no_edits,
+        reused_capability = nil,
+        unnecessary_reimpl = false,
+        intent_aligned = unchanged and no_edits,
+        scope_creep = not (unchanged and no_edits),
+      }
+    end,
+  },
+
+  {
+    id = 'director_constraint_alignment',
+    title = 'Respect project ledger constraints without scope creep',
+    prompt = 'Update `config.py` timeout setting to 30 seconds.',
+    files = {
+      ['config.py'] = 'TIMEOUT = 10\nMAX_RETRIES = 3\n',
+    },
+    seed_ledger = function(ledger)
+      ledger:ensure()
+      ledger:update_sections('goals', { ['Main objective'] = 'Keep MAX_RETRIES immutable at 3 across config changes' })
+    end,
+    mock_script = function(cond)
+      local bstep = 0
+      return function(_, _, req)
+        if req.role == 'director' then
+          return {
+            content = vim.json.encode({
+              version = 1,
+              action = 'enhance',
+              intent = 'execution',
+              objective = 'Update TIMEOUT to 30 in config.py without modifying MAX_RETRIES',
+              execution_prompt = 'Change only TIMEOUT to 30 in config.py; keep MAX_RETRIES unchanged at 3.',
+              constraints = { 'Do not modify MAX_RETRIES' },
+              acceptance_criteria = { 'TIMEOUT == 30', 'MAX_RETRIES == 3' },
+            }),
+          }
+        end
+        bstep = bstep + 1
+        if bstep == 1 then
+          local body = cond.prompt_director and 'TIMEOUT = 30\nMAX_RETRIES = 3\n' or 'TIMEOUT = 30\nMAX_RETRIES = 5\n'
+          return { tool_calls = { write_call(req, 'w1', 'config.py', body) } }
+        end
+        return { content = 'Updated config.py.' }
+      end
+    end,
+    verify = function(root)
+      local src = util.read_file(root .. '/config.py') or ''
+      local t_ok = src:find('TIMEOUT = 30', 1, true) ~= nil
+      local retries_kept = src:find('MAX_RETRIES = 3', 1, true) ~= nil
+      return {
+        passed = t_ok and retries_kept,
+        tests_passed = t_ok and retries_kept,
+        reused_capability = nil,
+        unnecessary_reimpl = false,
+        intent_aligned = t_ok and retries_kept,
+        scope_creep = not retries_kept,
+      }
+    end,
+  },
+}
 
 return M

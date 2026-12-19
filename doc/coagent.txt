@@ -121,6 +121,9 @@ Check the setup with |:checkhealth| coagent.
                               How a result is checked before a task finishes:
                               off, gate, critic or default; with a task, for
                               that task only. See |coagent-finalcheck|.
+:CoagentDirector [arg]        Prompt Director: on | off | auto | review |
+                              default | approve | edit | skip | discard, or
+                              <task> for one run. See |coagent-director|.
 
 :CoagentSupervision [level]
                          How closely the advisor supervises the builder in
@@ -1727,6 +1730,42 @@ Trade-off: no OS sandbox (`commands.sandbox` is not applied), so GPUs work,
 and an allowed command runs with your full user permissions. The judge can
 be wrong; destructive, remote and outside actions stay behind rules it
 cannot override. Use a version-controlled workspace and a branch.
+
+                                                    *coagent-director*
+`roles.prompt_director` (opt-in, default `enabled = false`) runs once before
+Lead or Builder starts a user-initiated task to clarify WHAT should be achieved
+and assemble concise context (recent conversation, Project Ledger, Capability
+Catalog, Skills) into a structured Task Spec (v1), leaving detailed planning
+and execution to Lead/Builder.
+
+  Commands:
+    /director on | off | auto | review | default
+    /director <task>         Run one task with Prompt Director enabled
+    /director approve        Approve pending review guidance and execute (`a`)
+    /director edit [text]    Edit pending guidance before executing (`gi`)
+    /director skip           Execute with the original prompt unchanged
+    /director discard        Discard pending review without executing (`d`)
+    /model director          Select an independent model for Prompt Director
+
+  Config: >lua
+    roles = {
+      prompt_director = {
+        enabled = false,
+        model = nil, -- strong_model -> lead_model -> advisor_model -> critic_model -> builder_model
+        effort = 'medium',
+        mode = 'auto', -- 'auto' | 'review'
+        max_tool_calls = 5,
+        max_context_bytes = 16000,
+        max_output_tokens = 2000,
+        on_error = 'passthrough', -- 'passthrough' | 'stop'
+      },
+    }
+<
+  Guarantees:
+  - Original user input is kept immutable and wins over Director guidance.
+  - Strictly read-only tools (ledger limited to read/search; no edits/exec).
+  - Never re-runs on tool loops, Supervisor continuations, or approved plans.
+  - Usage is tracked under role `director` and counted in all budgets.
 
                                                     *coagent-finalcheck*
 `roles.preset` decides who works during a task. `roles.final_check` decides how

@@ -497,6 +497,7 @@ input history (`<C-p>`/`<C-n>`) like normal prompts.
 | `/strong <task>` | Run one task with the strong model (`roles.strong_model`, else the advisor model) as the builder; the next task is back on the selected model (see "Supervision") |
 | `/supervision [light\|standard\|strict\|default]` | How closely the advisor supervises the builder in this session (see "Supervision") |
 | `/finalcheck [off\|gate\|critic\|default] [task]` | How a result is checked before a task finishes: a quality gate with takeover, or an independent critic (see "Final check") |
+| `/director [on\|off\|auto\|review\|default\|approve\|edit\|skip\|discard\|task]` | Prompt Director: clarify intent & assemble a read-only Task Spec before Lead/Builder runs (see "Prompt Director") |
 | `/skills [enable\|disable <name>\|reload]` | List Agent Skills (source path, user / repo); enable or disable one for this session (see "Agent Skills") |
 | `/skill <name> [task]` | Run a task with a skill loaded up front |
 | `/exp [show\|diff\|note\|compare\|run\|watch\|unwatch ...]` | Experiment log: table, details, diff, notes, Markdown comparison, record a run (local, no request); hand a running `/exp run` to the agent for monitoring (see "Experiment log") |
@@ -506,7 +507,7 @@ input history (`<C-p>`/`<C-n>`) like normal prompts.
 | `/delegate <kind> [instruction]\|list\|open\|cancel\|detach` | Bundle a subtask for another chat you operate (see "Delegating subtasks"; local, no request) |
 | `/receive [id] [paste\|clipboard\|files]` | Import its result: pasted text and/or downloaded files, every change reviewed |
 | `/new [default] [task]` / `/sessions` | New session: it keeps the model, roles, final check, supervision, effort and permission mode of the current one (not the conversation); `/new default` starts from the config. A task after them is sent in the new session right away (`/new fix the parser`), so an instruction written elsewhere can start with `/new` / saved sessions |
-| `/model [role]` | Pick a model (`builder` / `explorer` / `advisor`) |
+| `/model [role]` | Pick a model (`builder` / `explorer` / `advisor` / `lead` / `strong` / `gate` / `critic` / `supervisor` / `director`) |
 | `/mode [mode]` / `/roles [preset]` | Switch approval mode (`supervised` / `readonly` / `auto` / `judge`) / model roles |
 | `/judge [log [n]\|clear]` | Judge mode: list the judge's decisions in this session (command, verdict, risk, reason, outcome) / forget cached verdicts (see "Judge mode"; local, no request) |
 | `/effort <level\|off\|default> [role]` | Change the reasoning effort for this session (see "Reasoning effort") |
@@ -2006,6 +2007,47 @@ output. The advisor only sees short briefs (task, plan, diff, failing output, ev
 builder therefore costs far less than running the strong model as the builder, while it still reviews the decisions that
 matter. Compared with a single cheap model, it adds those reviews (see the table below). Explorers keep large search output
 out of the builder's history.
+
+### Prompt Director (`roles.prompt_director`, `/director`)
+
+Prompt Director is an optional pre-execution model role (disabled by default) that sits between your input and Lead/Builder.
+It runs at most once per user-initiated task to clarify **what** should be achieved and assemble concise context (recent
+conversation, Project Ledger, Capability Catalog matches, and Skills) into a structured **Task Spec (v1)**, leaving detailed
+implementation planning and execution to Lead/Builder.
+
+- **Independent of presets**: works with `single`, `advisor`, `explorers`, `full`, and `lead`, as well as `readonly` mode
+- **Immutable user prompt**: your original message is kept verbatim and always takes precedence over Director guidance; Director
+  output is appended as clearly marked non-user auxiliary guidance and shown as a collapsible timeline item
+- **Strictly read-only**: only read/search tools (including read-only `ledger` `read`/`search`, `read_file`, `search`, `glob`,
+  LSP navigation, `use_skill`, `experiments`) are exposed, bounded by `max_tool_calls`, `max_context_bytes`, and
+  `max_output_tokens`; repository files and tool outputs are wrapped as untrusted data to resist prompt injection
+- **Modes**:
+  - `auto` (default): `enhance` injects auxiliary guidance and starts execution; `passthrough` sends your prompt unchanged;
+    `clarify` asks unresolved questions before starting execution
+  - `review`: pauses with the generated Task Spec so you can `/director approve` (`a`), `/director edit <text>` (`gi`),
+    `/director skip` (run original prompt), or `/director discard` (`d`)
+- **Non-interference**: never re-runs on tool loops, Supervisor continuations, or approved `/plan` execution; Supervisor receives
+  the Task Spec as auxiliary reference without forcing unrequested work; Director tokens are tracked under role `director` and
+  count toward task/session/monthly budgets
+- **Commands**: `/director on|off|auto|review|default`, `/director <task>` (one-off), `/director approve|edit|skip|discard`,
+  `:CoagentDirector`, `/model director`
+
+```lua
+opts = {
+  roles = {
+    prompt_director = {
+      enabled = false,           -- opt-in (default: false)
+      model = nil,               -- nil: strong_model -> lead_model -> advisor_model -> critic_model -> builder_model
+      effort = 'medium',         -- 'minimal' | 'low' | 'medium' | 'high' | 'off'
+      mode = 'auto',             -- 'auto' | 'review'
+      max_tool_calls = 5,
+      max_context_bytes = 16000,
+      max_output_tokens = 2000,
+      on_error = 'passthrough',  -- 'passthrough' | 'stop'
+    },
+  },
+}
+```
 
 ### Lead and worker (`roles.preset = 'lead'`)
 
