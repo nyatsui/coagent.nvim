@@ -411,11 +411,17 @@ function M.after_turn(ctrl, gen, answer)
   end
 
   if not t.supervisor_advisor then
+    local Research = require('coagent.agent.research')
+    local rcfg = Research.resolve(ctrl.config, ctrl.session)
+    local sup_prompt = M.PROMPT
+    if rcfg.enabled and rcfg.scientific_review ~= false then
+      sup_prompt = sup_prompt .. Research.SCIENTIFIC_REVIEW_RUBRIC
+    end
     t.supervisor_advisor = Advisor.new(ctrl, {
       who = 'Supervisor',
       role = 'supervisor',
       model = model,
-      prompt = M.PROMPT,
+      prompt = sup_prompt,
       step_limit = M.STEP_LIMIT,
       opts = opts,
     })

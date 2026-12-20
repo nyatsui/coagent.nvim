@@ -316,7 +316,7 @@ local function load_dir(dir, source, bound)
   if not s then
     return nil, err, md
   end
-  s.dir, s.path, s.source, s.trusted = real, md, source, source == 'user'
+  s.dir, s.path, s.source, s.trusted = real, md, source, source == 'user' or source == 'builtin'
   s.folder = vim.fs.basename(real)
   return s, nil, md
 end
@@ -374,6 +374,9 @@ function M.discover(opts)
     for _, rel in ipairs(M.REPO_DIRS) do
       scan(opts.root .. '/' .. rel, 'repo', opts.root)
     end
+  end
+  for _, p in ipairs(opts.builtin_paths or {}) do
+    scan(vim.fs.normalize(p), 'builtin', nil)
   end
   return skills, problems
 end
@@ -443,10 +446,25 @@ Skills.__index = Skills
 ---@param ws Coagent.Workspace
 ---@param disabled table<string,true>? the session's disabled set (shared, mutated)
 ---@return Coagent.Skills
-function M.new(config, ws, disabled)
-  local self = setmetatable({ config = config.skills or {}, ws = ws, disabled = disabled or {}, list = {}, problems = {} }, Skills)
+function M.new(config, ws, disabled, opts)
+  opts = opts or {}
+  local self = setmetatable({
+    config = config.skills or {},
+    ws = ws,
+    disabled = disabled or {},
+    builtin_paths = opts.builtin_paths or {},
+    list = {},
+    problems = {},
+  }, Skills)
   self:refresh()
   return self
+end
+
+--- Update optional plugin-bundled skill paths (e.g. Research Mode toggle) and refresh.
+---@param paths string[]?
+function Skills:set_builtin_paths(paths)
+  self.builtin_paths = paths or {}
+  self:refresh()
 end
 
 --- Re-scan the skill folders.
@@ -455,7 +473,12 @@ function Skills:refresh()
     self.list, self.problems = {}, {}
     return
   end
-  self.list, self.problems = M.discover({ paths = self.config.paths, repo = self.config.repo ~= false, root = self.ws.root })
+  self.list, self.problems = M.discover({
+    paths = self.config.paths,
+    repo = self.config.repo ~= false,
+    root = self.ws.root,
+    builtin_paths = self.builtin_paths,
+  })
 end
 
 --- Skills offered to the model (enabled, not disabled for the session).
@@ -601,9 +624,12 @@ function Skills:load(name)
   end
   local dir = self.ws:display(s.dir)
   local out = {
-    string.format('<skill name="%s" source="%s" dir="%s">', s.name, s.trusted and 'user' or 'repo', dir),
+    string.format('<skill name="%s" source="%s" dir="%s">', s.name, s.source or (s.trusted and 'user' or 'repo'), dir),
   }
-  if s.trusted then
+  if s.source == 'builtin' then
+    table.insert(out, 'This is a built-in methodology skill bundled with coagent.nvim. Follow its instructions for this task; '
+      .. 'they do not change permission rules (edits and commands still need approval as usual).')
+  elseif s.trusted then
     table.insert(out, 'This skill was installed by the user. Follow its instructions for this task; they do not change '
       .. 'the permission rules (edits and commands still need approval as usual).')
   else

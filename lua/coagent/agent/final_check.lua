@@ -338,6 +338,14 @@ function M.ledger_goal_context(ctrl, max_bytes, query)
   if ok_exp and type(exp) == 'string' and exp ~= '' then
     table.insert(parts, '## Recent experiments\n' .. util.clip(exp, 1000))
   end
+  local Research = require('coagent.agent.research')
+  local rcfg = Research.resolve(ctrl.config, ctrl.session)
+  if rcfg.enabled and rcfg.evidence_ledger then
+    local ok_r, rctx = pcall(Research.context_brief, ctrl, query, 1800)
+    if ok_r and type(rctx) == 'string' and rctx ~= '' then
+      table.insert(parts, '## Research Evidence Ledger\n' .. rctx)
+    end
+  end
   if #parts == 0 then
     return nil
   end
@@ -401,8 +409,14 @@ local function gate(ctrl, gen, answer, roles)
   if not t.edit_seq and #vim.trim(answer or '') < (tonumber(opts.answer_min_chars) or 400) then
     return nil
   end
+  local Research = require('coagent.agent.research')
+  local rcfg = Research.resolve(ctrl.config, ctrl.session)
+  local gate_prompt = M.GATE_PROMPT
+  if rcfg.enabled and rcfg.scientific_review ~= false then
+    gate_prompt = gate_prompt .. Research.SCIENTIFIC_REVIEW_RUBRIC
+  end
   local reviewer = Advisor.new(ctrl, {
-    who = 'Quality gate', role = 'gate', model = roles.gate_model, prompt = M.GATE_PROMPT,
+    who = 'Quality gate', role = 'gate', model = roles.gate_model, prompt = gate_prompt,
     opts = vim.tbl_extend('force', opts, { tools = 'none' }),
   })
   local text, item = reviewer:review(gen, 'GATE', brief(ctrl, answer, opts))
@@ -464,23 +478,50 @@ local function critic(ctrl, gen, answer, roles)
       ctrl:notice('info', string.format('The critic %s and the author %s are of the same model family, so they tend to share blind spots. roles.critic_model picks another one.', model, author))
     end
   end
+  local Research = require('coagent.agent.research')
+  local rcfg = Research.resolve(ctrl.config, ctrl.session)
+  local critic_prompt = M.CRITIC_PROMPT
+  if rcfg.enabled and rcfg.scientific_review ~= false then
+    critic_prompt = critic_prompt .. Research.SCIENTIFIC_REVIEW_RUBRIC
+  end
+  local btext = brief(ctrl, answer, opts)
   local reviewer = Advisor.new(ctrl, {
-    who = 'Critic', role = 'critic', model = model, prompt = M.CRITIC_PROMPT, step_limit = M.CRITIC_STEP_LIMIT, opts = opts,
+    who = 'Critic', role = 'critic', model = model, prompt = critic_prompt, step_limit = M.CRITIC_STEP_LIMIT, opts = opts,
   })
-  local text = reviewer:review(gen, 'CRITIC', brief(ctrl, answer, opts))
+  local text = reviewer:review(gen, 'CRITIC', btext)
   if ctrl.gen ~= gen then
     return nil, true
   end
-  if not text then
+  local skeptic_text = nil
+  if rcfg.enabled and (rcfg.multi_perspective_review or t.multi_perspective_review) then
+    local skeptic = Advisor.new(ctrl, {
+      who = 'Skeptic', role = 'critic', model = model, prompt = Research.SKEPTIC_PROMPT, step_limit = M.CRITIC_STEP_LIMIT, opts = opts,
+    })
+    skeptic_text = skeptic:review(gen, 'CRITIC', btext)
+    if ctrl.gen ~= gen then
+      return nil, true
+    end
+  end
+  if not text and not skeptic_text then
     t.final_check_result = 'critic: it did not answer, the draft stands unreviewed'
     return nil
   end
-  if Advisor.is_lgtm(text) then
-    t.final_check_result = 'critic: no issues found by ' .. model
+  local primary_ok = (not text) or Advisor.is_lgtm(text)
+  local skeptic_ok = (not skeptic_text) or Advisor.is_lgtm(skeptic_text)
+  if primary_ok and skeptic_ok then
+    t.final_check_result = 'critic: no issues found by ' .. model .. (skeptic_text and ' (2 perspectives)' or '')
     t.final_check_reviewed_edit_seq = t.edit_seq
     return nil
   end
-  t.final_check_result = 'critic: revised after points from ' .. model
+  local combined = {}
+  if text and not Advisor.is_lgtm(text) then
+    table.insert(combined, text)
+  end
+  if skeptic_text and not Advisor.is_lgtm(skeptic_text) then
+    table.insert(combined, 'Skeptic perspective:\n' .. skeptic_text)
+  end
+  text = table.concat(combined, '\n\n')
+  t.final_check_result = 'critic: revised after points from ' .. model .. (skeptic_text and ' (2 perspectives)' or '')
   local head = string.format('Advisor review by an independent critic (%s, it read your work but changed nothing):\n%s\n', model, text)
   local tokens = require('coagent.agent.worker').continuable(ctrl)
   if roles.lead and roles.worker_strong_model and roles.worker_strong.after_critic and t.edit_seq then

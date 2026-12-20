@@ -97,6 +97,19 @@ end, {
     return { 'on', 'off', 'auto', 'review', 'default', 'approve', 'edit', 'skip', 'discard' }
   end,
 })
+cmd('CoagentResearch', function(a)
+  local trimmed = vim.trim(a.args or '')
+  local sub = (trimmed:match('^%S+') or ''):lower()
+  local opens = { plan = true, analyze = true, review = true, report = true }
+  agent().research(a.args, { range = a.range > 0 and { a.line1, a.line2 } or nil, open = opens[sub] == true })
+end, {
+  nargs = '*',
+  range = true,
+  desc = 'Research Mode: on | off | default | mode | rq | plan | analyze | review | status | next | report | loop',
+  complete = function()
+    return { 'on', 'off', 'default', 'mode', 'rq', 'plan', 'analyze', 'review', 'status', 'next', 'report', 'loop' }
+  end,
+})
 cmd('CoagentSkills', function(a)
   agent().skills(a.args)
 end, {

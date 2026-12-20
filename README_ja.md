@@ -473,6 +473,7 @@ vim.keymap.set('x', '<leader>ai', ':CoagentInline<CR>', { desc = 'Coagent inline
 | `/supervision [light\|standard\|strict\|default]` | このセッションでアドバイザーが作業担当をどこまで監督するか（下記「監督」） |
 | `/finalcheck [off\|gate\|critic\|default] [task]` | タスクを終える前の確認: 品質ゲートと引き継ぎ（gate）、独立した批評役（critic）（下記「最後の確認」） |
 | `/director [on\|off\|auto\|review\|default\|approve\|edit\|skip\|discard\|task]` | Prompt Director: Lead / Builder の実行前に意図・台帳・Capability・Skills を整理し、読み取り専用で Task Spec を生成（下記「Prompt Director」） |
+| `/research [on\|off\|default\|mode\|rq\|plan\|analyze\|review\|status\|next\|report\|loop ...]` | Research Mode: 分野非依存の研究 Skills・Evidence Ledger（`research.md`）・実験計画/結果分析・科学的レビュー・有界 Research Loop（下記「Research Mode」） |
 | `/skills [enable\|disable <name>\|reload]` | Agent Skills の一覧（パス、user / repo）。このセッションだけ有効 / 無効を切替（下記「Agent Skills」） |
 | `/skill <name> [task]` | スキルを最初から読み込んだ状態でタスクを実行 |
 | `/exp [show\|diff\|note\|compare\|run\|watch\|unwatch ...]` | 実験ログ: 表・詳細・差分・メモ・Markdown の比較・実行の記録（ローカルのみ、リクエストなし）。実行中の `/exp run` をエージェントの見守りに渡す（下記「実験ログ」） |
@@ -1954,6 +1955,38 @@ opts = {
       max_context_bytes = 16000,
       max_output_tokens = 2000,
       on_error = 'passthrough',  -- 'passthrough' | 'stop'
+    },
+  },
+}
+```
+
+### Research Mode（`research`、`/research`）
+
+Research Mode は、科学技術研究・機械学習研究・実験的アルゴリズム開発を継続的に支援するオプトイン（既定 `research.enabled = false`）の研究プロファイルです。既存の汎用ハーネスを壊さずに **Research Profile + Evidence Ledger + 必要時のみの有界 Research Loop** のハイブリッド構成で統合しています（設計詳細は [`docs/research-mode.md`](docs/research-mode.md)）。
+
+- **通常モードへの影響ゼロ**: 無効時は同梱の研究 Skills・プロンプト・科学的レビュー基準・追加コンテキストは一切入りません。
+- **分野非依存の研究方法論 Skills（10 種同梱）**: Research Mode 有効時のみ `skills/research/*/SKILL.md` を段階的開示（`use_skill`）で利用可能になります（優先順位 `user > repo > builtin` のため、機械学習・DNN 軽量化・IMU・SLAM/VIO・センサフュージョン・3D 再構成などの分野固有 Skill は既存のユーザー/リポジトリフォルダへ独立して追加・上書き可能）。
+- **Research Ledger / Evidence Ledger（`research.md`）**: 既存 Project Ledger 内に `RQ -> H -> EP -> EXP-#* -> EV -> CLM` の追跡可能な記録と出典検証付き先行研究（`PW-*`）、否定的結果（`negative_result`）の保存、根拠欠如のローカル監査（`research_audit`）、既存実験との重複検出（LLM 消費ゼロ）を統合。
+- **Director 研究レンズ & 科学的レビュー**: Prompt Director に研究観点（`spec.research`）を付与し、`Critic` / `Supervisor` に科学的妥当性チェック（リーク・ベースライン公平性・統計妥当性・再現性・因果と相関・代替仮説・否定的結果・引用検証・過剰主張）を追加。必要時のみ 2 視点レビュー（Methodologist + Skeptic）も選択可能。
+- **実行粒度と有界 Research Loop**: `advisory`（軽量な相談）/ `planning` / `execution` / `iterative` を切替可能。反復実行（`/research loop start <目標>`）は最大反復回数・時間上限・トークン予算・仮説解決（supported/refuted）・連続新知見なし停止・研究課題変更の承認ゲートで制御されます。
+- **操作**: `/research on|off|default|status|next`、`/research mode <advisory|planning|execution|iterative>`、`/research rq <研究課題>`、`/research plan [主題]`、`/research analyze [実験]`、`/research review [--multi] [対象]`、`/research report [主題]`、`/research loop [start <目標>|stop|status]`、`:CoagentResearch`。
+
+```lua
+opts = {
+  research = {
+    enabled = false,                 -- 既定は無効（オプトイン）
+    granularity = 'advisory',        -- 'advisory' | 'planning' | 'execution' | 'iterative'
+    builtin_skills = true,           -- 有効時に同梱の skills/research/* を利用可能にする
+    evidence_ledger = true,          -- research.md（Evidence Ledger）と選択的ダイジェストを有効化
+    scientific_review = true,        -- Critic / Supervisor に科学的妥当性チェックを追加
+    multi_perspective_review = false,-- 任意: 2 視点（Methodologist + Skeptic）レビュー
+    director_lens = true,            -- Prompt Director に研究観点の整理を追加
+    loop = {
+      max_iterations = 5,
+      max_no_insight = 2,
+      max_duration_ms = 2 * 3600000,
+      require_rq_approval = true,
+      stop_on_resolved = true,
     },
   },
 }

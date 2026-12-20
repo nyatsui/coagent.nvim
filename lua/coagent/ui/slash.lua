@@ -112,6 +112,15 @@ M.COMMANDS = {
     end,
   },
   {
+    name = 'research',
+    args = '[on|off|default|mode|rq|plan|analyze|review|status|next|report|loop ...]',
+    desc = 'Research Mode: domain-agnostic research skills, Evidence Ledger, experiment planning/analysis, scientific review & bounded loop',
+    complete = { 'on', 'off', 'default', 'mode', 'rq', 'plan', 'analyze', 'review', 'status', 'next', 'report', 'loop' },
+    run = function(arg)
+      return app().research(arg)
+    end,
+  },
+  {
     name = 'learn',
     args = '[sessions] [focus]',
     desc = 'Distill durable lessons from this session (or recent sessions) into AGENTS.override.md/AGENTS.md, skills, ledger, or rules (1 request, reviewed before saving)',

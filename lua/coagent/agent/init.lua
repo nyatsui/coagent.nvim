@@ -26,7 +26,10 @@ function M.build(opts)
     perms:set_mode(opts.session.mode)
   end
   session.skills_disabled = session.skills_disabled or {}
-  local skills = Skills.new(config, ws, session.skills_disabled)
+  local Research = require('coagent.agent.research')
+  local skills = Skills.new(config, ws, session.skills_disabled, {
+    builtin_paths = Research.builtin_skill_paths(config, session),
+  })
   perms.skills = skills
   -- command prefix rules: the config's and the ones saved for this project
   perms.rules = require('coagent.agent.rules').new(config, ws.root)
@@ -49,6 +52,7 @@ function M.build(opts)
   -- entry commands of the ledger's "How to run" mark experiment runs
   experiments.ledger = c.ledger
   c.loop = require('coagent.agent.loop').new(c)
+  c.research_loop = require('coagent.agent.research_loop').new(c)
   -- deletes without approval (auto / judge): files the agent created in this
   -- session that nobody changed since
   perms.agent_created = function(abs)

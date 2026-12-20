@@ -540,7 +540,7 @@ function M.search(ledger, query, opts)
   end
   local Ledger = ledger_mod()
   local wanted = {}
-  for _, f in ipairs(opts.files or { 'capabilities', 'methods', 'decisions', 'findings', 'overview', 'audit', 'goals', 'status' }) do
+  for _, f in ipairs(opts.files or { 'capabilities', 'research', 'methods', 'decisions', 'findings', 'overview', 'audit', 'goals', 'status' }) do
     wanted[(f:gsub('%.md$', ''))] = true
   end
 
@@ -580,6 +580,28 @@ function M.search(ledger, query, opts)
           score = s,
           snippet = util.ellipsize(table.concat(detail, ' | '), 360),
           entry = cap,
+        })
+      end
+    end
+  end
+
+  if wanted.research then
+    local RL = require('coagent.agent.research_ledger')
+    local parsed = RL.parse(ledger:read('research'))
+    for _, it in ipairs(parsed.items or {}) do
+      local field_vals = {}
+      for _, v in pairs(it.fields or {}) do
+        table.insert(field_vals, tostring(v))
+      end
+      local s = score_text(it.id .. ' ' .. it.title, q, 2.8) + score_text(table.concat(field_vals, ' '), q, 2.0)
+      if s > 0 then
+        table.insert(hits, {
+          file = 'research',
+          id = it.id,
+          title = it.id .. ': ' .. it.title,
+          score = s,
+          snippet = util.ellipsize(table.concat(field_vals, ' | '), 360),
+          entry = it,
         })
       end
     end

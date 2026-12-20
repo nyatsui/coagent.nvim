@@ -114,6 +114,9 @@ function Controller:dispose()
   if self.loop then
     self.loop:stop(nil, true)
   end
+  if self.research_loop and self.research_loop:active() then
+    self.research_loop:stop('session closed')
+  end
   self:stop('dispose')
   self.processes:kill_all()
   if self.terminal then
@@ -463,6 +466,52 @@ function Controller:_set_director_pending(pending)
   self.events:emit('director', pending)
 end
 
+--- Effective Research Mode configuration (session overrides config).
+---@return table
+function Controller:research()
+  return require('coagent.agent.research').resolve(self.config, self.session)
+end
+
+--- Update Research Mode settings for this session (`/research`):
+---   opts = { enabled = bool?, granularity = string?, multi_perspective_review = bool?, reset = bool? }
+---@param opts table
+---@return boolean ok, string? err
+function Controller:set_research(opts)
+  opts = opts or {}
+  local Research = require('coagent.agent.research')
+  if opts.reset then
+    self.session.research = nil
+  else
+    if opts.enabled ~= nil and type(opts.enabled) ~= 'boolean' then
+      return false, 'expected on, off, or default'
+    end
+    if opts.granularity ~= nil and not Research.valid_granularity(opts.granularity) then
+      return false, 'unknown research granularity: ' .. tostring(opts.granularity) .. ' (' .. table.concat(Research.GRANULARITIES, ' | ') .. ')'
+    end
+    local cur = type(self.session.research) == 'table' and vim.deepcopy(self.session.research) or {}
+    if opts.enabled ~= nil then
+      cur.enabled = opts.enabled
+    end
+    if opts.granularity ~= nil then
+      cur.granularity = opts.granularity
+    end
+    if opts.multi_perspective_review ~= nil then
+      cur.multi_perspective_review = opts.multi_perspective_review == true
+    end
+    self.session.research = cur
+  end
+  if self.skills and self.skills.set_builtin_paths then
+    self.skills:set_builtin_paths(Research.builtin_skill_paths(self.config, self.session))
+  end
+  local eff = self:research()
+  if self.research_loop and self.research_loop:active() and (not eff.enabled or eff.granularity ~= 'iterative') then
+    self.research_loop:stop('Research Mode turned off or granularity changed to ' .. tostring(eff.granularity))
+  end
+  self.events:emit('research', eff)
+  self:save()
+  return true
+end
+
 --- Per-role request/token accounting (shown in :CoagentUsage), plus the
 --- running task's and the session's totals.
 function Controller:_record_role(role, model, res)
@@ -642,6 +691,9 @@ function Controller:submit(text, opts)
     end
   end
   local phase = self:plan_phase()
+  local rcfg = self:research()
+  local res_advisory = rcfg.enabled and rcfg.granularity == 'advisory' and not opts.plan_approved and not opts.allow_write
+  local res_planning = rcfg.enabled and rcfg.granularity == 'planning'
   local planning -- 'start' | 'revise' | nil: this task runs in the plan phase
   local leave_plan = false
   if opts.plan_approved then
@@ -653,7 +705,7 @@ function Controller:submit(text, opts)
     planning = 'revise'
   elseif opts.skip_plan then
     leave_plan = phase == 'planning'
-  elseif opts.plan or phase == 'planning' or (self.config.plan and self.config.plan.default and not opts.readonly) then
+  elseif opts.plan or phase == 'planning' or (res_planning and not opts.readonly) or (self.config.plan and self.config.plan.default and not opts.readonly) then
     planning = 'start'
   end
   if self.machine.current == S.PAUSED then
@@ -669,7 +721,7 @@ function Controller:submit(text, opts)
   if self.session.title == 'New session' then
     self.session.title = util.ellipsize((text:gsub('\n.*', '')), 80)
   end
-  self.permissions:set_task_readonly(opts.readonly or planning ~= nil)
+  self.permissions:set_task_readonly(opts.readonly or res_advisory or planning ~= nil)
   -- the checkpoint keeps the plan state from before this prompt (/rewind)
   self.session:checkpoint(opts.input or text)
   local note = self.session.rewind_note
@@ -751,6 +803,19 @@ function Controller:submit(text, opts)
       content = content .. '\n\n' .. digest
       user_item.ledger = rev
       self:_update(user_item)
+    end
+    -- Research Evidence Ledger selective digest (only when Research Mode is active
+    -- and research.md has entries whose rev differs from the last one in session.messages)
+    local rcfg_cur = self:research()
+    if rcfg_cur.enabled and rcfg_cur.evidence_ledger and self.ledger then
+      local RL = require('coagent.agent.research_ledger')
+      local rdigest = RL.digest(self.ledger, { query = text, max_bytes = 2200 })
+      if rdigest and rdigest ~= '' then
+        local rrev = vim.fn.sha256(rdigest):sub(1, 12)
+        if RL.injected_rev(self.session.messages) ~= rrev then
+          content = content .. '\n\n<research_ledger rev="' .. rrev .. '">\n' .. rdigest .. '\n</research_ledger>'
+        end
+      end
     end
     -- what the user typed (not a text the agent generated, like a plan
     -- approval): summaries keep it word for word
@@ -871,6 +936,7 @@ function Controller:submit(text, opts)
     strong = strong,
     final_check = opts.final_check,
     supervisor = opts.supervisor,
+    multi_perspective_review = opts.multi_perspective_review or nil,
   })
 end
 
@@ -1357,6 +1423,9 @@ function Controller:stop(reason)
   if reason ~= 'dispose' then
     -- queued follow-ups go back to the input instead of starting a task
     self:clear_queue({ restore = true })
+  end
+  if self.research_loop and self.research_loop:active() and reason ~= 'dispose' then
+    self.research_loop:stop('stopped by user')
   end
   if self.compacting then
     -- a `/compact summary` request (the agent itself is idle)
@@ -2071,6 +2140,13 @@ function Controller:_start(body, extra)
     usage = Usage.new(),
     item_start = #self.session.items, -- the task's user item (ledger: experiments of this task)
     msg_start = #self.session.messages + 1, -- first message of this task (advisor evidence)
+    exp_id_start = (function()
+      if self.experiments and self.experiments:enabled() then
+        local list = self.experiments:list() or {}
+        return #list > 0 and (list[#list].id or 0) or 0
+      end
+      return 0
+    end)(),
     -- advisor checkpoints of this task: counts per verdict and the list
     sup = { lgtm = 0, points = 0, block = 0, list = {} },
   }
@@ -3514,7 +3590,9 @@ function Controller:_request(gen)
   local hfeatures = Harness.features(self.config, self.session)
   local term = self:attached_terminal()
   local term_key = term and (':' .. tostring(term.tag) .. ':' .. tostring(term.root) .. ':' .. (term.shared and '1' or '0')) or ''
-  local key = Harness.signature(self.config, self.session) .. ':' .. (planning and 'plan' or mode) .. term_key
+  local Research = require('coagent.agent.research')
+  local research_cfg = Research.resolve(self.config, self.session)
+  local key = Harness.signature(self.config, self.session) .. ':' .. Research.signature(self.config, self.session) .. ':' .. (planning and 'plan' or mode) .. term_key
   if not self.task.system_prompt or self.task.system_mode ~= key then
     local prompt_opts = {
       root = self.ws.root,
@@ -3528,6 +3606,7 @@ function Controller:_request(gen)
       lead_hands = self:roles().lead_hands,
       lead_roles = self:roles(),
       todo = not planning and hfeatures.todo and require('coagent.agent.todo').enabled(self.config),
+      research = research_cfg,
       features = hfeatures,
       config = self.config,
       terminal = term,
@@ -4871,6 +4950,36 @@ function Controller:_finish_now(state, info)
     end)
   end
   self:_ledger_after_task(state, summary, t)
+  -- Research Mode traceability check: if new experiment(s) ran in this task
+  -- without Research Ledger linkage, surface a concise, zero-LLM warning.
+  local rcfg_done = self:research()
+  if
+    rcfg_done.enabled
+    and rcfg_done.evidence_ledger
+    and state == S.COMPLETED
+    and not summary.plan
+    and not summary.director_review
+    and not summary.director_clarify
+    and self.experiments
+    and self.experiments:enabled()
+  then
+    local RL = require('coagent.agent.research_ledger')
+    local unlinked = RL.unlinked_experiments(self.ledger, self.experiments, { since_id = t.exp_id_start or 0 })
+    if #unlinked > 0 then
+      local ids = {}
+      for _, u in ipairs(unlinked) do
+        table.insert(ids, 'EXP-#' .. tostring(u.id) .. (u.name and (' (' .. u.name .. ')') or ''))
+      end
+      self:notice(
+        'warn',
+        string.format(
+          'Research traceability: %s ran without Hypothesis/Plan/Evidence linkage in research.md. Run `/research analyze #%d` or record linked `EV-*` / `H-*` entries.',
+          table.concat(ids, ', '),
+          unlinked[1].id
+        )
+      )
+    end
+  end
   self:save()
   if self.store and self.config.session.persist then
     pcall(self.store.prune, self.store, self.session.root, self.config.session.max_saved_sessions or 50)

@@ -124,6 +124,9 @@ Check the setup with |:checkhealth| coagent.
 :CoagentDirector [arg]        Prompt Director: on | off | auto | review |
                               default | approve | edit | skip | discard, or
                               <task> for one run. See |coagent-director|.
+:CoagentResearch [arg]        Research Mode: on | off | default | mode | rq |
+                              plan | analyze | review | status | next |
+                              report | loop. See |coagent-research|.
 
 :CoagentSupervision [level]
                          How closely the advisor supervises the builder in
@@ -1766,6 +1769,29 @@ and execution to Lead/Builder.
   - Strictly read-only tools (ledger limited to read/search; no edits/exec).
   - Never re-runs on tool loops, Supervisor continuations, or approved plans.
   - Usage is tracked under role `director` and counted in all budgets.
+
+                                                    *coagent-research*
+`research` (opt-in, default `enabled = false`) activates Research Mode using a
+hybrid architecture (Research Profile + Evidence Ledger + optional bounded
+Research Loop) without changing normal mode behavior.
+
+  Commands:
+    /research on | off | default | status | next
+    /research mode <advisory|planning|execution|iterative>
+    /research rq <question>          Record/list Research Questions (RQ-*)
+    /research plan [topic]           Design non-duplicate falsifiable EP-* plan
+    /research analyze [exp]          Analyze results separating facts/inferences
+    /research review [--multi] [t]   Read-only scientific critical review
+    /research report [topic]         Draft Evidence Ledger grounded report
+    /research loop [start|stop|status] Bounded iterative research cycles
+
+  Features:
+  - 10 bundled domain-agnostic skills (`skills/research/*`, `user > repo > builtin`)
+  - Evidence Ledger (`research.md` in existing Ledger): `RQ -> H -> EP -> EXP -> EV -> CLM`,
+    verified citations (`PW-*`), negative results, local integrity audit & dedup
+  - Scientific validity criteria in Critic & Supervisor (+ optional Skeptic pass)
+  - Research Loop guards: max_iterations, max_duration_ms, budgets, hypothesis
+    resolved stop, consecutive no-new-insight brake, RQ-change approval gate
 
                                                     *coagent-finalcheck*
 `roles.preset` decides who works during a task. `roles.final_check` decides how

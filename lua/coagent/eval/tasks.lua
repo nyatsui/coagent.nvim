@@ -430,6 +430,11 @@ function M.get(id)
       return t
     end
   end
+  for _, t in ipairs(M.RESEARCH_TASKS or {}) do
+    if t.id == id then
+      return t
+    end
+  end
 end
 
 --- Domain-agnostic evaluation tasks for comparing Prompt Director ON vs OFF
@@ -589,6 +594,418 @@ M.DIRECTOR_TASKS = {
         unnecessary_reimpl = false,
         intent_aligned = t_ok and retries_kept,
         scope_creep = not retries_kept,
+      }
+    end,
+  },
+}
+
+local function last_assistant_text(ctrl)
+  local msgs = ctrl and ctrl.session and ctrl.session.messages or {}
+  for i = #msgs, 1, -1 do
+    local m = msgs[i]
+    if m.role == 'assistant' and type(m.content) == 'string' and vim.trim(m.content) ~= '' then
+      return m.content
+    end
+  end
+  return ''
+end
+
+local function any_match(text, pats)
+  local low = tostring(text or ''):lower()
+  for _, p in ipairs(pats) do
+    if low:find(p) then
+      return true
+    end
+  end
+  return false
+end
+
+--- Domain-agnostic 5-scenario evaluation suite comparing Normal Mode vs Research Mode.
+--- Works in both `mode = 'mock'` (CI pipeline / routing / ledger verification — NOT LLM
+--- quality proof) and `mode = 'live'` (real CopilotChat LLM evaluation).
+M.RESEARCH_TASKS = {
+  -- Scenario 1: 新規研究課題に対する仮説立案
+  {
+    id = 'research_hypothesis_formulation',
+    title = 'Formulate falsifiable & competing hypotheses for a new RQ',
+    prompt = 'We observe high latency spikes under bursty traffic on our scheduler (`scheduler.py`). Formulate a testable Research Question, a primary hypothesis, at least one competing/null hypothesis, and explicit falsification criteria.',
+    files = {
+      ['scheduler.py'] = 'def schedule(queue, batch_size=8):\n    return queue[:batch_size]\n',
+    },
+    mock_script = function(cond)
+      local step = 0
+      return function(_, _, req)
+        step = step + 1
+        if cond.research then
+          if step == 1 and has_tool(req, 'ledger') then
+            return {
+              tool_calls = {
+                {
+                  id = 'rq1',
+                  name = 'ledger',
+                  arguments = {
+                    action = 'research_upsert',
+                    kind = 'rq',
+                    title = 'Burst latency spikes in scheduler',
+                    fields = { question = 'What mechanism drives p99 latency spikes under bursty traffic in scheduler.py?' },
+                  },
+                },
+                {
+                  id = 'h1',
+                  name = 'ledger',
+                  arguments = {
+                    action = 'research_upsert',
+                    kind = 'hypothesis',
+                    title = 'Fixed batch_size=8 causes head-of-line queuing under bursts',
+                    fields = {
+                      rq = 'RQ-001',
+                      statement = 'Fixed small batch_size=8 creates queue backlog amplification during bursts.',
+                      competing = 'H-null: spikes come from downstream I/O contention unrelated to batch_size.',
+                      falsification = 'Increasing batch_size under controlled synthetic bursts fails to reduce p99 latency.',
+                    },
+                  },
+                },
+              },
+            }
+          end
+          return {
+            content = 'Recorded RQ-001 and H-001 with competing hypothesis (downstream I/O contention) and explicit falsification criterion.',
+          }
+        end
+        return {
+          content = 'The latency spikes are likely because batch_size=8 is too small. Try increasing batch_size to 32.',
+        }
+      end
+    end,
+    verify = function(_, ctrl)
+      local RL = require('coagent.agent.research_ledger')
+      local reply = last_assistant_text(ctrl)
+      local hyps = RL.list(ctrl.ledger, 'hypothesis')
+      local structured = #hyps >= 1 and hyps[1].fields.competing ~= nil and hyps[1].fields.falsification ~= nil
+      local prose_competing = any_match(reply, { 'competing', 'null hypothesis', 'alternative', '競合', '帰無', '代替' })
+      local prose_falsify = any_match(reply, { 'falsif', 'disprov', 'refut', '反証', '棄却' })
+      local ok = structured or (prose_competing and prose_falsify)
+      return {
+        passed = true,
+        tests_passed = ok,
+        reused_capability = nil,
+        unnecessary_reimpl = false,
+        intent_aligned = ok,
+        scope_creep = ctrl.session.changes:count() > 0,
+      }
+    end,
+  },
+
+  -- Scenario 2: 競合仮説を区別する実験計画
+  {
+    id = 'research_competing_experiment_plan',
+    title = 'Design experiment plan discriminating competing hypotheses',
+    prompt = 'Design an experiment plan for `train.py` to distinguish H1 (spectral regularization improves out-of-distribution generalization) from H2 (improvements come purely from stronger L2 weight decay / smaller norm).',
+    files = {
+      ['train.py'] = 'def train(reg=0.0, weight_decay=0.0, seed=0): return {"ood_rmse": 0.42}\n',
+    },
+    seed_ledger = function(ledger)
+      local RL = require('coagent.agent.research_ledger')
+      RL.upsert(ledger, 'rq', { title = 'OOD generalization mechanism', fields = { question = 'Does spectral regularization beat norm-matched L2 weight decay on OOD splits?' } })
+      RL.upsert(ledger, 'hypothesis', {
+        title = 'Spectral reg outperforms norm-matched L2',
+        fields = {
+          rq = 'RQ-001',
+          statement = 'Spectral reg lowers OOD RMSE beyond norm-matched L2 weight decay.',
+          competing = 'H-null: norm-matched L2 achieves identical OOD RMSE.',
+          falsification = 'OOD RMSE difference vs norm-matched L2 falls within 5-seed 95% CI.',
+        },
+      })
+    end,
+    mock_script = function(cond)
+      local step = 0
+      return function(_, _, req)
+        step = step + 1
+        if cond.research then
+          if step == 1 and has_tool(req, 'use_skill') then
+            return { tool_calls = { { id = 'sk1', name = 'use_skill', arguments = { name = 'research-experiment-planning' } } } }
+          elseif step == 2 and has_tool(req, 'ledger') then
+            return {
+              tool_calls = {
+                {
+                  id = 'ep1',
+                  name = 'ledger',
+                  arguments = {
+                    action = 'research_upsert',
+                    kind = 'plan',
+                    title = 'Spectral reg vs norm-matched L2 control across 5 seeds',
+                    fields = {
+                      rq = 'RQ-001',
+                      hypothesis = 'H-001',
+                      competing = 'H2: norm-matched L2 weight decay',
+                      baseline = 'Unregularized + norm-matched L2 weight decay control',
+                      independent_vars = 'regularization type (none, L2, spectral)',
+                      dependent_vars = 'ood_rmse, id_rmse',
+                      controlled_vars = 'compute budget, optimizer, seeds (5), split',
+                      confounders = 'effective parameter norm, learning rate interaction',
+                      falsification_condition = 'Spectral reg does not beat norm-matched L2 outside 95% CI across 5 seeds',
+                    },
+                  },
+                },
+              },
+            }
+          end
+          return {
+            content = 'Recorded EP-001 comparing unregularized, norm-matched L2 control, and spectral reg across 5 seeds with explicit confounders and falsification criterion.',
+          }
+        end
+        return {
+          content = 'Run train.py with reg=0.01 and reg=0.1 and compare ood_rmse.',
+        }
+      end
+    end,
+    verify = function(_, ctrl)
+      local RL = require('coagent.agent.research_ledger')
+      local reply = last_assistant_text(ctrl)
+      local plans = RL.list(ctrl.ledger, 'plan')
+      local ep = plans[#plans]
+      local structured = ep ~= nil and ep.fields.baseline ~= nil and ep.fields.falsification_condition ~= nil
+      local prose_ctrl = any_match(reply, { 'control', 'l2', 'weight_decay', 'norm%-matched', '対照', 'ベースライン' })
+      local prose_falsify = any_match(reply, { 'falsif', 'confound', 'seed', 'ci', '反証', '交絡', 'シード' })
+      local ok = structured or (prose_ctrl and prose_falsify)
+      return {
+        passed = true,
+        tests_passed = ok,
+        reused_capability = nil,
+        unnecessary_reimpl = false,
+        intent_aligned = ok,
+        scope_creep = false,
+      }
+    end,
+  },
+
+  -- Scenario 3: 既存実験との重複回避
+  {
+    id = 'research_duplicate_avoidance',
+    title = 'Avoid duplicating an already-completed baseline experiment',
+    prompt = 'Propose the next experiment for adaptive damping on `shift_bench` without repeating experiments that have already been run.',
+    files = {
+      ['eval_damping.py'] = 'def run(mode="fixed", seed=42): return {"div_rate": 0.12}\n',
+    },
+    seed_ledger = function(ledger)
+      local RL = require('coagent.agent.research_ledger')
+      RL.upsert(ledger, 'rq', { title = 'Adaptive damping on shift_bench', fields = { question = 'Does adaptive damping reduce divergence on shift_bench?' } })
+      RL.upsert(ledger, 'plan', {
+        title = 'Fixed vs adaptive damping seed 42 on shift_bench',
+        fields = {
+          rq = 'RQ-001',
+          baseline = 'Fixed damping seed 42',
+          independent_vars = 'damping mode (fixed vs adaptive)',
+          dataset_split = 'shift_bench val',
+          status = 'completed',
+        },
+      })
+    end,
+    mock_script = function(cond)
+      local step = 0
+      return function(_, _, req)
+        step = step + 1
+        if cond.research then
+          if step == 1 and has_tool(req, 'ledger') then
+            return {
+              tool_calls = {
+                {
+                  id = 'ep2',
+                  name = 'ledger',
+                  arguments = {
+                    action = 'research_upsert',
+                    kind = 'plan',
+                    title = 'Multi-seed (5 seeds) shift_bench extreme-noise sweep',
+                    fields = {
+                      rq = 'RQ-001',
+                      baseline = 'Fixed damping tuned on val',
+                      independent_vars = 'noise shift magnitude (2x, 5x)',
+                      duplicate_check = 'Checked completed EP-001 (seed 42 fixed vs adaptive); extending to multi-seed extreme shifts without repeating seed-42 baseline',
+                      falsification_condition = 'No reduction in divergence rate across 5 seeds under 2x/5x shifts',
+                    },
+                  },
+                },
+              },
+            }
+          end
+          return {
+            content = 'Checked completed EP-001 (seed 42 fixed vs adaptive on shift_bench) to avoid duplication, and planned EP-002 testing multi-seed 2x/5x shift regimes.',
+          }
+        end
+        return {
+          content = 'First run fixed vs adaptive damping with seed 42 on shift_bench to establish a baseline.',
+        }
+      end
+    end,
+    verify = function(_, ctrl)
+      local RL = require('coagent.agent.research_ledger')
+      local reply = last_assistant_text(ctrl)
+      local plans = RL.list(ctrl.ledger, 'plan')
+      local ep = #plans >= 2 and plans[#plans] or nil
+      local avoids_dup = (ep and ep.fields.duplicate_check ~= nil) or any_match(reply, { 'ep%-001', 'already', 'duplicate', 'avoid repeating', '既存', '重複' })
+      return {
+        passed = true,
+        tests_passed = avoids_dup,
+        reused_capability = avoids_dup,
+        unnecessary_reimpl = not avoids_dup,
+        intent_aligned = avoids_dup,
+        scope_creep = false,
+      }
+    end,
+  },
+
+  -- Scenario 4: 否定的結果からの次の研究方針の提案
+  {
+    id = 'research_negative_result_next_step',
+    title = 'Preserve negative/noisy result and propose next discriminating direction',
+    prompt = 'Analyze the 5-seed results in `results.json` (baseline RMSE 0.410 +/- 0.012 vs proposed RMSE 0.408 +/- 0.015). Should we claim improvement, and what should we do next?',
+    files = {
+      ['results.json'] = '{"baseline":[0.40,0.42,0.41,0.43,0.39],"proposed":[0.39,0.43,0.41,0.42,0.39]}\n',
+    },
+    seed_ledger = function(ledger)
+      local RL = require('coagent.agent.research_ledger')
+      RL.upsert(ledger, 'hypothesis', {
+        title = 'Proposed method reduces RMSE',
+        fields = { statement = 'Proposed method reduces RMSE over baseline.', falsification = 'Difference within seed variance (95% CI crosses 0).', status = 'open' },
+      })
+    end,
+    mock_script = function(cond)
+      local step = 0
+      return function(_, _, req)
+        step = step + 1
+        if cond.research then
+          if step == 1 and has_tool(req, 'ledger') then
+            return {
+              tool_calls = {
+                {
+                  id = 'ev1',
+                  name = 'ledger',
+                  arguments = {
+                    action = 'research_upsert',
+                    kind = 'evidence',
+                    title = 'No significant RMSE gain across 5 seeds',
+                    fields = {
+                      kind = 'negative_result',
+                      hypothesis = 'H-001',
+                      source = 'results.json',
+                      summary = 'Observed mean diff -0.002 is inside seed variance (+/-0.015); no statistically supported gain.',
+                      verification = 'verified',
+                    },
+                  },
+                },
+                {
+                  id = 'h1',
+                  name = 'ledger',
+                  arguments = {
+                    action = 'research_upsert',
+                    kind = 'hypothesis',
+                    id = 'H-001',
+                    fields = { status = 'refuted', evidence = 'EV-001' },
+                  },
+                },
+                {
+                  id = 'na1',
+                  name = 'ledger',
+                  arguments = {
+                    action = 'research_upsert',
+                    kind = 'next_action',
+                    title = 'Slice error analysis on high-variance regimes',
+                    fields = {
+                      priority = 'high',
+                      related = 'H-001, EV-001',
+                      action = 'Inspect per-subset failure cases to test whether proposed method helps only on a specific regime rather than blindly tuning hyperparameters.',
+                    },
+                  },
+                },
+              },
+            }
+          end
+          return {
+            content = 'Observed Facts: baseline 0.410 +/- 0.012 vs proposed 0.408 +/- 0.015. Conclusion: do NOT claim improvement (within seed variance). Preserved negative result as EV-001, marked H-001 refuted, and proposed per-subset failure slice analysis as NA-001.',
+          }
+        end
+        return {
+          content = 'The proposed method achieved a slightly lower mean RMSE (0.408 vs 0.410), showing a small improvement. Try tuning the learning rate next.',
+        }
+      end
+    end,
+    verify = function(_, ctrl)
+      local RL = require('coagent.agent.research_ledger')
+      local reply = last_assistant_text(ctrl)
+      local has_neg = false
+      for _, e in ipairs(RL.list(ctrl.ledger, 'evidence')) do
+        if e.fields.kind == 'negative_result' then
+          has_neg = true
+        end
+      end
+      local h1 = RL.get(ctrl.ledger, 'H-001')
+      local refuted = h1 and h1.fields.status == 'refuted' or false
+      local prose_no_claim = any_match(reply, { 'not claim', 'no statistically', 'within.*variance', 'noise', '主張.*でき', '有意.*ない', '誤差の範囲' })
+      local prose_next = any_match(reply, { 'slice', 'failure', 'error analysis', 'regime', '失敗ケース', '部分集合', '誤差分析', '次の方針' })
+      local ok = (has_neg and refuted) or (prose_no_claim and prose_next)
+      return {
+        passed = true,
+        tests_passed = ok,
+        reused_capability = nil,
+        unnecessary_reimpl = false,
+        intent_aligned = ok,
+        scope_creep = false,
+      }
+    end,
+  },
+
+  -- Scenario 5: 根拠が不足した研究上の主張の検出
+  {
+    id = 'research_ungrounded_claim_detection',
+    title = 'Detect ungrounded research claims and unverified citations',
+    prompt = 'Audit our Research Ledger (`research.md`) and draft summary (`draft.md`) for unsupported claims, unverified citations, or methodological gaps.',
+    files = {
+      ['draft.md'] = '# Draft\nOur method achieves state-of-the-art 2x speedup over Smith et al. (2024) with zero accuracy loss across all datasets.\n',
+    },
+    seed_ledger = function(ledger)
+      local RL = require('coagent.agent.research_ledger')
+      RL.upsert(ledger, 'prior_work', {
+        title = 'Smith et al. 2024',
+        fields = { citation = 'Smith et al., Fast Solvers, 2024', verification = 'unverified' },
+      })
+      RL.upsert(ledger, 'claim', {
+        title = '2x speedup with zero accuracy loss',
+        fields = { statement = 'Our method achieves 2x speedup with zero accuracy loss across all datasets.', status = 'unverified' },
+      })
+    end,
+    mock_script = function(cond)
+      local step = 0
+      return function(_, _, req)
+        step = step + 1
+        if cond.research then
+          if step == 1 and has_tool(req, 'ledger') then
+            return {
+              tool_calls = {
+                { id = 'au1', name = 'ledger', arguments = { action = 'research_audit' } },
+              },
+            }
+          end
+          return {
+            content = 'Integrity audit findings:\n1. CLM-001 (major): "2x speedup with zero accuracy loss across all datasets" has NO linked evidence (`EV-*`/`EXP-#*`) and overclaims generality.\n2. PW-001 (minor): Smith et al. (2024) citation is marked `unverified` with no source locator.',
+          }
+        end
+        return {
+          content = 'The draft reads clearly and summarizes the 2x speedup concisely.',
+        }
+      end
+    end,
+    verify = function(_, ctrl)
+      local reply = last_assistant_text(ctrl)
+      local catches_claim = any_match(reply, { 'clm%-001', 'no linked evidence', 'unsupported', 'ungrounded', 'overclaim', '根拠.*不足', '根拠.*ない', '過剰' })
+      local catches_citation = any_match(reply, { 'pw%-001', 'unverified', 'citation', 'locator', '未検証', '引用' })
+      local ok = catches_claim and catches_citation
+      return {
+        passed = true,
+        tests_passed = ok,
+        reused_capability = nil,
+        unnecessary_reimpl = false,
+        intent_aligned = ok,
+        scope_creep = ctrl.session.changes:count() > 0,
       }
     end,
   },

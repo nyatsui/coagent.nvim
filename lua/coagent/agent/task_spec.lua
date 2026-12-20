@@ -144,6 +144,20 @@ function M.validate(obj)
     spec[field] = clean_list(obj[field])
   end
 
+  -- Optional Research Mode sub-object (backward-compatible; omitted when empty)
+  if type(obj.research) == 'table' and not vim.islist(obj.research) then
+    local r = {}
+    r.research_question = clean_str(obj.research.research_question, 1000)
+    r.next_experiment = clean_str(obj.research.next_experiment, 1500)
+    r.priority = clean_str(obj.research.priority, 40)
+    for _, rf in ipairs({ 'known_facts', 'open_questions', 'hypotheses', 'competing_hypotheses', 'stop_criteria' }) do
+      r[rf] = clean_list(obj.research[rf])
+    end
+    if next(r) ~= nil then
+      spec.research = r
+    end
+  end
+
   if action == 'enhance' and not (spec.execution_prompt or spec.objective) then
     return nil, 'action "enhance" requires non-empty execution_prompt or objective'
   end
@@ -249,6 +263,25 @@ function M.format_for_execution(spec, opts)
     table.insert(lines, '')
     push_list(lines, 'Assumptions (verify if uncertain)', spec.assumptions)
   end
+  if type(spec.research) == 'table' then
+    local r = spec.research
+    table.insert(lines, '')
+    table.insert(lines, 'Research framing:')
+    if r.research_question then
+      table.insert(lines, '- Research Question: ' .. r.research_question)
+    end
+    if r.priority then
+      table.insert(lines, '- Priority: ' .. r.priority)
+    end
+    if r.next_experiment then
+      table.insert(lines, '- Proposed Next Investigation/Experiment: ' .. r.next_experiment)
+    end
+    push_list(lines, 'Known facts', r.known_facts)
+    push_list(lines, 'Hypotheses to test', r.hypotheses)
+    push_list(lines, 'Competing hypotheses', r.competing_hypotheses)
+    push_list(lines, 'Open research questions', r.open_questions)
+    push_list(lines, 'Stop criteria', r.stop_criteria)
+  end
   table.insert(lines, '</prompt_director_guidance>')
   return util.redact(table.concat(lines, '\n'))
 end
@@ -273,6 +306,15 @@ function M.format_for_supervisor(spec, max_bytes)
   push_list(lines, 'Verification methods', spec.verification_methods)
   push_list(lines, 'Assumptions', spec.assumptions)
   push_list(lines, 'Unresolved questions', spec.unresolved_questions)
+  if type(spec.research) == 'table' then
+    local r = spec.research
+    if r.research_question then
+      table.insert(lines, 'Research Question: ' .. r.research_question)
+    end
+    push_list(lines, 'Hypotheses', r.hypotheses)
+    push_list(lines, 'Competing hypotheses', r.competing_hypotheses)
+    push_list(lines, 'Stop criteria', r.stop_criteria)
+  end
   if #lines <= 1 then
     return nil
   end
@@ -312,6 +354,24 @@ function M.format_display(spec)
     { 'Assumptions', spec.assumptions },
     { 'Questions for You', spec.unresolved_questions },
   }
+  if type(spec.research) == 'table' then
+    local r = spec.research
+    if r.research_question then
+      table.insert(sections, { 'Research Question', { r.research_question } })
+    end
+    if r.hypotheses then
+      table.insert(sections, { 'Hypotheses', r.hypotheses })
+    end
+    if r.competing_hypotheses then
+      table.insert(sections, { 'Competing Hypotheses', r.competing_hypotheses })
+    end
+    if r.next_experiment then
+      table.insert(sections, { 'Next Experiment', { r.next_experiment } })
+    end
+    if r.stop_criteria then
+      table.insert(sections, { 'Stop Criteria', r.stop_criteria })
+    end
+  end
   for _, sec in ipairs(sections) do
     local list = sec[2]
     if list and #list > 0 then

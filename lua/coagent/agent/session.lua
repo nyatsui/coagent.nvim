@@ -19,6 +19,7 @@ local M = {}
 ---@field mode string?
 ---@field harness_profile string? 'standard'|'compact'|'minimal' override for this session
 ---@field harness_features table<string, any>? per-feature overrides for this session
+---@field research table? Research Mode overrides for this session ({enabled, granularity, ...})
 ---@field messages table[]
 ---@field items table[]
 ---@field changes Coagent.Changes
@@ -276,6 +277,7 @@ function Session:serialize(opts)
     mode = self.mode,
     harness_profile = self.harness_profile,
     harness_features = self.harness_features and next(self.harness_features) and vim.deepcopy(self.harness_features) or nil,
+    research = self.research and next(self.research) and vim.deepcopy(self.research) or nil,
     status = self.status,
     pause_reason = self.pause_reason,
     next_item = self.next_item,
@@ -346,6 +348,7 @@ function M.deserialize(data)
   s.compact_summary = data.compact_summary
   s.context_ops = data.context_ops
   s.roles = data.roles
+  s.research = type(data.research) == 'table' and data.research or nil
   s.role_stats = data.role_stats
   s.usage_totals = data.usage_totals
   s.budget = data.budget

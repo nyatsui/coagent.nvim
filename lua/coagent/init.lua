@@ -1202,6 +1202,217 @@ function M.director(arg, opts)
   return true
 end
 
+--- One line describing effective Research Mode state.
+---@param c Coagent.Controller
+---@return string
+function M._research_text(c)
+  local r = c:research()
+  if not r.enabled then
+    return string.format('Research Mode: off (granularity: %s). /research on enables research skills, Evidence Ledger, and scientific review.', tostring(r.granularity))
+  end
+  local lstat = c.research_loop and c.research_loop:active()
+      and string.format('; loop active (%d/%d)', c.research_loop.iteration, c.research_loop.max_iterations)
+    or ''
+  return string.format(
+    'Research Mode: on (granularity: %s, builtin_skills: %s, scientific_review: %s%s%s).',
+    tostring(r.granularity),
+    r.builtin_skills ~= false and 'on' or 'off',
+    r.scientific_review ~= false and 'on' or 'off',
+    r.multi_perspective_review and ', multi_review: on' or '',
+    lstat
+  )
+end
+
+--- `/research [on|off|default|status|next|mode <g>|rq <text>|plan [topic]|analyze [exp]|review [--multi] [target]|report [topic]|loop [start <goal>|stop|status]]`
+---@param arg string?
+---@param opts {range:integer[]?, open:boolean?}?
+---@return boolean ok
+function M.research(arg, opts)
+  opts = opts or {}
+  local c = M.controller()
+  local Research = require('coagent.agent.research')
+  local ResearchLedger = require('coagent.agent.research_ledger')
+  local trimmed = vim.trim(arg or '')
+  local sub, rest = trimmed:match('^(%S+)%s*(.-)$')
+  sub = (sub or ''):lower()
+  rest = vim.trim(rest or '')
+
+  if sub == '' then
+    local r = c:research()
+    local cur = (r.enabled and ('on (' .. r.granularity .. ')') or 'off')
+    vim.ui.select({ 'on', 'off', 'status', 'next', 'mode advisory', 'mode planning', 'mode execution', 'mode iterative', 'default' }, {
+      prompt = 'Research Mode (current: ' .. cur .. ')',
+    }, function(choice)
+      if choice then
+        M.research(choice)
+      end
+    end)
+    return true
+  end
+
+  if sub == 'on' or sub == 'off' or sub == 'default' then
+    local ok, err = c:set_research(sub == 'default' and { reset = true } or { enabled = sub == 'on' })
+    if not ok then
+      c:notice('error', '/research: ' .. tostring(err))
+      return false
+    end
+    c:notice('info', M._research_text(c))
+    return true
+  end
+
+  if sub == 'mode' then
+    if rest == '' then
+      c:notice('info', 'Research granularity: ' .. tostring(c:research().granularity) .. ' (' .. table.concat(Research.GRANULARITIES, ' | ') .. ')')
+      return true
+    end
+    local ok, err = c:set_research({ enabled = true, granularity = rest:lower() })
+    if not ok then
+      c:notice('error', '/research mode: ' .. tostring(err))
+      return false
+    end
+    c:notice('info', M._research_text(c))
+    return true
+  end
+
+  if sub == 'status' or sub == 'next' then
+    c:notice('info', M._research_text(c) .. '\n' .. ResearchLedger.status_report(c.ledger, c.experiments, { only_next = sub == 'next' }))
+    return true
+  end
+
+  if sub == 'rq' then
+    if rest == '' then
+      local rqs = ResearchLedger.list(c.ledger, 'rq')
+      if #rqs == 0 then
+        c:notice('info', 'No Research Questions recorded yet. Set one with /research rq <question>.')
+      else
+        local lines = { 'Research Questions:' }
+        for _, it in ipairs(rqs) do
+          table.insert(lines, string.format('  %s [%s]: %s', it.id, it.fields.status or 'active', it.fields.question or it.title))
+        end
+        c:notice('info', table.concat(lines, '\n'))
+      end
+      return true
+    end
+    if not c:research().enabled then
+      c:set_research({ enabled = true })
+    end
+    local res, err = ResearchLedger.upsert(c.ledger, 'rq', { title = util.ellipsize(rest, 80), fields = { question = rest, status = 'active' } })
+    if not res then
+      c:notice('error', '/research rq: ' .. tostring(err))
+      return false
+    end
+    c:notice('info', string.format('Recorded %s in research.md: %s', res.id, rest))
+    return true
+  end
+
+  if sub == 'loop' then
+    local lsub, lrest = rest:match('^(%S+)%s*(.-)$')
+    lsub = (lsub or ''):lower()
+    lrest = vim.trim(lrest or '')
+    if lsub == '' or lsub == 'status' then
+      local st = c.research_loop and c.research_loop:status() or { active = false }
+      if st.active then
+        c:notice('info', string.format('Research loop: active (cycle %d/%d, no_insight %d/%d) — %s', st.iteration, st.max_iterations, st.no_insight_streak, st.max_no_insight, tostring(st.goal or '')))
+      else
+        c:notice('info', 'Research loop: idle.' .. (st.stop_reason and (' Last stop: ' .. st.stop_reason) or ' Start with /research loop start <goal>.'))
+      end
+      return true
+    elseif lsub == 'stop' then
+      if c.research_loop and c.research_loop:stop('stopped by user') then
+        return true
+      end
+      c:notice('info', 'Research loop is not running.')
+      return true
+    elseif lsub == 'start' then
+      local cur_r = c:research()
+      if not cur_r.enabled or cur_r.granularity ~= 'iterative' then
+        c:set_research({ enabled = true, granularity = 'iterative' })
+      end
+      local ok, err = c.research_loop:start({ goal = lrest })
+      if not ok then
+        c:notice('warn', '/research loop: ' .. tostring(err))
+      end
+      return ok
+    end
+    -- Shorthand: `/research loop <goal>` starts the loop
+    local cur_r = c:research()
+    if not cur_r.enabled or cur_r.granularity ~= 'iterative' then
+      c:set_research({ enabled = true, granularity = 'iterative' })
+    end
+    local ok, err = c.research_loop:start({ goal = rest })
+    if not ok then
+      c:notice('warn', '/research loop: ' .. tostring(err))
+    end
+    return ok
+  end
+
+  if opts.open then
+    track_editor()
+    capture_selection(opts.range)
+    M.view():open()
+  end
+  if not c:research().enabled then
+    c:set_research({ enabled = true })
+  end
+
+  if sub == 'plan' then
+    local ok, err = c:submit(Research.plan_prompt(c, rest), {
+      plan = true,
+      skip_director = true,
+      source = source(),
+      input = '/research ' .. trimmed,
+    })
+    if not ok then
+      c:notice('warn', '/research plan: ' .. tostring(err))
+    end
+    return ok
+  elseif sub == 'analyze' then
+    local ok, err = c:submit(Research.analyze_prompt(c, rest), {
+      readonly = true,
+      skip_plan = true,
+      skip_director = true,
+      source = source(),
+      input = '/research ' .. trimmed,
+    })
+    if not ok then
+      c:notice('warn', '/research analyze: ' .. tostring(err))
+    end
+    return ok
+  elseif sub == 'review' then
+    local multi = false
+    if rest:match('^%-%-multi%f[%s%z]') then
+      multi = true
+      rest = vim.trim(rest:gsub('^%-%-multi%s*', '', 1))
+    end
+    local ok, err = c:submit(Research.review_prompt(c, rest), {
+      readonly = true,
+      skip_plan = true,
+      skip_director = true,
+      multi_perspective_review = multi or nil,
+      source = source(),
+      input = '/research ' .. trimmed,
+    })
+    if not ok then
+      c:notice('warn', '/research review: ' .. tostring(err))
+    end
+    return ok
+  elseif sub == 'report' then
+    local ok, err = c:submit(Research.report_prompt(c, rest), {
+      skip_plan = true,
+      skip_director = true,
+      source = source(),
+      input = '/research ' .. trimmed,
+    })
+    if not ok then
+      c:notice('warn', '/research report: ' .. tostring(err))
+    end
+    return ok
+  end
+
+  c:notice('error', '/research: unknown subcommand "' .. sub .. '" (on | off | default | mode | rq | plan | analyze | review | status | next | report | loop)')
+  return false
+end
+
 --- `/finalcheck [name|default] [task]`: how a result is checked before a task
 --- finishes. With a task: for that task only. No argument: show / pick.
 ---@param arg string?
@@ -2561,6 +2772,7 @@ function M._carry(c)
     mode = c.permissions.mode,
     harness_profile = c.session.harness_profile,
     harness_features = hfeat and next(hfeat) and vim.deepcopy(hfeat) or nil,
+    research = c.session.research and next(c.session.research) and vim.deepcopy(c.session.research) or nil,
     root = c.ws.root,
     auto_enabled = c.permissions.auto_enabled,
     judge_enabled = c.permissions.judge_enabled,
@@ -2639,6 +2851,11 @@ function M._apply_carry(n, keep)
       table.insert(parts, type(v) == 'boolean' and ((v and '+' or '-') .. k) or (k .. '=' .. tostring(v)))
     end
     table.insert(kept, 'harness features ' .. table.concat(parts, ' '))
+  end
+  if keep.research and next(keep.research) then
+    n:set_research(keep.research)
+    local r = n:research()
+    table.insert(kept, 'research ' .. (r.enabled and ('on (' .. r.granularity .. ')') or 'off'))
   end
   if #kept == 0 then
     return nil

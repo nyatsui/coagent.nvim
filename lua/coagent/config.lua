@@ -267,6 +267,27 @@ local defaults = {
     default = false,
   },
 
+  -- Research Mode (`/research [on|off|mode|rq|plan|analyze|review|status|next|report|loop]`,
+  -- `:CoagentResearch`): opt-in scientific/experimental research profile (hybrid
+  -- architecture: Research Profile + Evidence Ledger + optional bounded Research Loop).
+  -- Disabled by default (`enabled = false`); zero impact on normal mode.
+  research = {
+    enabled = false,
+    granularity = 'advisory', -- 'advisory' | 'planning' | 'execution' | 'iterative'
+    builtin_skills = true, -- expose bundled domain-agnostic `skills/research/*` when enabled
+    evidence_ledger = true, -- use `research.md` Evidence Ledger inside existing Ledger
+    scientific_review = true, -- append scientific validity criteria to Critic & Supervisor
+    multi_perspective_review = false, -- optional 2-perspective (Methodologist + Skeptic) Critic pass
+    director_lens = true, -- enrich Prompt Director with Research Director lens when enabled
+    loop = {
+      max_iterations = 5, -- hard cap on iterative research cycles
+      max_no_insight = 2, -- stop after N consecutive cycles without new insight
+      max_duration_ms = 2 * 3600000, -- 2h wall-clock limit
+      require_rq_approval = true, -- RQ changes require explicit user approval
+      stop_on_resolved = true, -- stop automatically when target hypothesis is supported/refuted
+    },
+  },
+
   -- Workspace root. nil = git root of cwd, or cwd.
   root = nil,
 
@@ -1136,6 +1157,13 @@ function M.setup(opts)
     end
     if pd.on_error ~= nil and not PD.valid_on_error(pd.on_error) then
       vim.notify(string.format("[coagent] roles.prompt_director.on_error = %q is not 'passthrough' | 'stop'; 'passthrough' is used", tostring(pd.on_error)), vim.log.levels.WARN)
+    end
+  end
+  local res_cfg = M.options.research
+  if type(res_cfg) == 'table' and res_cfg.granularity ~= nil then
+    local Research = require('coagent.agent.research')
+    if not Research.valid_granularity(res_cfg.granularity) then
+      vim.notify(string.format("[coagent] research.granularity = %q is not 'advisory' | 'planning' | 'execution' | 'iterative'; 'advisory' is used", tostring(res_cfg.granularity)), vim.log.levels.WARN)
     end
   end
   if opts and opts.auto and opts.auto.protected_globs then

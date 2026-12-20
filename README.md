@@ -498,6 +498,7 @@ input history (`<C-p>`/`<C-n>`) like normal prompts.
 | `/supervision [light\|standard\|strict\|default]` | How closely the advisor supervises the builder in this session (see "Supervision") |
 | `/finalcheck [off\|gate\|critic\|default] [task]` | How a result is checked before a task finishes: a quality gate with takeover, or an independent critic (see "Final check") |
 | `/director [on\|off\|auto\|review\|default\|approve\|edit\|skip\|discard\|task]` | Prompt Director: clarify intent & assemble a read-only Task Spec before Lead/Builder runs (see "Prompt Director") |
+| `/research [on\|off\|default\|mode\|rq\|plan\|analyze\|review\|status\|next\|report\|loop ...]` | Research Mode: domain-agnostic research methodology skills, Evidence Ledger (`research.md`), experiment planning/analysis, scientific review & bounded loop (see "Research Mode") |
 | `/skills [enable\|disable <name>\|reload]` | List Agent Skills (source path, user / repo); enable or disable one for this session (see "Agent Skills") |
 | `/skill <name> [task]` | Run a task with a skill loaded up front |
 | `/exp [show\|diff\|note\|compare\|run\|watch\|unwatch ...]` | Experiment log: table, details, diff, notes, Markdown comparison, record a run (local, no request); hand a running `/exp run` to the agent for monitoring (see "Experiment log") |
@@ -2044,6 +2045,38 @@ opts = {
       max_context_bytes = 16000,
       max_output_tokens = 2000,
       on_error = 'passthrough',  -- 'passthrough' | 'stop'
+    },
+  },
+}
+```
+
+### Research Mode (`research`, `/research`)
+
+Research Mode is an opt-in, domain-agnostic scientific & experimental research profile (disabled by default: `research.enabled = false`) using a **hybrid architecture**: a lightweight Research Profile + **Evidence Ledger** (`research.md` inside the existing Project Ledger) + optional bounded **Research Loop**. See [`docs/research-mode.md`](docs/research-mode.md) for the full design and comparison.
+
+- **Zero overhead in normal mode**: when off, no bundled research skills, prompt rules, or review criteria are added.
+- **10 bundled domain-agnostic methodology skills** (`skills/research/*/SKILL.md`, loaded progressively via `use_skill` only when Research Mode is on; `user > repo > builtin` precedence so domain skills such as ML, DNN pruning, IMU, SLAM/VIO, sensor fusion, or 3D reconstruction can be added cleanly in user/repo folders): literature review, paper reading, method comparison, RQ formulation, hypothesis evaluation, experiment planning, experiment analysis, critical review, debugging, and reporting.
+- **Research / Evidence Ledger (`research.md`)**: structured traceability `RQ -> H -> EP -> EXP-#* -> EV -> CLM` + verified citations (`PW-*`), limitations/open questions (`LIM-*`/`OQ-*`), negative result preservation, local integrity audit (`ledger(action="research_audit")`), and zero-LLM duplicate-experiment detection.
+- **Research Director lens & Scientific Review**: enriches Prompt Director with research framing (`spec.research`) and adds a scientific validity rubric (leakage, baseline fairness, statistical rigor, reproducibility, causation vs correlation, alternative explanations, negative results, citation accuracy) to `Critic` & `Supervisor` (plus optional 2-perspective Methodologist + Skeptic review).
+- **Granularities & bounded Research Loop**: `advisory` (lightweight Q&A), `planning`, `execution`, and `iterative` (`/research loop start <goal>` with `max_iterations`, `max_duration_ms`, budget enforcement, hypothesis-resolved stop, consecutive no-new-insight brake, and RQ-change approval guard).
+- **Commands**: `/research on|off|default|status|next`, `/research mode <advisory|planning|execution|iterative>`, `/research rq <question>`, `/research plan [topic]`, `/research analyze [exp]`, `/research review [--multi] [target]`, `/research report [topic]`, `/research loop [start <goal>|stop|status]`, `:CoagentResearch`.
+
+```lua
+opts = {
+  research = {
+    enabled = false,                 -- opt-in (default: false)
+    granularity = 'advisory',        -- 'advisory' | 'planning' | 'execution' | 'iterative'
+    builtin_skills = true,           -- expose bundled skills/research/* when enabled
+    evidence_ledger = true,          -- enable research.md Evidence Ledger & selective digest
+    scientific_review = true,        -- add scientific validity criteria to Critic & Supervisor
+    multi_perspective_review = false,-- optional 2-perspective (Methodologist + Skeptic) review
+    director_lens = true,            -- add Research Director lens to Prompt Director
+    loop = {
+      max_iterations = 5,
+      max_no_insight = 2,
+      max_duration_ms = 2 * 3600000,
+      require_rq_approval = true,
+      stop_on_resolved = true,
     },
   },
 }

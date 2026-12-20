@@ -39,12 +39,15 @@ end
 
 local Eval = require('coagent.eval')
 local mode = vim.env.EVAL_MODE == 'live' and 'live' or 'mock'
+local suite = (vim.env.EVAL_SUITE or 'extension'):lower()
 local out_dir = vim.env.EVAL_OUT_DIR
 if not out_dir or vim.trim(out_dir) == '' then
   out_dir = nil
 end
 
-local report = Eval.run({
+local run_fn = suite == 'research' and Eval.run_research_comparison
+  or (suite == 'director' and Eval.run_director_comparison or Eval.run)
+local report = run_fn({
   mode = mode,
   conditions = split_env('EVAL_CONDITIONS'),
   tasks = split_env('EVAL_TASKS'),

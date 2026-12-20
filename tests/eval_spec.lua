@@ -78,4 +78,22 @@ describe('evaluation harness', function()
     assert.is_true(by_id.Director_OFF.unnecessary_reimpl >= 1)
     assert.is_true(by_id.Director_OFF.scope_creep >= 1)
   end)
+
+  it('compares Normal Mode vs Research Mode across all 5 research evaluation scenarios', function()
+    local report = Eval.run_research_comparison({ mode = 'mock' })
+    assert.are.equal(2, #report.conditions)
+    assert.are.equal(10, #report.trials)
+
+    local by_id = {}
+    for _, c in ipairs(report.conditions) do
+      by_id[c.id] = c
+    end
+    -- Research Mode passed all 5 scenarios (hypotheses, competing plan, dedup, negative result, ungrounded claim audit)
+    assert.are.equal(5, by_id.Research_Mode.intent_aligned)
+    assert.are.equal(0, by_id.Research_Mode.unnecessary_reimpl)
+    assert.are.equal(0, by_id.Normal_Mode.intent_aligned)
+    assert.is_true(by_id.Normal_Mode.unnecessary_reimpl >= 1)
+    -- Normal Mode kept smaller baseline prompt (zero Research Mode prompt overhead when off)
+    assert.is_true(by_id.Normal_Mode.system_prompt_words < by_id.Research_Mode.system_prompt_words)
+  end)
 end)

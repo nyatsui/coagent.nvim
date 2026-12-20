@@ -473,6 +473,26 @@ function Log:_write(e)
   return true
 end
 
+--- Link an experiment entry to Research Ledger metadata (RQ, Hypothesis, Plan,
+--- seed, dataset split, outcome). Persisted in experiments.jsonl.
+---@param id integer|string
+---@param meta {rq_id:string?, hypothesis_id:string?, plan_id:string?, seed:string|number?, dataset_split:string?, outcome:string?}
+---@return Coagent.ExperimentEntry?, string?
+function Log:link_research(id, meta)
+  local e = self:get(id)
+  if not e then
+    return nil, 'unknown experiment: ' .. tostring(id)
+  end
+  meta = meta or {}
+  for _, k in ipairs({ 'rq_id', 'hypothesis_id', 'plan_id', 'seed', 'dataset_split', 'outcome' }) do
+    if meta[k] ~= nil then
+      e[k] = tostring(meta[k])
+    end
+  end
+  self:_write(e)
+  return e
+end
+
 --- Rewrite the file with one line per entry (keeping the newest max_entries).
 function Log:_compact()
   local entries = self:list()
@@ -1259,6 +1279,22 @@ function M.show_text(log, e, opts)
   end
   if e.files then
     table.insert(lines, '- Metrics files: ' .. table.concat(e.files, ', '))
+  end
+  local rlinks = {}
+  for _, pair in ipairs({
+    { 'RQ', e.rq_id },
+    { 'Hypothesis', e.hypothesis_id },
+    { 'Plan', e.plan_id },
+    { 'Seed', e.seed },
+    { 'Split', e.dataset_split },
+    { 'Outcome', e.outcome },
+  }) do
+    if pair[2] and tostring(pair[2]) ~= '' then
+      table.insert(rlinks, pair[1] .. '=' .. tostring(pair[2]))
+    end
+  end
+  if #rlinks > 0 then
+    table.insert(lines, '- Research links: ' .. table.concat(rlinks, ', '))
   end
   if #(e.notes or {}) > 0 then
     table.insert(lines, '- Notes:')

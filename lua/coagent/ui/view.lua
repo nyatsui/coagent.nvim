@@ -151,6 +151,9 @@ function View:attach(c)
     self:refresh_bar()
     self:input_statusline()
   end)
+  on('research', function()
+    self:refresh_bar()
+  end)
   on('plan_ready', function()
     if not self:visible() then
       vim.notify('[coagent] plan ready for approval (:CoagentPlan approve / discard)', vim.log.levels.WARN)
@@ -497,6 +500,16 @@ function View:bar()
   end
   if roles.prompt_director and roles.prompt_director.enabled then
     table.insert(segs, { 3.1, 2.3, roles.prompt_director.mode == 'review' and 'dir:review' or 'dir' })
+  end
+  if c.research then
+    local rcfg = c:research()
+    if rcfg and rcfg.enabled then
+      local short = ({ advisory = 'research', planning = 'res:plan', execution = 'res:exec', iterative = 'res:iter' })[rcfg.granularity] or 'research'
+      if c.research_loop and c.research_loop:active() then
+        short = string.format('res-loop %d/%d', c.research_loop.iteration, c.research_loop.max_iterations)
+      end
+      table.insert(segs, { 3.05, 2.1, short })
+    end
   end
   -- advisor checkpoints of the current / last task: "adv 3✓ 1!" or "adv BLOCK"
   local sup = c.task and c.task.sup

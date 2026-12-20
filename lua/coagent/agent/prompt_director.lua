@@ -57,6 +57,8 @@ M.READ_ONLY_TOOLS = {
 M.LEDGER_READ_ACTIONS = {
   read = true,
   search = true,
+  research_trace = true,
+  research_audit = true,
 }
 
 local DEFAULT_TIMEOUT_MS = 45000
@@ -230,14 +232,15 @@ function M.tools_for(ctrl)
         -- omit skill tool when no skills exist
       elseif s.name == 'ledger' then
         local copy = vim.deepcopy(s)
+        local allowed = { 'read', 'search', 'research_trace', 'research_audit' }
         if copy.parameters and copy.parameters.properties and copy.parameters.properties.action then
-          copy.parameters.properties.action.enum = { 'read', 'search' }
-          copy.parameters.properties.action.description = 'Read-only ledger access: "read" or "search" only.'
+          copy.parameters.properties.action.enum = allowed
+          copy.parameters.properties.action.description = 'Read-only ledger access: "read", "search", "research_trace", or "research_audit" only.'
         end
         if copy.schema and copy.schema.properties and copy.schema.properties.action then
-          copy.schema.properties.action.enum = { 'read', 'search' }
+          copy.schema.properties.action.enum = allowed
         end
-        copy.description = 'Read or search the Project Ledger (read-only: actions "read" and "search" only).'
+        copy.description = 'Read, search, trace, or audit the Project/Research Ledger (read-only actions only).'
         table.insert(out, copy)
       else
         table.insert(out, s)
@@ -388,6 +391,15 @@ function M.build_context(ctrl, text, opts)
     '## Runtime Environment',
     string.format('- Role preset: %s | Permission mode: %s | Harness profile: %s', tostring(roles.preset or 'single'), tostring(mode), tostring(hp)),
   }
+  local Research = require('coagent.agent.research')
+  local rcfg = Research.resolve(ctrl.config, ctrl.session)
+  if rcfg.enabled then
+    table.insert(env_lines, string.format('- Research Mode: active (granularity: %s)', tostring(rcfg.granularity)))
+    local rec = Research.recommend_skills(text)
+    if #rec > 0 then
+      table.insert(env_lines, '- Suggested methodology skills (use only if needed): ' .. table.concat(rec, ', '))
+    end
+  end
   if opts.planning then
     table.insert(env_lines, '- Plan phase: active (agent will investigate read-only and draft a plan first)')
   end
@@ -445,7 +457,18 @@ function M.build_context(ctrl, text, opts)
     end
   end
 
-  -- 6. Skills names & descriptions (UNTRUSTED DATA)
+  -- 6. Research Mode Evidence Ledger & duplicate-experiment check (UNTRUSTED DATA)
+  if rcfg.enabled and rcfg.evidence_ledger then
+    local res_budget = math.min(2600, max_bytes - used - 200)
+    if res_budget >= 300 then
+      local rbrief = Research.context_brief(ctrl, text, res_budget)
+      if rbrief and rbrief ~= '' then
+        add('## Research Evidence Ledger & Similar Experiments (UNTRUSTED DATA)\n' .. Judge.data_block('research_ledger', nonce, util.redact(rbrief), res_budget))
+      end
+    end
+  end
+
+  -- 7. Skills names & descriptions (UNTRUSTED DATA)
   if ctrl.skills and harness_allows(ctrl, 'use_skill') then
     local skill_budget = math.min(2000, max_bytes - used - 100)
     if skill_budget >= 300 then
@@ -584,6 +607,12 @@ function M.run(ctrl, gen, text, opts)
   end
 
   local initial_ctx, nonce = M.build_context(ctrl, text, opts)
+  local Research = require('coagent.agent.research')
+  local rcfg = Research.resolve(ctrl.config, ctrl.session)
+  local sys_prompt = M.PROMPT
+  if rcfg.enabled and rcfg.director_lens ~= false then
+    sys_prompt = sys_prompt .. Research.DIRECTOR_LENS_PROMPT
+  end
   local messages = { { role = 'user', content = initial_ctx } }
   local tools = max_tool_calls > 0 and M.tools_for(ctrl) or {}
   local tool_calls_used = 0
@@ -611,7 +640,7 @@ function M.run(ctrl, gen, text, opts)
     local allow_tools = (tool_calls_used < max_tool_calls) and (turn < max_turns) and (#tools > 0)
     local req = {
       messages = messages,
-      system_prompt = M.PROMPT,
+      system_prompt = sys_prompt,
       tools = allow_tools and tools or {},
       model = model,
       temperature = 0,

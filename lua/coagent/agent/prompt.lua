@@ -238,6 +238,13 @@ function M.build(opts)
     table.insert(parts, vim.trim(require('coagent.agent.worker').lead_prompt(opts.lead_hands, opts.lead_roles)))
   end
 
+  if opts.research and opts.research.enabled then
+    local rsec = require('coagent.agent.research').prompt_section(opts.research)
+    if rsec then
+      table.insert(parts, rsec)
+    end
+  end
+
   if opts.skills then
     table.insert(parts, opts.skills)
   end
@@ -362,6 +369,13 @@ function M.build_minimal(opts)
 
   if opts.lead then
     table.insert(parts, vim.trim(require('coagent.agent.worker').lead_prompt(opts.lead_hands, opts.lead_roles)))
+  end
+
+  if opts.research and opts.research.enabled then
+    local rsec = require('coagent.agent.research').prompt_section(opts.research)
+    if rsec then
+      table.insert(parts, rsec)
+    end
   end
 
   if opts.skills then

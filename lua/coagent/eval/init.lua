@@ -40,6 +40,11 @@ M.DIRECTOR_CONDITIONS = {
   { id = 'Director_ON', harness = 'standard', context_management = 'auto', repo_intelligence = true, prompt_director = true, label = 'Prompt Director ON (auto)' },
 }
 
+M.RESEARCH_CONDITIONS = {
+  { id = 'Normal_Mode', harness = 'standard', context_management = 'auto', repo_intelligence = true, research = false, label = 'Normal Mode (research OFF)' },
+  { id = 'Research_Mode', harness = 'standard', context_management = 'auto', repo_intelligence = true, research = true, label = 'Research Mode (hybrid ON)' },
+}
+
 local function create_workspace(files)
   local root = vim.fn.tempname()
   vim.fn.mkdir(root, 'p')
@@ -165,6 +170,10 @@ function M.run_trial(cond, task, opts)
         mode = cond.director_mode or 'auto',
       },
       supervisor = cond.supervisor == true,
+    },
+    research = {
+      enabled = cond.research == true,
+      granularity = cond.research_granularity or 'execution',
     },
     experiments = { dir = state_dir .. '/experiments' },
     session = { persist = false, dir = state_dir .. '/sessions' },
@@ -439,6 +448,32 @@ function M.run_director_comparison(opts)
   opts = opts or {}
   local conds = select_list(M.DIRECTOR_CONDITIONS, opts.conditions)
   local tasks = select_list(Tasks.DIRECTOR_TASKS, opts.tasks)
+  --- Run Normal Mode vs Research Mode comparison across `Tasks.RESEARCH_TASKS`.
+---@param opts {mode:'mock'|'live'?, conditions:string[]?, tasks:string[]?, out_dir:string?, model:string?, timeout_ms:integer?}?
+---@return table report
+function M.run_research_comparison(opts)
+  opts = opts or {}
+  local conds = select_list(M.RESEARCH_CONDITIONS, opts.conditions)
+  local tasks = select_list(Tasks.RESEARCH_TASKS, opts.tasks)
+  return M.run(vim.tbl_extend('force', opts, {
+    _conditions = conds,
+    _tasks = tasks,
+  }))
+end
+
+return M.run(vim.tbl_extend('force', opts, {
+    _conditions = conds,
+    _tasks = tasks,
+  }))
+end
+
+--- Run Normal Mode vs Research Mode comparison across `Tasks.RESEARCH_TASKS`.
+---@param opts {mode:'mock'|'live'?, conditions:string[]?, tasks:string[]?, out_dir:string?, model:string?, timeout_ms:integer?}?
+---@return table report
+function M.run_research_comparison(opts)
+  opts = opts or {}
+  local conds = select_list(M.RESEARCH_CONDITIONS, opts.conditions)
+  local tasks = select_list(Tasks.RESEARCH_TASKS, opts.tasks)
   return M.run(vim.tbl_extend('force', opts, {
     _conditions = conds,
     _tasks = tasks,
