@@ -371,6 +371,15 @@ end, {
     return { 'tokens', 'credits', 'session', 'month', 'off', 'default' }
   end,
 })
+cmd('CoagentRoute', function(a)
+  agent().route(a.args)
+end, {
+  nargs = '*',
+  desc = 'Budget-aware counterfactual model routing: [status|mode <m>|models|recommend|eval|budget|policy|rollback|reset]',
+  complete = function()
+    return { 'status', 'mode', 'disabled', 'observe', 'recommend', 'evaluate', 'adaptive', 'models', 'eval', 'budget', 'policy', 'rollback', 'reset', 'apply', 'discard' }
+  end,
+})
 cmd('CoagentWidth', function(a)
   agent().set_width(a.args)
 end, {

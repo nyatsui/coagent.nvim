@@ -474,6 +474,7 @@ vim.keymap.set('x', '<leader>ai', ':CoagentInline<CR>', { desc = 'Coagent inline
 | `/finalcheck [off\|gate\|critic\|default] [task]` | タスクを終える前の確認: 品質ゲートと引き継ぎ（gate）、独立した批評役（critic）（下記「最後の確認」） |
 | `/director [on\|off\|auto\|review\|default\|approve\|edit\|skip\|discard\|task]` | Prompt Director: Lead / Builder の実行前に意図・台帳・Capability・Skills を整理し、読み取り専用で Task Spec を生成（下記「Prompt Director」） |
 | `/research [on\|off\|default\|mode\|rq\|plan\|analyze\|review\|status\|next\|report\|loop ...]` | Research Mode: 分野非依存の研究 Skills・Evidence Ledger（`research.md`）・実験計画/結果分析・科学的レビュー・有界 Research Loop（下記「Research Mode」） |
+| `/route [status\|mode\|models\|recommend\|eval\|budget\|policy\|rollback\|reset]` | Budget-Aware Counterfactual Model Routing: `disabled` / `observe` / `recommend` / `evaluate` / `adaptive`、モデル実績台帳、方法 A/B/C 比較評価とポリシー管理（下記「Budget-Aware Counterfactual Model Routing」） |
 | `/skills [enable\|disable <name>\|reload]` | Agent Skills の一覧（パス、user / repo）。このセッションだけ有効 / 無効を切替（下記「Agent Skills」） |
 | `/skill <name> [task]` | スキルを最初から読み込んだ状態でタスクを実行 |
 | `/exp [show\|diff\|note\|compare\|run\|watch\|unwatch ...]` | 実験ログ: 表・詳細・差分・メモ・Markdown の比較・実行の記録（ローカルのみ、リクエストなし）。実行中の `/exp run` をエージェントの見守りに渡す（下記「実験ログ」） |
@@ -1987,6 +1988,31 @@ opts = {
       max_duration_ms = 2 * 3600000,
       require_rq_approval = true,
       stop_on_resolved = true,
+    },
+  },
+}
+```
+
+### Budget-Aware Counterfactual Model Routing（`routing`、`/route`）
+
+タスク達成率と成果物品質を維持・向上させながら、再試行・レビュー・反実仮想評価の追加コストを含む**長期的な総実行コストを削減**するためのオプトイン機能です（既定 `routing.mode = 'disabled'`。通常コーディング・調査・分析・Research Mode に共通して利用可能。設計詳細は [`docs/counterfactual-routing.md`](docs/counterfactual-routing.md)）。
+
+- **5 つの利用モード**: `disabled`（既定・オーバーヘッドゼロ）→ `observe`（OPE 対応の実測ログ記録のみ）→ `recommend`（LLM 消費ゼロの事後推定・方法 A）→ `evaluate`（VoI スケジューラ + 予算内の選択的比較評価・方法 B/C）→ `adaptive`（Empirical-Bayes + UCB による品質下限・コールドスタート保護・バージョン劣化減衰付き適応ルーティング）。
+- **閉ループ反実仮想評価（方法 B / C）**: 方法 B は副作用ゼロの単発境界（`director` / `plan` / `review` / `qa`）のみを再実行しタスク全体の成功率と混同しません。方法 C は Git worktree（非 Git は一時コピー）で完全隔離した閉ループ分岐再実行を行い、同一モデル対照再実行（`control`）や承認ゲート付きのタスク救済（`/route apply` / `/route discard`）にも対応します。
+- **安全性と透明性**: ユーザーによる明示的なモデル指定（`/model`、`/strong`）を常に優先。許可された候補モデルのみを対象とし、単位の異なるコスト（`credits` / `multiplier` / `tokens`）を混算しません。評価予算上限と ROI 自動ブレーキ、ポリシーの `/route rollback` / `/route reset` を備えます。
+- **操作**: `/route [status|mode <m>|models|recommend|eval [last|<id>] [model] [partial|branch|rescue|control]|budget|policy|rollback|reset|apply|discard]`、`:CoagentRoute`。
+
+```lua
+opts = {
+  routing = {
+    mode = 'disabled', -- 'disabled' | 'observe' | 'recommend' | 'evaluate' | 'adaptive'
+    candidates = { 'claude-sonnet-4.6', 'gpt-5-mini' },
+    min_quality = 0.70,
+    eval_budget = {
+      max_share = 0.15,
+      max_calls_per_session = 6,
+      max_branches_per_task = 1,
+      cooldown_tasks = 2,
     },
   },
 }

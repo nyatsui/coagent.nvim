@@ -226,6 +226,15 @@ M.COMMANDS = {
     end,
   },
   {
+    name = 'route',
+    args = '[status|mode <disabled|observe|recommend|evaluate|adaptive>|models|recommend|eval|budget|policy|rollback|reset]',
+    desc = 'Budget-aware counterfactual model routing (status, mode, model stats, recommendations, eval, policy)',
+    complete = { 'status', 'mode', 'disabled', 'observe', 'recommend', 'evaluate', 'adaptive', 'models', 'eval', 'budget', 'policy', 'rollback', 'reset', 'apply', 'discard' },
+    run = function(arg)
+      return app().route(arg)
+    end,
+  },
+  {
     name = 'mode',
     args = '[mode]',
     desc = 'Permission mode: supervised | readonly | auto | judge',

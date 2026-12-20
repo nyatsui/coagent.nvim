@@ -499,6 +499,7 @@ input history (`<C-p>`/`<C-n>`) like normal prompts.
 | `/finalcheck [off\|gate\|critic\|default] [task]` | How a result is checked before a task finishes: a quality gate with takeover, or an independent critic (see "Final check") |
 | `/director [on\|off\|auto\|review\|default\|approve\|edit\|skip\|discard\|task]` | Prompt Director: clarify intent & assemble a read-only Task Spec before Lead/Builder runs (see "Prompt Director") |
 | `/research [on\|off\|default\|mode\|rq\|plan\|analyze\|review\|status\|next\|report\|loop ...]` | Research Mode: domain-agnostic research methodology skills, Evidence Ledger (`research.md`), experiment planning/analysis, scientific review & bounded loop (see "Research Mode") |
+| `/route [status\|mode\|models\|recommend\|eval\|budget\|policy\|rollback\|reset]` | Budget-aware counterfactual model routing: `disabled` / `observe` / `recommend` / `evaluate` / `adaptive`, Model Performance Ledger, Method A/B/C counterfactuals & policy rollback (see "Budget-Aware Counterfactual Model Routing") |
 | `/skills [enable\|disable <name>\|reload]` | List Agent Skills (source path, user / repo); enable or disable one for this session (see "Agent Skills") |
 | `/skill <name> [task]` | Run a task with a skill loaded up front |
 | `/exp [show\|diff\|note\|compare\|run\|watch\|unwatch ...]` | Experiment log: table, details, diff, notes, Markdown comparison, record a run (local, no request); hand a running `/exp run` to the agent for monitoring (see "Experiment log") |
@@ -2077,6 +2078,31 @@ opts = {
       max_duration_ms = 2 * 3600000,
       require_rq_approval = true,
       stop_on_resolved = true,
+    },
+  },
+}
+```
+
+### Budget-Aware Counterfactual Model Routing (`routing`, `/route`)
+
+Opt-in (`routing.mode = 'disabled'` by default) admission-level & role-boundary model routing designed to reduce **long-term total execution cost** (including retries, supervision, switching/cache penalties, and counterfactual evaluation overhead) while preserving task completion and quality. Works across general coding, analysis, and Research Mode alike. See [`docs/counterfactual-routing.md`](docs/counterfactual-routing.md) for the full literature survey, cost model, and design.
+
+- **5 Modes**: `disabled` (default, zero overhead) → `observe` (OPE-ready telemetry) → `recommend` (zero-LLM Method A post-hoc critic) → `evaluate` (VoI scheduler + budgeted Method B/C counterfactuals) → `adaptive` (Empirical-Bayes + UCB routing with quality floor, cold-start safety, effort scaling, and version-staleness decay).
+- **Closed-loop counterfactuals (Method B & C)**: Method B runs side-effect-free partial re-execution (`director`, `plan`, `review`, `qa`) without inflating full-task stats; Method C runs closed-loop branching rollouts in isolated Git worktrees (or temp copies) with optional same-model control reruns and approval-gated rescue (`/route apply` / `/route discard`).
+- **Safety & transparency**: Explicit user model overrides (`/model`, `/strong`) always win; only permitted models are candidates; non-conflated cost accounting (`credits` > `multiplier` > `tokens`); hard eval budgets + automatic ROI brake; versioned policies with `/route rollback` and `/route reset`.
+- **Commands**: `/route [status|mode <m>|models|recommend|eval [last|<id>] [model] [partial|branch|rescue|control]|budget|policy|rollback|reset|apply|discard]`, `:CoagentRoute`.
+
+```lua
+opts = {
+  routing = {
+    mode = 'disabled', -- 'disabled' | 'observe' | 'recommend' | 'evaluate' | 'adaptive'
+    candidates = { 'claude-sonnet-4.6', 'gpt-5-mini' },
+    min_quality = 0.70,
+    eval_budget = {
+      max_share = 0.15,
+      max_calls_per_session = 6,
+      max_branches_per_task = 1,
+      cooldown_tasks = 2,
     },
   },
 }

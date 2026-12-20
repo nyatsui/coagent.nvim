@@ -278,6 +278,7 @@ function Session:serialize(opts)
     harness_profile = self.harness_profile,
     harness_features = self.harness_features and next(self.harness_features) and vim.deepcopy(self.harness_features) or nil,
     research = self.research and next(self.research) and vim.deepcopy(self.research) or nil,
+    routing = self.routing and next(self.routing) and vim.deepcopy(self.routing) or nil,
     status = self.status,
     pause_reason = self.pause_reason,
     next_item = self.next_item,
@@ -349,6 +350,7 @@ function M.deserialize(data)
   s.context_ops = data.context_ops
   s.roles = data.roles
   s.research = type(data.research) == 'table' and data.research or nil
+  s.routing = type(data.routing) == 'table' and data.routing or nil
   s.role_stats = data.role_stats
   s.usage_totals = data.usage_totals
   s.budget = data.budget

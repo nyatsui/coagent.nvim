@@ -345,6 +345,9 @@ function Controller:active_model()
           return roles.advisor_model
         end
       end
+      if t.routed_model then
+        return t.routed_model
+      end
     end
   end
   -- lead preset: the lead's model drives the task (the worker uses the selected one)
@@ -510,6 +513,420 @@ function Controller:set_research(opts)
   self.events:emit('research', eff)
   self:save()
   return true
+end
+
+--- Effective Budget-Aware Counterfactual Model Routing configuration.
+---@return table
+function Controller:routing()
+  return require('coagent.agent.model_router').resolve_config(self.config, self.session)
+end
+
+--- Update session routing settings (`/route`).
+---@param opts {mode:string?, eval_budget:table?, reset:boolean?}
+---@return boolean ok, string? err
+function Controller:set_routing(opts)
+  opts = opts or {}
+  local ModelRouter = require('coagent.agent.model_router')
+  if opts.reset then
+    self.session.routing = nil
+  else
+    if opts.mode ~= nil and not ModelRouter.valid_mode(opts.mode) then
+      return false, 'unknown routing mode: ' .. tostring(opts.mode) .. ' (' .. table.concat(ModelRouter.MODES, ' | ') .. ')'
+    end
+    local cur = type(self.session.routing) == 'table' and vim.deepcopy(self.session.routing) or {}
+    if opts.mode ~= nil then
+      cur.mode = opts.mode
+    end
+    if type(opts.eval_budget) == 'table' then
+      cur.eval_budget = vim.tbl_deep_extend('force', cur.eval_budget or {}, opts.eval_budget)
+    end
+    self.session.routing = cur
+  end
+  self.events:emit('routing', self:routing())
+  self:save()
+  return true
+end
+
+--- Lazy accessor for the project's Model Performance Ledger.
+---@return Coagent.RoutingLedger
+function Controller:get_routing_ledger()
+  if not self.routing_ledger then
+    self.routing_ledger = require('coagent.agent.routing_ledger').new(self.ws.root, { dir = self.config.routing and self.config.routing.dir })
+  end
+  return self.routing_ledger
+end
+
+--- Lazy accessor for the session Evaluation Scheduler.
+---@return Coagent.EvalScheduler
+function Controller:get_eval_scheduler()
+  if not self.eval_scheduler then
+    self.eval_scheduler = require('coagent.agent.eval_scheduler').new()
+  end
+  return self.eval_scheduler
+end
+
+--- Post-task routing telemetry, Method A post-hoc critic, and budgeted
+--- automatic counterfactual scheduling (runs only when routing.mode ~= 'disabled').
+---@param state string
+---@param summary table
+---@param t table
+function Controller:_routing_after_task(state, summary, t)
+  local rt_cfg = self:routing()
+  if rt_cfg.mode == 'disabled' then
+    return
+  end
+  if summary.plan or summary.director_review or summary.director_clarify then
+    return
+  end
+  local RoutingLedger = require('coagent.agent.routing_ledger')
+  local ModelCritic = require('coagent.agent.model_critic')
+  local Counterfactual = require('coagent.agent.counterfactual')
+  local ledger = self:get_routing_ledger()
+  local sched = self:get_eval_scheduler()
+
+  local decision = t.routing_decision or {}
+  local model_id = t.strong or t.model_override or t.routed_model or decision.model or self:active_model()
+  local infos = t.routing_model_infos or {}
+  local mult = infos[model_id] and tonumber(infos[model_id].multiplier) or nil
+  local u = t.usage or Usage.new()
+  local tool_errs = 0
+  for _, cnt in pairs(t.fail_counts or {}) do
+    tool_errs = tool_errs + (tonumber(cnt) or 0)
+  end
+  local sup_reqs = (u.roles and u.roles.supervisor and u.roles.supervisor.requests) or 0
+  local critic_reqs = (u.roles and u.roles.critic and u.roles.critic.requests) or 0
+  local retries = tool_errs + (t.escalated and 1 or 0) + (sup_reqs > 1 and (sup_reqs - 1) or 0) + critic_reqs
+  local cache_invs = (t.escalated and 1 or 0) + (t.model_override and 1 or 0)
+  local cost = RoutingLedger.build_cost(u, {
+    rates = self.config.usage and self.config.usage.rates,
+    multiplier = mult,
+    duration_ms = summary.duration_ms or 0,
+    retries = retries,
+    supervisor_requests = sup_reqs,
+    cache_invalidations = cache_invs,
+    budget_counts = self.config.limits and self.config.limits.budget_counts,
+  })
+
+  local ver = summary.verification
+  local tests_passed = ver and ver.passed == true or nil
+  local tests_failed = ver and ver.passed == false or nil
+  local outcome = state == S.COMPLETED and 'completed' or (state == S.CANCELLED and 'cancelled' or (state == S.PAUSED and 'paused' or 'failed'))
+  local non_model_failure = outcome ~= 'completed' and ((t.denials or 0) > 0 or state == S.CANCELLED or state == S.PAUSED)
+  local q, q_scale = RoutingLedger.score_quality({
+    completed = outcome == 'completed',
+    failed = outcome == 'failed',
+    cancelled = outcome == 'cancelled',
+    tests_passed = tests_passed,
+    tests_failed = tests_failed,
+    retries = retries,
+    escalated = t.escalated == true,
+    supervisor_verdict = t.supervisor_result and tostring(t.supervisor_result):upper():match('DONE') or nil,
+    final_check_verdict = t.final_check_result and tostring(t.final_check_result):upper():match('LGTM') or nil,
+  })
+
+  -- Estimate realized adaptive routing savings relative to baseline empirical average
+  local routed_sav_tok, routed_sav_cr = nil, nil
+  if rt_cfg.mode == 'adaptive' and decision.baseline_model and decision.baseline_model ~= model_id and outcome == 'completed' and q >= (tonumber(rt_cfg.min_quality) or 0.70) then
+    local bstats = ledger:model_stats({ task_class = decision.task_class, difficulty = decision.difficulty, role = decision.role })
+    local bs = bstats[decision.baseline_model]
+    if not bs then
+      bstats = ledger:model_stats({ task_class = decision.task_class, role = decision.role })
+      bs = bstats[decision.baseline_model]
+    end
+    if bs and bs.avg_tokens and bs.avg_tokens > (cost.tokens_billed_eq or 0) then
+      routed_sav_tok = bs.avg_tokens - (cost.tokens_billed_eq or 0)
+    end
+    if bs and bs.avg_credits and cost.credits and bs.avg_credits > cost.credits then
+      routed_sav_cr = bs.avg_credits - cost.credits
+    end
+  end
+
+  local resolved_model = u.models and u.models[model_id] and u.models[model_id].resolved or nil
+  local task_id = string.format('%s-T%d', tostring(self.session.id or 'ses'), #(self.session.checkpoints or {}))
+  local actual = ledger:append({
+    kind = 'actual',
+    empirical = not non_model_failure,
+    non_model_failure = non_model_failure or nil,
+    purpose = 'primary',
+    task_id = task_id,
+    task_class = decision.task_class or 'general',
+    difficulty = decision.difficulty or 'medium',
+    role = decision.role or 'builder',
+    boundary = 'task_start',
+    comparability = 'exact',
+    model_id = model_id,
+    resolved_model = resolved_model,
+    effort = t.routed_effort or decision.effort,
+    candidate_models = decision.candidate_models or { model_id },
+    policy_version = decision.policy_version or 1,
+    selection_prob = decision.selection_prob or 1.0,
+    ope_eligibility = decision.ope_eligibility or 'deterministic_no_positivity',
+    routing_mode = rt_cfg.mode,
+    user_override = decision.user_override == true,
+    outcome = outcome,
+    quality = q,
+    quality_scale = q_scale,
+    cost = cost,
+    cost_basis = RoutingLedger.select_cost_basis({ cost }),
+    routed_savings_tokens = routed_sav_tok,
+    routed_savings_credits = routed_sav_cr,
+    prompt_summary = t.routing_prompt,
+    reason = decision.reason,
+  })
+  if not actual then
+    return
+  end
+
+  self.last_routing_record = actual
+  self.last_routing_task_ctx = {
+    prompt = t.routing_prompt,
+    snapshot = t.routing_snapshot,
+    actual = actual,
+    model_infos = infos,
+  }
+  sched:on_task_complete()
+
+  if rt_cfg.mode == 'observe' then
+    return
+  end
+
+  -- Method A: Zero-LLM post-hoc critic
+  local est = ModelCritic.evaluate(actual, {
+    candidates = decision.candidate_models,
+    rates = self.config.usage and self.config.usage.rates,
+    model_infos = infos,
+    ledger = ledger,
+    steps = summary.steps,
+    tool_calls = summary.tool_calls,
+    permission_denials = t.denials or 0,
+    user_stopped = state == S.CANCELLED,
+    escalated = t.escalated == true,
+    critic_revisions = critic_reqs,
+    supervisor_rounds = sup_reqs,
+    tests_passed = tests_passed,
+    tests_failed = tests_failed,
+  })
+  est = ledger:append(est) or est
+  self.last_routing_estimate = est
+
+  if rt_cfg.mode == 'recommend' and est.root_cause ~= 'well_matched' and est.root_cause ~= 'non_model_issue' and est.alternative_model then
+    self:notice(
+      'info',
+      string.format(
+        'Routing estimate (Method A, unverified): %s — run `/route eval last %s %s` to verify.',
+        tostring(est.reason),
+        tostring(est.alternative_model),
+        tostring(est.recommended_method or 'partial')
+      )
+    )
+    return
+  end
+
+  -- Evaluation Scheduler (evaluate / adaptive modes)
+  if rt_cfg.mode == 'evaluate' or rt_cfg.mode == 'adaptive' then
+    local ses_tok = self.session and self.session.usage_totals and self.session.usage_totals.tokens or 0
+    local sched_dec = sched:decide(actual, est, {
+      config = rt_cfg,
+      ledger = ledger,
+      session_tokens = ses_tok,
+      allow_branch = rt_cfg.eval_budget and rt_cfg.eval_budget.auto_branch == true,
+    })
+    self.last_scheduler_decision = sched_dec
+    if sched_dec.action == 'partial' or sched_dec.action == 'branch' then
+      local eval_prompt = t.routing_prompt
+      local snap = t.routing_snapshot
+      if eval_prompt and eval_prompt ~= '' then
+        -- Reserve budget synchronously BEFORE launching async evaluation so
+        -- overlapping async evaluations can never double-spend past hard caps.
+        local res_id = sched:reserve(rt_cfg, actual.task_id, sched_dec.action, {
+          session_tokens = ses_tok,
+          est_calls = sched_dec.action == 'branch' and 2 or 1,
+          est_tokens = math.min(cost.tokens_billed_eq or 0, 4000),
+          est_credits = cost.credits or 0,
+        })
+        if res_id then
+          async.run(function()
+            local ok_ev = pcall(function()
+              if sched_dec.action == 'partial' then
+                Counterfactual.run_partial(self.backend, {
+                  boundary = sched_dec.boundary,
+                  prompt = eval_prompt,
+                  alt_model = sched_dec.alt_model,
+                  effort = actual.effort,
+                  task_id = actual.task_id,
+                  task_class = actual.task_class,
+                  difficulty = actual.difficulty,
+                  role = actual.role,
+                  primary_record = actual,
+                  rates = self.config.usage and self.config.usage.rates,
+                  multiplier = infos[sched_dec.alt_model] and tonumber(infos[sched_dec.alt_model].multiplier) or nil,
+                  ledger = ledger,
+                  scheduler = sched,
+                  reservation_id = res_id,
+                  candidate_models = actual.candidate_models,
+                  policy_version = actual.policy_version,
+                })
+              else
+                Counterfactual.run_branch({
+                  root = self.ws.root,
+                  snapshot = snap,
+                  prompt = eval_prompt,
+                  alt_model = sched_dec.alt_model,
+                  effort = actual.effort,
+                  config = self.config,
+                  backend = self.backend,
+                  primary_record = actual,
+                  purpose = 'eval_only',
+                  boundary = sched_dec.boundary,
+                  rates = self.config.usage and self.config.usage.rates,
+                  multiplier = infos[sched_dec.alt_model] and tonumber(infos[sched_dec.alt_model].multiplier) or nil,
+                  weights = rt_cfg.weights,
+                  ledger = ledger,
+                  scheduler = sched,
+                  reservation_id = res_id,
+                })
+                if sched_dec.run_control then
+                  local ctrl_res = sched:reserve(rt_cfg, actual.task_id, 'control', {
+                    session_tokens = ses_tok,
+                    est_calls = 2,
+                  })
+                  if ctrl_res then
+                    Counterfactual.run_branch({
+                      root = self.ws.root,
+                      snapshot = snap,
+                      prompt = eval_prompt,
+                      alt_model = actual.model_id,
+                      effort = actual.effort,
+                      config = self.config,
+                      backend = self.backend,
+                      primary_record = actual,
+                      purpose = 'eval_only',
+                      is_control = true,
+                      boundary = sched_dec.boundary,
+                      rates = self.config.usage and self.config.usage.rates,
+                      multiplier = mult,
+                      weights = rt_cfg.weights,
+                      ledger = ledger,
+                      scheduler = sched,
+                      reservation_id = ctrl_res,
+                    })
+                  end
+                end
+              end
+            end)
+            if not ok_ev then
+              sched:release(res_id)
+            end
+          end)
+        end
+      end
+    end
+  end
+end
+
+--- Run an on-demand or rescue counterfactual evaluation (Method B or Method C).
+---@param opts {task_id:string?, alt_model:string?, method:'partial'|'branch'?, purpose:'eval_only'|'rescue'|'rescue_and_eval'?, is_control:boolean?, boundary:string?, verify_fn:function?, force_budget:boolean?}?
+---@return table? result, string? err
+function Controller:run_counterfactual_eval(opts)
+  opts = opts or {}
+  local rt_cfg = self:routing()
+  local ledger = self:get_routing_ledger()
+  local sched = self:get_eval_scheduler()
+  local ModelRouter = require('coagent.agent.model_router')
+  local Counterfactual = require('coagent.agent.counterfactual')
+
+  local actual
+  if opts.task_id and opts.task_id ~= 'last' then
+    actual = ledger:get(opts.task_id)
+  else
+    actual = (self.last_routing_task_ctx and self.last_routing_task_ctx.actual) or ledger:latest_actual()
+  end
+  if not actual then
+    return nil, 'no recorded task found in Model Performance Ledger'
+  end
+
+  local cands, infos = ModelRouter.resolve_candidates(rt_cfg, self.config, self:roles(), actual.model_id or self:model(), self.backend)
+  local alt = opts.alt_model
+  if not alt or alt == '' then
+    if self.last_routing_estimate and self.last_routing_estimate.parent_record_id == actual.id and self.last_routing_estimate.alternative_model then
+      alt = self.last_routing_estimate.alternative_model
+    else
+      for _, c in ipairs(cands) do
+        if c ~= actual.model_id then
+          alt = c
+          break
+        end
+      end
+    end
+  end
+  if not alt or alt == '' then
+    return nil, 'no alternative permitted candidate model available'
+  end
+  if not vim.tbl_contains(cands, alt) and not opts.is_control then
+    return nil, string.format('model %q is not in permitted routing candidates (%s)', alt, table.concat(cands, ', '))
+  end
+
+  local method = opts.method or ((actual.boundary == 'qa' or actual.boundary == 'director' or actual.boundary == 'review' or actual.boundary == 'plan') and 'partial' or 'branch')
+  if not opts.force_budget then
+    local ses_tok = self.session and self.session.usage_totals and self.session.usage_totals.tokens or 0
+    local ok_b, b_reason = sched:check_budget(rt_cfg, actual.task_id, method, ses_tok)
+    if not ok_b then
+      return nil, 'evaluation budget guard blocked run: ' .. tostring(b_reason)
+    end
+  end
+
+  local ctx_match = self.last_routing_task_ctx and self.last_routing_task_ctx.actual and self.last_routing_task_ctx.actual.id == actual.id and self.last_routing_task_ctx or nil
+  local eval_prompt = (ctx_match and ctx_match.prompt) or actual.prompt_summary
+  if not eval_prompt or eval_prompt == '' then
+    return nil, 'original task prompt is not available for counterfactual evaluation'
+  end
+
+  local rates = self.config.usage and self.config.usage.rates
+  local mult = infos[alt] and tonumber(infos[alt].multiplier) or nil
+  if method == 'partial' then
+    local rec, err = Counterfactual.run_partial(self.backend, {
+      boundary = opts.boundary or actual.boundary or 'qa',
+      prompt = eval_prompt,
+      alt_model = alt,
+      effort = actual.effort,
+      task_id = actual.task_id,
+      task_class = actual.task_class,
+      difficulty = actual.difficulty,
+      role = actual.role,
+      primary_record = actual,
+      rates = rates,
+      multiplier = mult,
+      ledger = ledger,
+      scheduler = sched,
+      candidate_models = cands,
+      policy_version = actual.policy_version,
+    })
+    return { record = rec, method = 'partial' }, err
+  end
+
+  local res, err = Counterfactual.run_branch({
+    root = self.ws.root,
+    snapshot = ctx_match and ctx_match.snapshot or nil,
+    prompt = eval_prompt,
+    alt_model = alt,
+    effort = actual.effort,
+    config = self.config,
+    backend = self.backend,
+    primary_record = actual,
+    purpose = opts.purpose or 'eval_only',
+    is_control = opts.is_control == true,
+    boundary = opts.boundary or 'task_start',
+    rates = rates,
+    multiplier = mult,
+    weights = rt_cfg.weights,
+    ledger = ledger,
+    scheduler = sched,
+    verify_fn = opts.verify_fn,
+  })
+  if res and res.rescue_ready then
+    self.pending_rescue = res
+  end
+  return res, err
 end
 
 --- Per-role request/token accounting (shown in :CoagentUsage), plus the
@@ -911,6 +1328,68 @@ function Controller:submit(text, opts)
         self.task.director_result = 'fallback (' .. tostring(dres.reason or 'error') .. ')'
       end
     end
+    -- Budget-Aware Counterfactual Model Routing admission hook (opt-in; zero overhead when disabled)
+    local rt_cfg = self:routing()
+    if rt_cfg.mode ~= 'disabled' and not opts.generated then
+      local ModelRouter = require('coagent.agent.model_router')
+      local Worktree = require('coagent.tools.worktree')
+      local roles_now = self:roles()
+      local role_name = roles_now.lead and 'lead' or 'builder'
+      local default_model = self:active_model()
+      local default_effort = Roles.effort(self.config, self.session, role_name == 'lead' and 'advisor' or 'builder')
+      local user_override = (strong ~= nil)
+        or (opts.model ~= nil)
+        or (self.session.model ~= nil and rt_cfg.respect_explicit_model ~= false)
+      local cands, infos = ModelRouter.resolve_candidates(rt_cfg, self.config, roles_now, default_model, self.backend, {
+        needs_vision = images and #images > 0 or false,
+      })
+      local budget_pressure = false
+      local pressure_ratio = tonumber(rt_cfg.budget_pressure_ratio) or 0.80
+      local bud = self:budgets()
+      local bu = self:budget_usage()
+      if bud and bud.tokens and bud.tokens > 0 and bu and bu.tokens and (bu.tokens / bud.tokens) >= pressure_ratio then
+        budget_pressure = true
+      end
+      if not budget_pressure and bud and bud.credits and bud.credits > 0 and bu and bu.credits and (bu.credits / bud.credits) >= pressure_ratio then
+        budget_pressure = true
+      end
+      local decision = ModelRouter.select({
+        config = self.config,
+        session = self.session,
+        prompt = clean,
+        task_spec = director_spec,
+        role = role_name,
+        default_model = default_model,
+        default_effort = default_effort,
+        user_override = user_override,
+        candidates = cands,
+        model_infos = infos,
+        ledger = self:get_routing_ledger(),
+        budget_pressure = budget_pressure,
+        research_enabled = self:research().enabled == true,
+        attachments = #(atts or {}) + #(images or {}),
+      })
+      self.task.routing_decision = decision
+      self.task.routing_model_infos = infos
+      self.task.routing_prompt = clean
+      self.task.routing_director_spec = director_spec
+      self.last_routing_decision = decision
+      if rt_cfg.mode == 'evaluate' or rt_cfg.mode == 'adaptive' then
+        self.task.routing_snapshot = Worktree.snapshot(self.ws.root, {
+          remote_terminal = self:attached_terminal() ~= nil,
+        })
+      end
+      if rt_cfg.mode == 'adaptive' and not decision.user_override then
+        if decision.model and decision.model ~= default_model then
+          self.task.routed_model = decision.model
+          self.events:emit('model', self:active_model())
+        end
+        if decision.effort ~= default_effort then
+          self.task.routed_effort = decision.effort
+        end
+      end
+      self.events:emit('routing', decision)
+    end
     local msg = {
       role = 'user',
       content = content,
@@ -934,6 +1413,7 @@ function Controller:submit(text, opts)
     skill_names = skill and skill.tools and { skill.name } or nil,
     forced_tools = skill and skill.tools and vim.deepcopy(skill.tools) or nil,
     strong = strong,
+    model_override = opts.model,
     final_check = opts.final_check,
     supervisor = opts.supervisor,
     multi_perspective_review = opts.multi_perspective_review or nil,
@@ -3622,7 +4102,7 @@ function Controller:_request(gen)
     self.task.lead_warned = true
     self:notice('warn', 'roles.preset = "lead" needs a stronger model for the lead: set roles.lead_model (or roles.strong_model / roles.advisor_model) to a model other than the selected one (' .. self:model() .. '). This task runs on the selected model alone.')
   end
-  local effort = strong_builder and roles.advisor_effort or roles.builder_effort
+  local effort = strong_builder and roles.advisor_effort or (self.task.routed_effort or roles.builder_effort)
   if planning and strong_builder and not self.task.strong and not self.task.strong_plan_noticed then
     self.task.strong_plan_noticed = true
     self:notice('info', string.format('Strict supervision: the plan phase runs on the advisor model %s; execution returns to %s. Each switch costs a one-time prompt-cache miss.', model, self:model()))
@@ -4950,6 +5430,7 @@ function Controller:_finish_now(state, info)
     end)
   end
   self:_ledger_after_task(state, summary, t)
+  self:_routing_after_task(state, summary, t)
   -- Research Mode traceability check: if new experiment(s) ran in this task
   -- without Research Ledger linkage, surface a concise, zero-LLM warning.
   local rcfg_done = self:research()

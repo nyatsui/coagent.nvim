@@ -288,6 +288,44 @@ local defaults = {
     },
   },
 
+  -- Budget-Aware Counterfactual Model Routing (`/route`, `:CoagentRoute`):
+  -- Opt-in task-admission & role-boundary model routing with Model Performance
+  -- Ledger, Method A (zero-LLM post-hoc critic), Evaluation Scheduler,
+  -- Method B (partial re-execution), and Method C (isolated worktree branching).
+  -- Disabled by default (`mode = 'disabled'`); zero impact on normal mode.
+  routing = {
+    mode = 'disabled', -- 'disabled' | 'observe' | 'recommend' | 'evaluate' | 'adaptive'
+    candidates = {}, -- curated candidate model ids (empty = derive from configured roles/fallbacks)
+    allowed_models = nil, -- optional strict allowlist of permitted candidate models
+    respect_explicit_model = true, -- explicit /model, /strong, or opts.model always wins
+    min_quality = 0.70, -- absolute empirical quality floor for adaptive cost optimization
+    max_quality_drop = { low = 0.12, medium = 0.06, high = 0.02 }, -- max allowable quality drop vs default model by difficulty
+    explore_rate = 0.08, -- epsilon exploration floor (also keeps OPE propensities > 0)
+    ucb_c = 0.25, -- UCB exploration bonus coefficient
+    stale_version_weight = 0.25, -- weight multiplier for records from older model versions
+    budget_pressure_ratio = 0.80, -- increase cost sensitivity / lower effort past this budget ratio
+    dir = nil, -- optional override for routing ledger storage directory
+    weights = {
+      quality = 1.0,
+      cost = 0.25,
+      latency = 0.05,
+    },
+    eval_budget = {
+      max_share = 0.15, -- max share of session token budget spent on counterfactual evals (0 = disable eval spend)
+      max_calls_per_session = 6, -- max counterfactual LLM calls per session
+      max_tokens_per_session = nil, -- optional hard token cap for evals per session
+      max_credits_per_session = nil, -- optional hard estimated credits cap for evals per session
+      max_branches_per_task = 1, -- max Method C branches per task
+      cooldown_tasks = 2, -- minimum primary tasks between automatic evals
+      min_voi = 0.22, -- minimum Value-of-Information score to trigger automatic eval
+      random_sample_rate = 0.05, -- small unbiased random audit rate to avoid failure-only bias
+      control_rate = 0.15, -- fraction of branches paired with a same-model control rerun
+      roi_warmup_evals = 6, -- evals before ROI brake may throttle
+      roi_halt_evals = 12, -- evals before negative ROI auto-pauses automatic evals
+      auto_branch = false, -- automatic post-task Method C branching (opt-in; manual `/route eval` always works)
+    },
+  },
+
   -- Workspace root. nil = git root of cwd, or cwd.
   root = nil,
 
@@ -1165,6 +1203,19 @@ function M.setup(opts)
     if not Research.valid_granularity(res_cfg.granularity) then
       vim.notify(string.format("[coagent] research.granularity = %q is not 'advisory' | 'planning' | 'execution' | 'iterative'; 'advisory' is used", tostring(res_cfg.granularity)), vim.log.levels.WARN)
     end
+  end
+  local rt_cfg = M.options.routing
+  if type(rt_cfg) == 'table' and rt_cfg.mode ~= nil then
+    local ModelRouter = require('coagent.agent.model_router')
+    if not ModelRouter.valid_mode(rt_cfg.mode) then
+      vim.notify(string.format("[coagent] routing.mode = %q is not 'disabled' | 'observe' | 'recommend' | 'evaluate' | 'adaptive'; 'disabled' is used", tostring(rt_cfg.mode)), vim.log.levels.WARN)
+    end
+  end
+  if opts and opts.routing and opts.routing.candidates then
+    M.options.routing.candidates = opts.routing.candidates
+  end
+  if opts and opts.routing and opts.routing.allowed_models then
+    M.options.routing.allowed_models = opts.routing.allowed_models
   end
   if opts and opts.auto and opts.auto.protected_globs then
     M.options.auto.protected_globs = opts.auto.protected_globs

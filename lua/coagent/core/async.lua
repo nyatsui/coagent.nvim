@@ -4,7 +4,24 @@ local async = require('plenary.async')
 
 local M = {}
 
-M.run = async.run
+local active_cos = setmetatable({}, { __mode = 'k' })
+
+function M.run(fn, cb)
+  return async.run(function()
+    local co = coroutine.running()
+    if co then
+      active_cos[co] = true
+    end
+    return fn()
+  end, cb)
+end
+
+---@return boolean
+function M.in_async()
+  local co = coroutine.running()
+  return co ~= nil and active_cos[co] == true
+end
+
 M.wrap = async.wrap
 
 --- Make sure we are on the main loop (not in a fast libuv callback) before

@@ -53,6 +53,8 @@ function M.build(opts)
   experiments.ledger = c.ledger
   c.loop = require('coagent.agent.loop').new(c)
   c.research_loop = require('coagent.agent.research_loop').new(c)
+  c.routing_ledger = require('coagent.agent.routing_ledger').new(ws.root, { dir = config.routing and config.routing.dir })
+  c.eval_scheduler = require('coagent.agent.eval_scheduler').new()
   -- deletes without approval (auto / judge): files the agent created in this
   -- session that nobody changed since
   perms.agent_created = function(abs)

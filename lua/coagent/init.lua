@@ -2773,6 +2773,7 @@ function M._carry(c)
     harness_profile = c.session.harness_profile,
     harness_features = hfeat and next(hfeat) and vim.deepcopy(hfeat) or nil,
     research = c.session.research and next(c.session.research) and vim.deepcopy(c.session.research) or nil,
+    routing = c.session.routing and next(c.session.routing) and vim.deepcopy(c.session.routing) or nil,
     root = c.ws.root,
     auto_enabled = c.permissions.auto_enabled,
     judge_enabled = c.permissions.judge_enabled,
@@ -2856,6 +2857,11 @@ function M._apply_carry(n, keep)
     n:set_research(keep.research)
     local r = n:research()
     table.insert(kept, 'research ' .. (r.enabled and ('on (' .. r.granularity .. ')') or 'off'))
+  end
+  if keep.routing and next(keep.routing) then
+    n:set_routing(keep.routing)
+    local rt = n:routing()
+    table.insert(kept, 'routing ' .. tostring(rt.mode))
   end
   if #kept == 0 then
     return nil
@@ -4319,6 +4325,192 @@ function M.budget(arg)
   c:set_budget(kind, value)
   local b = c:budgets()
   notify(string.format('%s budget: %s', kind:gsub('_', ' '), b[kind] and (kind == 'credits' and Usage.format_credits(b[kind]) .. ' credits' or Usage.k(b[kind]) .. ' tokens') or 'none'))
+end
+
+--- `/route [status|mode <m>|models|recommend|eval ...|budget ...|policy|rollback|reset|apply|discard]`
+--- and `:CoagentRoute`: Budget-Aware Counterfactual Model Routing control.
+---@param arg string?
+---@return boolean?
+function M.route(arg)
+  local c = M.controller()
+  local ModelRouter = require('coagent.agent.model_router')
+  local ModelCritic = require('coagent.agent.model_critic')
+  local words = vim.split(vim.trim(arg or ''), '%s+', { trimempty = true })
+  local sub = words[1] and words[1]:lower() or 'status'
+
+  -- Shorthand mode toggles: /route off | observe | recommend | evaluate | adaptive | default
+  if sub == 'off' then
+    sub = 'mode'
+    words = { 'mode', 'disabled' }
+  elseif sub == 'default' then
+    c:set_routing({ reset = true })
+    c:notice('info', 'Routing reset to config default (' .. tostring(c:routing().mode) .. ').')
+    return true
+  elseif ModelRouter.valid_mode(sub) then
+    words = { 'mode', sub }
+    sub = 'mode'
+  end
+
+  if sub == 'status' then
+    c:notice('info', ModelRouter.status_report(c))
+    return true
+  elseif sub == 'mode' then
+    local mode = words[2] and words[2]:lower() or ''
+    if mode == 'default' then
+      c:set_routing({ reset = true })
+      c:notice('info', 'Routing mode reset to config default: ' .. tostring(c:routing().mode))
+      return true
+    end
+    local ok, err = c:set_routing({ mode = mode })
+    if not ok then
+      c:notice('warn', '/route mode: ' .. tostring(err))
+      return false
+    end
+    c:notice('info', 'Counterfactual model routing mode set to `' .. mode .. '`.')
+    return true
+  elseif sub == 'models' or sub == 'stats' then
+    c:notice('info', c:get_routing_ledger():format_models_report())
+    return true
+  elseif sub == 'recommend' then
+    c:notice('info', ModelCritic.summarize_recommendations(c:get_routing_ledger()))
+    return true
+  elseif sub == 'policy' then
+    c:notice('info', ModelRouter.policy_report(c))
+    return true
+  elseif sub == 'rollback' then
+    local p, err = c:get_routing_ledger():rollback_policy()
+    if not p then
+      c:notice('warn', '/route rollback: ' .. tostring(err))
+      return false
+    end
+    c:notice('info', string.format('Routing policy rolled back to v%d.', p.version or 1))
+    return true
+  elseif sub == 'reset' then
+    local p, err = c:get_routing_ledger():reset_policy()
+    if not p then
+      c:notice('warn', '/route reset: ' .. tostring(err))
+      return false
+    end
+    c:notice('info', string.format('Routing policy reset (v%d; previous policy saved for /route rollback).', p.version or 1))
+    return true
+  elseif sub == 'budget' then
+    local k = words[2] and words[2]:lower() or 'status'
+    local v = words[3]
+    if k == 'status' or not v then
+      local bs = c:get_eval_scheduler():budget_status(c:routing(), c.session and c.session.usage_totals and c.session.usage_totals.tokens or 0)
+      c:notice(
+        'info',
+        string.format(
+          'Routing eval budget: calls %d/%s · share cap %.0f%% · tokens %d/%s · credits %.2f/%s · cooldown %d tasks',
+          bs.eval_calls or 0,
+          tostring(bs.max_calls or '∞'),
+          (bs.share or 0.15) * 100,
+          math.floor(bs.eval_tokens or 0),
+          bs.max_tokens and tostring(bs.max_tokens) or '∞',
+          bs.eval_credits or 0,
+          bs.max_credits and tostring(bs.max_credits) or '∞',
+          bs.cooldown or 2
+        )
+      )
+      return true
+    end
+    local num = tonumber(v)
+    if not num or num < 0 then
+      c:notice('warn', '/route budget: expected a non-negative number')
+      return false
+    end
+    local eb = {}
+    if k == 'share' then
+      eb.max_share = math.min(1, num)
+    elseif k == 'calls' then
+      eb.max_calls_per_session = math.floor(num)
+    elseif k == 'tokens' then
+      eb.max_tokens_per_session = math.floor(num)
+    elseif k == 'credits' then
+      eb.max_credits_per_session = num
+    elseif k == 'cooldown' then
+      eb.cooldown_tasks = math.floor(num)
+    else
+      c:notice('warn', '/route budget: unknown field (share | calls | tokens | credits | cooldown)')
+      return false
+    end
+    c:set_routing({ eval_budget = eb })
+    c:notice('info', string.format('Updated routing eval budget (%s = %s).', k, tostring(num)))
+    return true
+  elseif sub == 'apply' then
+    local pr = c.pending_rescue
+    if not pr or not pr.apply then
+      c:notice('warn', 'No pending counterfactual rescue branch to apply.')
+      return false
+    end
+    c.pending_rescue = nil
+    local ok, err = pr.apply()
+    if not ok then
+      c:notice('error', 'Failed to apply rescue branch: ' .. tostring(err))
+      return false
+    end
+    c:notice('info', 'Applied verified rescue branch changes to live workspace.')
+    return true
+  elseif sub == 'discard' then
+    local pr = c.pending_rescue
+    if not pr then
+      c:notice('warn', 'No pending counterfactual rescue branch to discard.')
+      return false
+    end
+    c.pending_rescue = nil
+    if pr.discard then
+      pr.discard()
+    end
+    c:notice('info', 'Discarded pending counterfactual rescue branch and cleaned up worktree.')
+    return true
+  elseif sub == 'eval' then
+    local task_id = words[2] or 'last'
+    local alt_model = words[3]
+    local mode_tok = words[4] and words[4]:lower() or nil
+    if alt_model == 'partial' or alt_model == 'branch' or alt_model == 'rescue' or alt_model == 'control' then
+      mode_tok, alt_model = alt_model, nil
+    end
+    local method = (mode_tok == 'partial') and 'partial' or ((mode_tok == 'branch' or mode_tok == 'rescue' or mode_tok == 'control') and 'branch' or nil)
+    local purpose = mode_tok == 'rescue' and 'rescue_and_eval' or 'eval_only'
+    local is_control = mode_tok == 'control'
+    c:notice('info', string.format('Running counterfactual evaluation (%s, task=%s, alt=%s)...', tostring(method or 'auto'), tostring(task_id), tostring(alt_model or 'auto')))
+    require('coagent.core.async').run(function()
+      local res, err = c:run_counterfactual_eval({
+        task_id = task_id,
+        alt_model = alt_model,
+        method = method,
+        purpose = purpose,
+        is_control = is_control,
+      })
+      vim.schedule(function()
+        if err and not (res and res.record) then
+          c:notice('warn', '/route eval: ' .. tostring(err))
+          return
+        end
+        local rec = res and res.record
+        if rec then
+          c:notice(
+            'info',
+            string.format(
+              'Counterfactual %s complete (%s): model=%s, outcome=%s, Q=%.2f, comparability=%s — %s%s',
+              tostring(rec.kind),
+              tostring(rec.boundary),
+              tostring(rec.model_id),
+              tostring(rec.outcome),
+              tonumber(rec.quality) or 0,
+              tostring(rec.comparability or 'exact'),
+              tostring(rec.reason or ''),
+              (res and res.rescue_ready) and '\nRescue candidate ready! Run `/route apply` to adopt verified changes or `/route discard` to drop.' or ''
+            )
+          )
+        end
+      end)
+    end)
+    return true
+  end
+
+  c:notice('warn', 'usage: /route [status | mode <disabled|observe|recommend|evaluate|adaptive> | models | recommend | eval [last|<id>] [model] [partial|branch|rescue|control] | budget | policy | rollback | reset | apply | discard]')
+  return false
 end
 
 --- Panel width: "60" (columns), "50%", "+10", "-10" or "reset" (back to

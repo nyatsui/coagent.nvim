@@ -96,4 +96,16 @@ describe('evaluation harness', function()
     -- Normal Mode kept smaller baseline prompt (zero Research Mode prompt overhead when off)
     assert.is_true(by_id.Normal_Mode.system_prompt_words < by_id.Research_Mode.system_prompt_words)
   end)
+
+  it('compares 5 sequential routing policies with warmup/held-out split and break-even accounting', function()
+    local report = Eval.run_routing_comparison({ mode = 'mock' })
+    assert.are.equal('routing', report.suite)
+    assert.are.equal(5, #report.policies)
+    local by_id = {}
+    for _, p in ipairs(report.policies) do
+      by_id[p.policy] = p
+    end
+    assert.are.equal(4, by_id.Adaptive_Full.eval.passed)
+    assert.is_true(by_id.Adaptive_Full.all.total_credits < by_id.Fixed_Strong.all.total_credits)
+  end)
 end)

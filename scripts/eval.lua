@@ -45,8 +45,9 @@ if not out_dir or vim.trim(out_dir) == '' then
   out_dir = nil
 end
 
-local run_fn = suite == 'research' and Eval.run_research_comparison
-  or (suite == 'director' and Eval.run_director_comparison or Eval.run)
+local run_fn = suite == 'routing' and Eval.run_routing_comparison
+  or (suite == 'research' and Eval.run_research_comparison
+    or (suite == 'director' and Eval.run_director_comparison or Eval.run))
 local report = run_fn({
   mode = mode,
   conditions = split_env('EVAL_CONDITIONS'),
@@ -55,7 +56,8 @@ local report = run_fn({
   model = vim.env.EVAL_MODEL,
 })
 
-io.stdout:write(Eval.format_markdown(report))
+local md = suite == 'routing' and require('coagent.eval.routing').format_markdown(report) or Eval.format_markdown(report)
+io.stdout:write(md)
 if out_dir then
   io.stdout:write(string.format('\nWrote %s/results.json and %s/report.md\n', out_dir, out_dir))
 end

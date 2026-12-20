@@ -448,20 +448,7 @@ function M.run_director_comparison(opts)
   opts = opts or {}
   local conds = select_list(M.DIRECTOR_CONDITIONS, opts.conditions)
   local tasks = select_list(Tasks.DIRECTOR_TASKS, opts.tasks)
-  --- Run Normal Mode vs Research Mode comparison across `Tasks.RESEARCH_TASKS`.
----@param opts {mode:'mock'|'live'?, conditions:string[]?, tasks:string[]?, out_dir:string?, model:string?, timeout_ms:integer?}?
----@return table report
-function M.run_research_comparison(opts)
-  opts = opts or {}
-  local conds = select_list(M.RESEARCH_CONDITIONS, opts.conditions)
-  local tasks = select_list(Tasks.RESEARCH_TASKS, opts.tasks)
   return M.run(vim.tbl_extend('force', opts, {
-    _conditions = conds,
-    _tasks = tasks,
-  }))
-end
-
-return M.run(vim.tbl_extend('force', opts, {
     _conditions = conds,
     _tasks = tasks,
   }))
@@ -478,6 +465,13 @@ function M.run_research_comparison(opts)
     _conditions = conds,
     _tasks = tasks,
   }))
+end
+
+--- Run 5-policy sequential Counterfactual Model Routing evaluation.
+---@param opts table?
+---@return table report
+function M.run_routing_comparison(opts)
+  return require('coagent.eval.routing').run(opts)
 end
 
 return M

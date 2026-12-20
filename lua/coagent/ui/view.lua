@@ -154,6 +154,9 @@ function View:attach(c)
   on('research', function()
     self:refresh_bar()
   end)
+  on('routing', function()
+    self:refresh_bar()
+  end)
   on('plan_ready', function()
     if not self:visible() then
       vim.notify('[coagent] plan ready for approval (:CoagentPlan approve / discard)', vim.log.levels.WARN)
@@ -509,6 +512,12 @@ function View:bar()
         short = string.format('res-loop %d/%d', c.research_loop.iteration, c.research_loop.max_iterations)
       end
       table.insert(segs, { 3.05, 2.1, short })
+    end
+  end
+  if c.routing then
+    local rt = c:routing()
+    if rt and rt.mode and rt.mode ~= 'disabled' then
+      table.insert(segs, { 3.08, 2.4, 'route:' .. rt.mode })
     end
   end
   -- advisor checkpoints of the current / last task: "adv 3✓ 1!" or "adv BLOCK"

@@ -127,6 +127,10 @@ Check the setup with |:checkhealth| coagent.
 :CoagentResearch [arg]        Research Mode: on | off | default | mode | rq |
                               plan | analyze | review | status | next |
                               report | loop. See |coagent-research|.
+:CoagentRoute [arg]           Budget-aware counterfactual model routing:
+                              status | mode | models | recommend | eval |
+                              budget | policy | rollback | reset | apply |
+                              discard. See |coagent-routing|.
 
 :CoagentSupervision [level]
                          How closely the advisor supervises the builder in
@@ -1792,6 +1796,31 @@ Research Loop) without changing normal mode behavior.
   - Scientific validity criteria in Critic & Supervisor (+ optional Skeptic pass)
   - Research Loop guards: max_iterations, max_duration_ms, budgets, hypothesis
     resolved stop, consecutive no-new-insight brake, RQ-change approval gate
+
+                                                      *coagent-routing*
+`routing` (opt-in, default `mode = 'disabled'`) provides Budget-Aware
+Counterfactual Model Routing at task admission and role boundaries.
+
+  Modes:
+    disabled   Zero overhead; preserves existing model selection (default)
+    observe    Records OPE-ready empirical outcomes & costs to routing ledger
+    recommend  Adds Method A zero-LLM post-hoc critic & suggestions
+    evaluate   Adds VoI scheduler & budgeted Method B/C counterfactuals
+    adaptive   Empirical-Bayes + UCB selection with quality floor & ROI brake
+
+  Commands:
+    /route [status]                    Show mode, policy, eval budget & ROI
+    /route mode <mode|default>         Switch routing mode for this session
+    /route models                      Empirical model performance ledger
+    /route recommend                   Post-hoc estimates & verified diffs
+    /route eval [last|<id>] [m] [kind] Run partial / branch / rescue / control
+    /route budget [share|calls|...]    Inspect or adjust eval budget caps
+    /route policy | rollback | reset   Inspect, rollback or reset policy
+    /route apply | discard             Approve or drop a verified rescue branch
+
+  Safety: explicit user model overrides always win; only permitted models are
+  evaluated; Method C isolates execution in Git worktrees; incompatible cost
+  units (credits, multipliers, tokens) are never summed blindly.
 
                                                     *coagent-finalcheck*
 `roles.preset` decides who works during a task. `roles.final_check` decides how
