@@ -113,9 +113,9 @@ M.COMMANDS = {
   },
   {
     name = 'research',
-    args = '[on|off|default|mode|rq|plan|analyze|review|status|next|report|loop ...]',
-    desc = 'Research Mode: domain-agnostic research skills, Evidence Ledger, experiment planning/analysis, scientific review & bounded loop',
-    complete = { 'on', 'off', 'default', 'mode', 'rq', 'plan', 'analyze', 'review', 'status', 'next', 'report', 'loop' },
+    args = '[on|off|default|init|refresh|mode|rq|plan|analyze|review|status|next|report|loop ...]',
+    desc = 'Research Mode: repository onboarding (init/refresh), domain-agnostic research skills, Evidence Ledger, planning/analysis, scientific review & bounded loop',
+    complete = { 'on', 'off', 'default', 'init', 'refresh', 'mode', 'rq', 'plan', 'analyze', 'review', 'status', 'next', 'report', 'loop' },
     run = function(arg)
       return app().research(arg)
     end,

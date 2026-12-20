@@ -473,7 +473,7 @@ vim.keymap.set('x', '<leader>ai', ':CoagentInline<CR>', { desc = 'Coagent inline
 | `/supervision [light\|standard\|strict\|default]` | このセッションでアドバイザーが作業担当をどこまで監督するか（下記「監督」） |
 | `/finalcheck [off\|gate\|critic\|default] [task]` | タスクを終える前の確認: 品質ゲートと引き継ぎ（gate）、独立した批評役（critic）（下記「最後の確認」） |
 | `/director [on\|off\|auto\|review\|default\|approve\|edit\|skip\|discard\|task]` | Prompt Director: Lead / Builder の実行前に意図・台帳・Capability・Skills を整理し、読み取り専用で Task Spec を生成（下記「Prompt Director」） |
-| `/research [on\|off\|default\|mode\|rq\|plan\|analyze\|review\|status\|next\|report\|loop ...]` | Research Mode: 分野非依存の研究 Skills・Evidence Ledger（`research.md`）・実験計画/結果分析・科学的レビュー・有界 Research Loop（下記「Research Mode」） |
+| `/research [on\|off\|default\|init\|refresh\|mode\|rq\|plan\|analyze\|review\|status\|next\|report\|loop ...]` | Research Mode: 既存研究リポジトリの引き継ぎ（`init` / `refresh`）・分野非依存の研究 Skills・Evidence Ledger（`research.md`）・実験計画/結果分析・科学的レビュー・有界 Research Loop（下記「Research Mode」） |
 | `/route [status\|mode\|models\|recommend\|eval\|budget\|policy\|rollback\|reset]` | Budget-Aware Counterfactual Model Routing: `disabled` / `observe` / `recommend` / `evaluate` / `adaptive`、モデル実績台帳、方法 A/B/C 比較評価とポリシー管理（下記「Budget-Aware Counterfactual Model Routing」） |
 | `/skills [enable\|disable <name>\|reload]` | Agent Skills の一覧（パス、user / repo）。このセッションだけ有効 / 無効を切替（下記「Agent Skills」） |
 | `/skill <name> [task]` | スキルを最初から読み込んだ状態でタスクを実行 |
@@ -1970,7 +1970,8 @@ Research Mode は、科学技術研究・機械学習研究・実験的アルゴ
 - **Research Ledger / Evidence Ledger（`research.md`）**: 既存 Project Ledger 内に `RQ -> H -> EP -> EXP-#* -> EV -> CLM` の追跡可能な記録と出典検証付き先行研究（`PW-*`）、否定的結果（`negative_result`）の保存、根拠欠如のローカル監査（`research_audit`）、既存実験との重複検出（LLM 消費ゼロ）を統合。
 - **Director 研究レンズ & 科学的レビュー**: Prompt Director に研究観点（`spec.research`）を付与し、`Critic` / `Supervisor` に科学的妥当性チェック（リーク・ベースライン公平性・統計妥当性・再現性・因果と相関・代替仮説・否定的結果・引用検証・過剰主張）を追加。必要時のみ 2 視点レビュー（Methodologist + Skeptic）も選択可能。
 - **実行粒度と有界 Research Loop**: `advisory`（軽量な相談）/ `planning` / `execution` / `iterative` を切替可能。反復実行（`/research loop start <目標>`）は最大反復回数・時間上限・トークン予算・仮説解決（supported/refuted）・連続新知見なし停止・研究課題変更の承認ゲートで制御されます。
-- **操作**: `/research on|off|default|status|next`、`/research mode <advisory|planning|execution|iterative>`、`/research rq <研究課題>`、`/research plan [主題]`、`/research analyze [実験]`、`/research review [--multi] [対象]`、`/research report [主題]`、`/research loop [start <目標>|stop|status]`、`:CoagentResearch`。
+- **Research Init & 差分更新（[`docs/research-init.md`](docs/research-init.md)）**: `/research init [--dry-run|--local|--apply|--path <dir>]` で既存・新規研究リポジトリをハイブリッド方式（既存 Ledger・`experiments.jsonl`・CSV/JSON/JSONL 結果・ログ・設定・Markdown・任意 PDF の決定論的抽出＋必要時のみ 1 回のヘッドレス・ツールなし LLM 構造化＋承認反映 `/research init apply` / `discard`）で `research.md` へ取り込みます。信頼度（`observed_by_coagent` / `historical_log` / `report_claimed` / `code_inferred` / `researcher_interpretation` / `llm_inferred` / `unverified`）と出典位置を保持し、矛盾は上書きせず明示記録、手動編集は `/ledger review` と `/ledger undo` で保護、変更がないときの `/research refresh` は LLM 呼び出しゼロで終了します。
+- **操作**: `/research on|off|default|status|next`、`/research init [--dry-run|--local|--apply|--path <dir>|status|apply|discard]`、`/research refresh [--dry-run|--local|--apply|--path <dir>]`、`/research mode <advisory|planning|execution|iterative>`、`/research rq <研究課題>`、`/research plan [主題]`、`/research analyze [実験]`、`/research review [--multi] [対象]`、`/research report [主題]`、`/research loop [start <目標>|stop|status]`、`:CoagentResearch`。
 
 ```lua
 opts = {

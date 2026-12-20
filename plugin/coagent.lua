@@ -105,9 +105,9 @@ cmd('CoagentResearch', function(a)
 end, {
   nargs = '*',
   range = true,
-  desc = 'Research Mode: on | off | default | mode | rq | plan | analyze | review | status | next | report | loop',
+  desc = 'Research Mode: on | off | default | init | refresh | mode | rq | plan | analyze | review | status | next | report | loop',
   complete = function()
-    return { 'on', 'off', 'default', 'mode', 'rq', 'plan', 'analyze', 'review', 'status', 'next', 'report', 'loop' }
+    return { 'on', 'off', 'default', 'init', 'refresh', 'mode', 'rq', 'plan', 'analyze', 'review', 'status', 'next', 'report', 'loop' }
   end,
 })
 cmd('CoagentSkills', function(a)

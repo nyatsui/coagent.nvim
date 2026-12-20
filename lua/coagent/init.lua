@@ -1279,6 +1279,112 @@ function M.research(arg, opts)
     return true
   end
 
+  if sub == 'init' or sub == 'refresh' then
+    local ResearchInit = require('coagent.agent.research_init')
+    local words = vim.split(rest, '%s+', { trimempty = true })
+    local first = words[1] and words[1]:lower() or ''
+    if sub == 'init' and first == 'status' then
+      c:notice('info', ResearchInit.status_report(c))
+      return true
+    elseif sub == 'init' and first == 'discard' then
+      if not c.pending_research_init then
+        c:notice('info', 'No pending /research init proposal to discard.')
+      else
+        c.pending_research_init = nil
+        c:notice('info', 'Discarded pending /research init proposal.')
+      end
+      return true
+    elseif sub == 'init' and first == 'apply' then
+      if not c.pending_research_init then
+        c:notice('warn', 'No pending /research init proposal. Run `/research init` first.')
+        return false
+      end
+      local plan = c.pending_research_init
+      c.pending_research_init = nil
+      local res = ResearchInit.apply(c, plan)
+      if not res.ok then
+        c:notice(res.drifted and 'warn' or 'error', '/research init apply: ' .. tostring(res.err))
+        return false
+      end
+      c:notice('info', res.report_markdown)
+      return true
+    end
+
+    local dry_run, local_only, direct_apply, target_path = false, false, false, nil
+    local i = 1
+    while i <= #words do
+      local w = words[i]
+      if w == '--dry-run' then
+        dry_run = true
+      elseif w == '--local' then
+        local_only = true
+      elseif w == '--apply' then
+        direct_apply = true
+      elseif w == '--path' and words[i + 1] then
+        target_path = words[i + 1]
+        i = i + 1
+      elseif not vim.startswith(w, '--') and not target_path then
+        target_path = w
+      end
+      i = i + 1
+    end
+
+    local cfg = ResearchInit.resolve_config(c.config)
+    local should_apply = (not dry_run) and (direct_apply or cfg.auto_apply == true)
+    local run_opts = {
+      refresh = sub == 'refresh',
+      local_only = local_only,
+      dry_run = dry_run,
+      path = target_path,
+    }
+
+    local function finish_plan(plan)
+      if not plan then
+        return
+      end
+      if plan.up_to_date then
+        c.pending_research_init = nil
+        c:notice('info', plan.report_markdown)
+        return
+      end
+      if dry_run then
+        -- Cache the dry-run proposal in memory (0 disk writes!) so `/research init apply`
+        -- or a subsequent `/research init --apply` can reuse it with 0 extra LLM calls.
+        c.pending_research_init = plan
+        c:notice('info', plan.report_markdown)
+        return
+      end
+      if should_apply then
+        c.pending_research_init = nil
+        local res = ResearchInit.apply(c, plan)
+        c:notice(res.ok and 'info' or (res.drifted and 'warn' or 'error'), res.ok and res.report_markdown or ('/research ' .. sub .. ': ' .. tostring(res.err)))
+      else
+        c.pending_research_init = plan
+        c:notice('info', plan.report_markdown)
+      end
+    end
+
+    -- Reuse an undrifted cached proposal (e.g. from `--dry-run`) with 0 additional LLM calls
+    if c.pending_research_init and ResearchInit.can_reuse_plan(c, c.pending_research_init, run_opts) then
+      finish_plan(c.pending_research_init)
+      return true
+    end
+
+    if local_only or cfg.use_llm == false then
+      finish_plan(ResearchInit.plan(c, run_opts))
+      return true
+    end
+
+    c:notice('info', string.format('Research %s: scanning repository sources...', sub))
+    require('coagent.core.async').run(function()
+      local plan = ResearchInit.plan(c, run_opts)
+      vim.schedule(function()
+        finish_plan(plan)
+      end)
+    end)
+    return true
+  end
+
   if sub == 'rq' then
     if rest == '' then
       local rqs = ResearchLedger.list(c.ledger, 'rq')

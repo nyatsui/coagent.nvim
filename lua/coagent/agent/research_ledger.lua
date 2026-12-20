@@ -30,8 +30,8 @@ M.KINDS = {
   hypothesis = { prefix = 'H', section = 'Hypotheses', fields = { 'RQ', 'Statement', 'Competing', 'Falsification', 'Status', 'Evidence', 'Updated' } },
   prior_work = { prefix = 'PW', section = 'Prior Work', fields = { 'Citation', 'Source', 'Locator', 'Checked scope', 'Verification', 'Summary', 'Limitations', 'Related', 'Updated' } },
   plan = { prefix = 'EP', section = 'Experiment Plans', fields = { 'RQ', 'Hypothesis', 'Competing', 'Purpose', 'Baseline', 'Independent vars', 'Dependent vars', 'Controlled vars', 'Dataset/Split', 'Ablations', 'Confounders', 'Reproducibility', 'Budget', 'Decision criteria', 'Falsification condition', 'Duplicate check', 'Runs', 'Status', 'Updated' } },
-  evidence = { prefix = 'EV', section = 'Claims and Evidence', fields = { 'Kind', 'RQ', 'Hypothesis', 'Plan', 'Source', 'Summary', 'Statistics', 'Artifacts', 'Verification', 'Updated' } },
-  claim = { prefix = 'CLM', section = 'Claims and Evidence', fields = { 'Statement', 'Status', 'Evidence', 'RQ', 'Hypothesis', 'Caveats', 'Updated' } },
+  evidence = { prefix = 'EV', section = 'Claims and Evidence', fields = { 'Kind', 'Trust', 'RQ', 'Hypothesis', 'Plan', 'Source', 'Locator', 'Commit', 'Summary', 'Statistics', 'Artifacts', 'Source updated', 'Ingested', 'Verification', 'Updated' } },
+  claim = { prefix = 'CLM', section = 'Claims and Evidence', fields = { 'Statement', 'Status', 'Trust', 'Evidence', 'Source', 'Locator', 'RQ', 'Hypothesis', 'Caveats', 'Updated' } },
   limitation = { prefix = 'LIM', section = 'Limitations and Open Questions', fields = { 'Related', 'Description', 'Impact', 'Status', 'Updated' } },
   open_question = { prefix = 'OQ', section = 'Limitations and Open Questions', fields = { 'Related', 'Description', 'Next step', 'Status', 'Updated' } },
   next_action = { prefix = 'NA', section = 'Next Actions', fields = { 'Priority', 'Related', 'Action', 'Stop criteria', 'Status', 'Updated' } },
@@ -48,6 +48,16 @@ M.EVIDENCE_KINDS = {
   inference = true,
   negative_result = true,
   literature = true,
+}
+
+M.EVIDENCE_TRUST = {
+  observed_by_coagent = true,
+  historical_log = true,
+  report_claimed = true,
+  code_inferred = true,
+  researcher_interpretation = true,
+  llm_inferred = true,
+  unverified = true,
 }
 
 M.HYPOTHESIS_STATUS = {
@@ -374,6 +384,14 @@ function M.upsert(ledger, kind, opts)
 
   local ures = ledger:update_sections('research', { [spec.section] = table.concat(blocks, '\n\n') })
   local pending = ures and ures.pending and #ures.pending > 0 or false
+  -- Updating an existing entry directly re-verifies it; clear any stale flag in meta.research_init
+  if not pending and ledger._meta and ledger._save_meta then
+    local meta = ledger:_meta()
+    if type(meta.research_init) == 'table' and type(meta.research_init.stale_entries) == 'table' and meta.research_init.stale_entries[id] then
+      meta.research_init.stale_entries[id] = nil
+      ledger:_save_meta(meta)
+    end
+  end
   return {
     id = id,
     kind = kind,
@@ -676,6 +694,10 @@ end
 function M.audit_integrity(ledger, exp_log)
   local parsed = M.read(ledger)
   local issues = {}
+  local meta = (ledger and ledger._meta) and ledger:_meta() or {}
+  local stale_entries = (type(meta.research_init) == 'table' and type(meta.research_init.stale_entries) == 'table')
+      and meta.research_init.stale_entries
+    or {}
 
   -- 1. Broken references (dangling RQ/H/PW/EP/EV/CLM/EXP links)
   for _, it in ipairs(parsed.items) do
@@ -713,14 +735,21 @@ function M.audit_integrity(ledger, exp_log)
       table.insert(issues, { id = clm.id, severity = 'major', reason = 'Claim has no linked evidence (EV-*, EXP-#*, or PW-*).' })
     else
       local all_unverified = true
+      local all_stale = true
       for _, ref in ipairs(ev_refs) do
         local target = parsed.by_id[ref]
-        if ref:match('^EXP%-#') or (target and (target.fields.verification == 'verified' or target.fields.verification == 'partial')) then
+        local is_stale = stale_entries[ref] ~= nil
+        if not is_stale then
+          all_stale = false
+        end
+        if ref:match('^EXP%-#') or (target and (target.fields.verification == 'verified' or target.fields.verification == 'partial') and not is_stale) then
           all_unverified = false
           break
         end
       end
-      if all_unverified and clm.fields.status == 'supported' then
+      if all_stale and clm.fields.status == 'supported' then
+        table.insert(issues, { id = clm.id, severity = 'major', reason = 'Claim marked "supported" relies only on stale evidence whose source changed or was deleted.' })
+      elseif all_unverified and clm.fields.status == 'supported' then
         table.insert(issues, { id = clm.id, severity = 'major', reason = 'Claim marked "supported" relies only on unverified evidence/citations.' })
       end
     end
@@ -759,6 +788,23 @@ function M.audit_integrity(ledger, exp_log)
         #unlinked > 5 and ', ...' or ''
       ),
     })
+  end
+
+  -- 7. Stale Research Init entries (modified/deleted underlying source or dependent claim)
+  local stale_ids = vim.tbl_keys(stale_entries)
+  table.sort(stale_ids)
+  for _, sid in ipairs(stale_ids) do
+    if parsed.by_id[sid] then
+      local info = stale_entries[sid]
+      local reason_txt = type(info) == 'table'
+          and string.format(
+            'Underlying source is stale (%s: %s); do not rely on this entry as currently valid until re-verified.',
+            tostring(info.reason or 'source_changed'),
+            tostring(info.source or info.via or 'unknown')
+          )
+        or 'Underlying source changed or was deleted; re-verify before relying on this entry.'
+      table.insert(issues, { id = sid, severity = 'major', reason = reason_txt })
+    end
   end
 
   return { issues = issues }
@@ -931,16 +977,22 @@ function M.digest(ledger, opts)
   end
 
   -- 3. Recent Claims & Negative/Key Evidence
+  local meta = (ledger and ledger._meta) and ledger:_meta() or {}
+  local stale_entries = (type(meta.research_init) == 'table' and type(meta.research_init.stale_entries) == 'table')
+      and meta.research_init.stale_entries
+    or {}
   local ev_lines = {}
   local evs = parsed.by_kind.evidence or {}
   for i = math.max(1, #evs - 4), #evs do
     local it = evs[i]
-    table.insert(ev_lines, string.format('- %s [%s/%s]: %s%s', it.id, it.fields.kind or 'fact', it.fields.verification or '?', it.fields.summary or it.title, it.fields.source and (' (' .. it.fields.source .. ')') or ''))
+    local stale_tag = stale_entries[it.id] and ' [STALE SOURCE - REVERIFY]' or ''
+    table.insert(ev_lines, string.format('- %s [%s/%s]%s: %s%s', it.id, it.fields.kind or 'fact', it.fields.verification or '?', stale_tag, it.fields.summary or it.title, it.fields.source and (' (' .. it.fields.source .. ')') or ''))
   end
   local clms = parsed.by_kind.claim or {}
   for i = math.max(1, #clms - 4), #clms do
     local it = clms[i]
-    table.insert(ev_lines, string.format('- %s [%s]: %s%s', it.id, it.fields.status or '?', it.fields.statement or it.title, it.fields.evidence and (' [ev: ' .. it.fields.evidence .. ']') or ' [NO EVIDENCE]'))
+    local stale_tag = stale_entries[it.id] and ' [STALE SOURCE - REVERIFY]' or ''
+    table.insert(ev_lines, string.format('- %s [%s]%s: %s%s', it.id, it.fields.status or '?', stale_tag, it.fields.statement or it.title, it.fields.evidence and (' [ev: ' .. it.fields.evidence .. ']') or ' [NO EVIDENCE]'))
   end
   if #ev_lines > 0 then
     push('Recent Evidence & Claims:\n' .. table.concat(ev_lines, '\n'))

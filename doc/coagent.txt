@@ -124,9 +124,10 @@ Check the setup with |:checkhealth| coagent.
 :CoagentDirector [arg]        Prompt Director: on | off | auto | review |
                               default | approve | edit | skip | discard, or
                               <task> for one run. See |coagent-director|.
-:CoagentResearch [arg]        Research Mode: on | off | default | mode | rq |
-                              plan | analyze | review | status | next |
-                              report | loop. See |coagent-research|.
+:CoagentResearch [arg]        Research Mode: on | off | default | init |
+                              refresh | mode | rq | plan | analyze | review |
+                              status | next | report | loop. See
+                              |coagent-research|.
 :CoagentRoute [arg]           Budget-aware counterfactual model routing:
                               status | mode | models | recommend | eval |
                               budget | policy | rollback | reset | apply |
@@ -1781,6 +1782,10 @@ Research Loop) without changing normal mode behavior.
 
   Commands:
     /research on | off | default | status | next
+    /research init [--dry-run|--local|--apply|--path <dir>|status|apply|discard]
+                                     Hybrid onboarding into research.md
+    /research refresh [--dry-run|--local|--apply|--path <dir>]
+                                     Incremental update (0 LLM if unchanged)
     /research mode <advisory|planning|execution|iterative>
     /research rq <question>          Record/list Research Questions (RQ-*)
     /research plan [topic]           Design non-duplicate falsifiable EP-* plan

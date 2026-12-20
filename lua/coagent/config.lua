@@ -286,6 +286,17 @@ local defaults = {
       require_rq_approval = true, -- RQ changes require explicit user approval
       stop_on_resolved = true, -- stop automatically when target hypothesis is supported/refuted
     },
+    init = {
+      use_llm = true, -- hybrid (deterministic-first + optional 1-request LLM structuring); false = --local
+      auto_apply = false, -- false = preview proposal and require `/research init apply`
+      max_files = 60, -- max candidate repo files scanned per run
+      max_total_bytes = 120000, -- total byte budget read per run
+      max_file_bytes = 16000, -- per-file byte cap
+      max_pdf_files = 5, -- cap on PDF/Office documents converted when documents.enabled = true
+      max_llm_requests = 1, -- hard cap on LLM requests per init/refresh run
+      include_git_log = true, -- read recent commit subjects (read-only)
+      git_log_limit = 20,
+    },
   },
 
   -- Budget-Aware Counterfactual Model Routing (`/route`, `:CoagentRoute`):
