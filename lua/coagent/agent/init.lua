@@ -21,9 +21,14 @@ function M.build(opts)
     writable_globs = config.auto.writable_globs,
   })
   local perms = Permissions.new(config, ws)
+  local carry_same_root = opts.carry and opts.carry.root == ws.root
   local session = opts.session or Session.new({ root = ws.root, mode = perms.mode })
   if opts.session and opts.session.mode then
-    perms:set_mode(opts.session.mode)
+    local sroot = opts.session.root and (vim.uv.fs_realpath(vim.fs.normalize(opts.session.root)) or vim.fs.normalize(opts.session.root)) or nil
+    local same_root = sroot ~= nil and sroot == ws.root
+    local allow_explicit = same_root and (opts.session.mode == 'judge' or opts.session.mode == 'auto')
+    perms:set_mode(opts.session.mode, allow_explicit)
+    session.mode = perms.mode
   end
   session.skills_disabled = session.skills_disabled or {}
   local Research = require('coagent.agent.research')
@@ -68,9 +73,11 @@ function M.build(opts)
     end
     return require('coagent.core.util').read_file(abs) == f.current
   end
-  if config.mode == 'auto' and perms.mode ~= 'auto' then
+  local carry_will_auto = carry_same_root and opts.carry.auto_enabled == true and opts.carry.mode == 'auto'
+  local carry_will_judge = carry_same_root and opts.carry.judge_enabled == true and opts.carry.mode == 'judge'
+  if config.mode == 'auto' and perms.mode ~= 'auto' and not carry_will_auto then
     c:notice('warn', 'mode = "auto" is not enabled for ' .. ws.root .. ' (not in auto.workspaces); using supervised. Enable it with :CoagentMode auto.')
-  elseif config.mode == 'judge' and perms.mode ~= 'judge' then
+  elseif config.mode == 'judge' and perms.mode ~= 'judge' and not carry_will_judge then
     c:notice('warn', 'mode = "judge" is not enabled for ' .. ws.root .. ' (not in judge.workspaces or auto.workspaces); using supervised. Enable it with :CoagentMode judge.')
   end
   if opts.session then

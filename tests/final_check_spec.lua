@@ -520,6 +520,46 @@ describe('final check: with other features', function()
     app._reset()
   end)
 
+  it('/finalcheck critic prompts to pick a model (including current single model) and enables critic immediately', function()
+    local app = require('coagent')
+    app._reset()
+    local backend = Mock.new(function()
+      return { content = 'LGTM' }
+    end)
+    backend.models = function()
+      return {
+        { id = 'single-model', name = 'Single Model', tools = true },
+        { id = 'alt-critic', name = 'Alt Critic', tools = true },
+      }
+    end
+    app.setup({ backend = backend, root = root, model = 'single-model', session = { persist = false }, usage = { dir = vim.fn.tempname() }, ledger = { dir = vim.fn.tempname() } })
+    local c = app.controller()
+    assert.are.equal('off', c:roles().final_check)
+    assert.is_nil(c:roles().critic_model)
+
+    local orig_select = vim.ui.select
+    local seen_items
+    vim.ui.select = function(items, _, on_choice)
+      seen_items = items
+      -- Pick item #1: the shortcut to use the current single/builder model in a fresh context
+      on_choice(items[1])
+    end
+    local ok = app.finalcheck('critic')
+    assert.is_true(ok)
+    h.wait(function()
+      return c:roles().final_check == 'critic'
+    end, 5000)
+    vim.ui.select = orig_select
+
+    assert.is_table(seen_items)
+    assert.are.equal('single-model', seen_items[1].id)
+    assert.is_truthy(seen_items[1].name:find('Use current model', 1, true))
+    assert.are.equal('alt-critic', seen_items[2].id)
+    assert.are.equal('single-model', c:roles().critic_model)
+    assert.are.equal('critic', c:roles().final_check)
+    app._reset()
+  end)
+
   it('stops with the task: no review is left running', function()
     local r
     r = build(root, steps({ { content = LONG } }), function()

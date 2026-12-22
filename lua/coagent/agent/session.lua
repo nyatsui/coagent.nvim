@@ -17,6 +17,7 @@ local M = {}
 ---@field updated_at integer
 ---@field model string?
 ---@field mode string?
+---@field mode_explicit boolean? true when the user explicitly changed mode in this session
 ---@field harness_profile string? 'standard'|'compact'|'minimal' override for this session
 ---@field harness_features table<string, any>? per-feature overrides for this session
 ---@field research table? Research Mode overrides for this session ({enabled, granularity, ...})
@@ -61,6 +62,7 @@ function M.new(opts)
     updated_at = now,
     model = opts.model,
     mode = opts.mode,
+    mode_explicit = opts.mode_explicit,
     harness_profile = opts.harness_profile,
     harness_features = opts.harness_features,
     messages = {},
@@ -275,6 +277,7 @@ function Session:serialize(opts)
     updated_at = self.updated_at,
     model = self.model,
     mode = self.mode,
+    mode_explicit = self.mode_explicit or nil,
     harness_profile = self.harness_profile,
     harness_features = self.harness_features and next(self.harness_features) and vim.deepcopy(self.harness_features) or nil,
     research = self.research and next(self.research) and vim.deepcopy(self.research) or nil,
@@ -335,6 +338,7 @@ function M.deserialize(data)
     title = title,
     model = data.model,
     mode = data.mode,
+    mode_explicit = data.mode_explicit == true or nil,
     harness_profile = data.harness_profile,
     harness_features = type(data.harness_features) == 'table' and data.harness_features or nil,
   })

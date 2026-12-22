@@ -631,6 +631,83 @@ describe('ui', function()
     assert.are.equal('supervised', n.permissions.mode)
   end)
 
+  it('preserves CoagentMode (judge/readonly) across session resume and /new without spurious warnings', function()
+    local sdir = vim.fn.tempname()
+    -- 1. Save an older supervised session and a judge-mode session in the same workspace
+    setup({ { content = 'old answer' }, { content = 'judge answer' } }, {
+      mode = 'judge',
+      session = { persist = true, dir = sdir },
+    })
+    local c_old = agent.controller()
+    assert.are.equal('supervised', c_old.permissions.mode)
+    c_old:submit('old task')
+    h.wait(function()
+      return c_old:state() == 'COMPLETED'
+    end)
+    local old_id = c_old.session.id
+
+    agent.new_session()
+    local c_judge = agent.controller()
+    local orig_confirm = vim.fn.confirm
+    vim.fn.confirm = function()
+      return 1
+    end
+    agent.set_mode('judge')
+    vim.fn.confirm = orig_confirm
+    assert.are.equal('judge', c_judge.permissions.mode)
+    c_judge:submit('judge task')
+    h.wait(function()
+      return c_judge:state() == 'COMPLETED'
+    end)
+    local judge_id = c_judge.session.id
+    local function count_sup_warns(items)
+      local n = 0
+      for _, it in ipairs(items or {}) do
+        if it.type == 'notice' and (it.text or ''):find('using supervised', 1, true) then
+          n = n + 1
+        end
+      end
+      return n
+    end
+    local warns_before = count_sup_warns(c_judge.session.items)
+
+    -- 2. Simulate Neovim restart in the SAME workspace and resume the judge-mode session -> judge mode restored!
+    local same_root = root
+    agent._reset()
+    setup({ { content = 'after resume' } }, {
+      root = same_root,
+      mode = 'judge',
+      session = { persist = true, dir = sdir },
+    })
+    agent.load_session(judge_id)
+    local resumed = agent.controller()
+    assert.are.equal('judge', resumed.permissions.mode)
+    assert.are.equal('judge', resumed.session.mode)
+    assert.are.equal(warns_before, count_sup_warns(resumed.session.items))
+
+    -- 3. /new from the resumed judge session keeps judge mode with zero spurious warning
+    agent.new_session()
+    local fresh = agent.controller()
+    assert.are.equal('judge', fresh.permissions.mode)
+    assert.are.equal('judge', fresh.session.mode)
+    assert.are.equal(0, count_sup_warns(fresh.session.items))
+
+    -- 4. Resuming an older supervised session while judge mode was explicitly active carries judge mode
+    agent.load_session(old_id)
+    local resumed_old = agent.controller()
+    assert.are.equal('judge', resumed_old.permissions.mode)
+    assert.are.equal('judge', resumed_old.session.mode)
+
+    -- 5. Switching to readonly explicitly and resuming carries readonly too
+    agent.set_mode('readonly')
+    assert.are.equal('readonly', agent.controller().permissions.mode)
+    agent.load_session(judge_id)
+    assert.are.equal('readonly', agent.controller().permissions.mode)
+    agent.new_session()
+    assert.are.equal('readonly', agent.controller().permissions.mode)
+    pcall(vim.fn.delete, sdir, 'rf')
+  end)
+
   it(':Coagent with a range attaches the selection; g? shows help', function()
     setup({ { content = 'explained' } })
     vim.cmd('edit ' .. root .. '/src/m.lua')

@@ -164,7 +164,8 @@ local function active_root()
   return root()
 end
 
-local function build(session)
+local function build(session, opts)
+  opts = opts or {}
   local registry = require('coagent.tools').new()
   for _, t in ipairs(state.extra_tools) do
     registry:register(t)
@@ -174,6 +175,7 @@ local function build(session)
     backend = M.backend(),
     root = session and session.root or root(),
     session = session,
+    carry = opts.carry,
     store = M.store(),
     registry = registry,
   })
@@ -1528,9 +1530,26 @@ function M.finalcheck(arg, opts)
   opts = opts or {}
   local c = M.controller()
   local Roles = require('coagent.agent.roles')
+  local FinalCheck = require('coagent.agent.final_check')
   local function apply(name)
-    local ok, err = c:set_final_check(name ~= 'default' and name or nil)
+    local target = name ~= 'default' and name or nil
+    local ok, err = c:set_final_check(target)
     if not ok then
+      if target == 'critic' and not FinalCheck.critic_for(c:roles(), c:roles().lead_model or c:roles().builder_model) then
+        c:notice('info', 'Critic has no model yet — pick a critic model (or select the current model for a fresh-context review).')
+        M.select_model('critic', {
+          allow_current_shortcut = true,
+          on_select = function()
+            local ok2, err2 = c:set_final_check('critic')
+            if not ok2 then
+              c:notice('error', '/finalcheck: ' .. tostring(err2))
+              return
+            end
+            c:notice('info', M._finalcheck_text(c))
+          end,
+        })
+        return true
+      end
       c:notice('error', '/finalcheck: ' .. tostring(err))
       return false
     end
@@ -1543,24 +1562,37 @@ function M.finalcheck(arg, opts)
       c:notice('error', '/finalcheck: unknown final check: ' .. name .. ' (' .. table.concat(Roles.FINAL_CHECKS, ' | ') .. ')')
       return false
     end
-    if opts.open then
-      track_editor()
-      capture_selection(opts.range)
-      M.view():open()
+    local function submit_task()
+      if opts.open then
+        track_editor()
+        capture_selection(opts.range)
+        M.view():open()
+      end
+      c.source = source()
+      local sel = state.selection
+      state.selection = nil
+      local text = task
+      if sel and opts.range and not text:find('#selection', 1, true) then
+        text = text .. ' #selection'
+      end
+      -- like /go: the check belongs to this task, so it runs without a plan phase
+      local ok, err = c:submit(text, { final_check = name, skip_plan = true, source = c.source, selection = sel, input = '/finalcheck ' .. arg })
+      if not ok then
+        c:notice('warn', '/finalcheck: ' .. tostring(err))
+      end
+      return ok
     end
-    c.source = source()
-    local sel = state.selection
-    state.selection = nil
-    local text = task
-    if sel and opts.range and not text:find('#selection', 1, true) then
-      text = text .. ' #selection'
+    if name == 'critic' and not FinalCheck.critic_for(c:roles(), c:roles().lead_model or c:roles().builder_model) then
+      c:notice('info', 'Critic has no model yet — pick a critic model (or select the current model for a fresh-context review).')
+      M.select_model('critic', {
+        allow_current_shortcut = true,
+        on_select = function()
+          submit_task()
+        end,
+      })
+      return true
     end
-    -- like /go: the check belongs to this task, so it runs without a plan phase
-    local ok, err = c:submit(text, { final_check = name, skip_plan = true, source = c.source, selection = sel, input = '/finalcheck ' .. arg })
-    if not ok then
-      c:notice('warn', '/finalcheck: ' .. tostring(err))
-    end
-    return ok
+    return submit_task()
   end
   if name then
     return apply(name)
@@ -2876,6 +2908,7 @@ function M._carry(c)
     model = c.session.model,
     roles = roles and next(roles) and vim.deepcopy(roles) or nil,
     mode = c.permissions.mode,
+    mode_explicit = c.session.mode_explicit == true,
     harness_profile = c.session.harness_profile,
     harness_features = hfeat and next(hfeat) and vim.deepcopy(hfeat) or nil,
     research = c.session.research and next(c.session.research) and vim.deepcopy(c.session.research) or nil,
@@ -2938,10 +2971,19 @@ function M._apply_carry(n, keep)
     local ok = perms:set_mode(keep.mode)
     if ok then
       table.insert(kept, 'mode ' .. perms.mode)
+      if keep.mode_explicit then
+        n.session.mode_explicit = true
+      end
     else
       n:notice('warn', string.format('Permission mode %s is not enabled for %s; this session uses %s (:CoagentMode).', keep.mode, n.ws.root, perms.mode))
     end
     n.session.mode = perms.mode
+  elseif keep.root == n.ws.root then
+    perms.auto_enabled = perms.auto_enabled or keep.auto_enabled
+    perms.judge_enabled = perms.judge_enabled or keep.judge_enabled
+    if keep.mode_explicit then
+      n.session.mode_explicit = true
+    end
   end
   if keep.harness_profile and keep.harness_profile ~= ((cfg.harness or {}).profile or 'standard') then
     n:set_harness(keep.harness_profile)
@@ -2995,7 +3037,7 @@ function M.new_session(arg)
     reset, task = true, vim.trim(arg:sub(8))
   end
   local keep = c and not reset and M._carry(c) or nil
-  local n = set_controller(build())
+  local n = set_controller(build(nil, { carry = keep }))
   local line = keep and M._apply_carry(n, keep)
   if line then
     n:notice('info', line)
@@ -3033,7 +3075,22 @@ function M.load_session(id, opts)
     -- e.g. CIFS/NFS remounted under a new path: adopt the current workspace root
     s.root = cur_root
   end
-  c = set_controller(build(s))
+  local prev_keep = c and M._carry(c) or nil
+  c = set_controller(build(s, { carry = prev_keep }))
+  if prev_keep and prev_keep.root == c.ws.root then
+    c.permissions.auto_enabled = c.permissions.auto_enabled or prev_keep.auto_enabled
+    c.permissions.judge_enabled = c.permissions.judge_enabled or prev_keep.judge_enabled
+    if prev_keep.mode_explicit and prev_keep.mode and prev_keep.mode ~= c.permissions.mode then
+      if c.permissions:set_mode(prev_keep.mode) then
+        c.session.mode = c.permissions.mode
+        c.session.mode_explicit = true
+        c:save()
+      end
+    end
+  end
+  if state.view then
+    state.view:refresh_bar()
+  end
   M.open()
   if c.session.waiting then
     local w = c.session.waiting
@@ -3132,6 +3189,8 @@ function M.set_mode(mode)
       return
     end
     c.session.mode = perms.mode
+    c.session.mode_explicit = true
+    c:save()
     c:notice('info', 'Permission mode: ' .. perms.mode)
     if state.view then
       state.view:refresh_bar()
@@ -3239,8 +3298,10 @@ end
 
 --- Pick a model. With a roles preset other than 'single' you first choose
 --- which role (builder / explorer / advisor) to configure.
----@param role 'builder'|'explorer'|'advisor'|'lead'|'worker_strong'|'strong'|'gate'|'critic'|'supervisor'|nil
-function M.select_model(role)
+---@param role 'builder'|'explorer'|'advisor'|'lead'|'worker_strong'|'strong'|'gate'|'critic'|'supervisor'|'director'|nil
+---@param opts {allow_current_shortcut:boolean?, on_select:fun(model_id:string)?}?
+function M.select_model(role, opts)
+  opts = opts or {}
   local c = M.controller()
   local roles = c:roles()
   local function current_of(r)
@@ -3277,7 +3338,7 @@ function M.select_model(role)
       end,
     }, function(r)
       if r then
-        M.select_model(r)
+        M.select_model(r, opts)
       end
     end)
     return
@@ -3286,15 +3347,38 @@ function M.select_model(role)
   require('plenary.async').run(function()
     local ok, models = pcall(c.backend.models, c.backend)
     vim.schedule(function()
-      if not ok then
+      local usable = {}
+      if ok and type(models) == 'table' then
+        -- 'auto' (CopilotChat's auto model selector) has no capability flags;
+        -- it is the main option on restricted plans such as Copilot Free.
+        usable = vim.tbl_filter(function(m)
+          return (m.tools or m.id == 'auto') and m.picker ~= false
+        end, models)
+      elseif not opts.allow_current_shortcut then
         notify('cannot list models: ' .. tostring(models), vim.log.levels.ERROR)
         return
       end
-      -- 'auto' (CopilotChat's auto model selector) has no capability flags;
-      -- it is the main option on restricted plans such as Copilot Free.
-      local usable = vim.tbl_filter(function(m)
-        return (m.tools or m.id == 'auto') and m.picker ~= false
-      end, models)
+      if opts.allow_current_shortcut and roles.builder_model and roles.builder_model ~= '' then
+        local filtered = {}
+        local builder_item
+        for _, m in ipairs(usable) do
+          if m.id == roles.builder_model then
+            builder_item = m
+          else
+            table.insert(filtered, m)
+          end
+        end
+        local cur_entry = vim.tbl_extend('force', builder_item or {}, {
+          id = roles.builder_model,
+          name = string.format('Use current model (%s, fresh context)', builder_item and builder_item.name or roles.builder_model),
+        })
+        table.insert(filtered, 1, cur_entry)
+        usable = filtered
+      end
+      if #usable == 0 then
+        notify('no selectable models available', vim.log.levels.WARN)
+        return
+      end
       local current = current_of(role)
       local fmt = c.backend.format_multiplier or require('coagent.backend.copilotchat').format_multiplier
       local label_opts = { multiplier = config.options.ui.show_multiplier and fmt or nil, rates = config.options.usage.rates }
@@ -3313,6 +3397,9 @@ function M.select_model(role)
           c:set_roles(roles.preset, { prompt_director_model = m.id })
         else
           c:set_roles(roles.preset, { [role .. '_model'] = m.id })
+        end
+        if opts.on_select then
+          opts.on_select(m.id)
         end
       end)
     end)
