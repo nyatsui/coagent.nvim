@@ -173,10 +173,34 @@ local function is_negative_text(s)
   return false
 end
 
+local run_git_async = async.wrap(function(cmd, cb)
+  local ok, err = pcall(vim.system, cmd, { text = true, timeout = 3000 }, function(res)
+    vim.schedule(function()
+      cb(res)
+    end)
+  end)
+  if not ok then
+    vim.schedule(function()
+      cb({ code = 1, stderr = tostring(err) })
+    end)
+  end
+end, 2)
+
 local function run_git_ro(root, args)
   local cmd = { 'git', '-C', root, '--no-pager' }
   for _, a in ipairs(args) do
     table.insert(cmd, a)
+  end
+  if async.in_async() then
+    async.main()
+    local res = run_git_async(cmd)
+    if res and res.code == 0 then
+      return vim.trim(res.stdout or '')
+    end
+    return nil
+  end
+  if vim.in_fast_event() then
+    return nil
   end
   local res = vim.system(cmd, { text = true }):wait(3000)
   if res.code == 0 then
@@ -1817,7 +1841,7 @@ local function run_llm_synthesis(ctrl, snippets, det_entries, valid_sources, tod
   }, '\n')
 
   local res, err = run_with_coroutine(function()
-    return ctrl.backend:ask({
+    local r, aerr = ctrl.backend:ask({
       model = model,
       effort = effort,
       system_prompt = LLM_SYSTEM_PROMPT,
@@ -1826,6 +1850,12 @@ local function run_llm_synthesis(ctrl, snippets, det_entries, valid_sources, tod
       headless = true,
       role = 'research_init',
     })
+    -- CopilotChat / libuv HTTP callbacks may resume the coroutine in a fast
+    -- event context; switch back to the main loop before touching Vim APIs.
+    if async.in_async() then
+      async.main()
+    end
+    return r, aerr
   end, 60000)
 
   local acc = Usage.new()
@@ -1993,6 +2023,9 @@ end
 ---@return table plan
 function M.plan(ctrl, opts)
   opts = opts or {}
+  if async.in_async() then
+    async.main()
+  end
   local cfg = M.resolve_config(ctrl.config)
   local ledger = ctrl.ledger
   local root = (ctrl.ws and ctrl.ws.root) or (ledger and ledger.ws and ledger.ws.root) or vim.fn.getcwd()

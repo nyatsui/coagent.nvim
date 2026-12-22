@@ -595,4 +595,57 @@ describe('Research Init (/research init & /research refresh)', function()
     assert.is_false(ResearchInit.can_reuse_plan(r.c, p_dry, { refresh = false, local_only = false }))
     clean()
   end)
+
+  it('14. handles async /research init when backend:ask resumes inside a libuv fast event context (no E5560)', function()
+    local root, clean = tmpdir({ git = true })
+    writef(root .. '/docs/notes.md', '# Study\n## Research Question\n- Does async init survive fast event resume?\n')
+    vim.system({ 'git', '-C', root, 'add', 'docs/notes.md' }):wait()
+    vim.system({ 'git', '-C', root, 'commit', '-q', '-m', 'init docs' }):wait()
+
+    local r = build_ctrl(root)
+    local async = require('coagent.core.async')
+    local uv = vim.uv or vim.loop
+    -- Simulate CopilotChat / libuv resuming the coroutine directly inside a fast event callback
+    local fast_ask = async.wrap(function(cb)
+      local t = uv.new_timer()
+      t:start(10, 0, function()
+        t:stop()
+        t:close()
+        -- Deliberately call cb WITHOUT vim.schedule (vim.in_fast_event() == true!)
+        cb({
+          content = vim.json.encode({
+            entries = {
+              {
+                kind = 'hypothesis',
+                title = 'Fast-event resume stays safe',
+                source = 'docs/notes.md',
+                locator = 'L1-L3',
+                trust = 'report_claimed',
+                fields = { statement = 'Fast event resume switches back to main loop cleanly.', status = 'open' },
+              },
+            },
+          }),
+          tokens = 120,
+        })
+      end)
+    end, 1)
+    r.c.backend.ask = function()
+      return fast_ask()
+    end
+
+    local done, ok_res, plan_or_err = false, nil, nil
+    async.run(function()
+      ok_res, plan_or_err = xpcall(function()
+        return ResearchInit.plan(r.c, { local_only = false })
+      end, debug.traceback)
+      done = true
+    end)
+    assert.is_true(vim.wait(5000, function() return done end, 10))
+    assert.is_true(ok_res, tostring(plan_or_err))
+    assert.is_table(plan_or_err)
+    assert.are.equal(1, plan_or_err.llm_usage.requests)
+    assert.is_truthy(plan_or_err.commit)
+    assert.is_true((plan_or_err.git_log_count or 0) >= 1)
+    clean()
+  end)
 end)

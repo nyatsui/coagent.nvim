@@ -1379,9 +1379,15 @@ function M.research(arg, opts)
 
     c:notice('info', string.format('Research %s: scanning repository sources...', sub))
     require('coagent.core.async').run(function()
-      local plan = ResearchInit.plan(c, run_opts)
+      local ok, plan_or_err = xpcall(function()
+        return ResearchInit.plan(c, run_opts)
+      end, debug.traceback)
       vim.schedule(function()
-        finish_plan(plan)
+        if not ok then
+          c:notice('error', '/research ' .. sub .. ': ' .. tostring(plan_or_err))
+          return
+        end
+        finish_plan(plan_or_err)
       end)
     end)
     return true
