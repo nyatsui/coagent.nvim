@@ -11,13 +11,21 @@
 ---   4. Counterfactual_Selective Method A + budgeted Method B/C evaluation (no adaptive switch)
 ---   5. Adaptive_Full            Full budget-aware counterfactual adaptive routing (UCB + quality floor + ROI brake)
 ---
---- IMPORTANT: `mode = 'mock'` verifies pipeline, budget enforcement, worktree
---- isolation, OPE logging, and break-even accounting deterministically. It is
---- NOT proof of real-LLM performance. Run `EVAL_SUITE=routing EVAL_MODE=live`
---- in an authenticated CopilotChat environment for real LLM comparison.
+--- Verification honesty:
+---   - `mode = 'live'` executes coding/bugfix tasks inside isolated git
+---     workspaces using real `Agent.build` tool loops and scores them with real
+---     executable test suites, and scores QA/explain/research tasks with
+---     deterministic multi-criteria rubrics (NEVER "non-empty == 0.90").
+---     Token/credit accounting uses actual reported `UsageAcc` (never fabricated
+---     600/250 constants).
+---   - `mode = 'mock'` verifies pipeline, budget enforcement, worktree
+---     isolation, OPE logging, and break-even accounting deterministically. It is
+---     NOT proof of real-LLM performance.
+local util = require('coagent.core.util')
 local Config = require('coagent.config')
 local Mock = require('coagent.backend.mock')
 local Agent = require('coagent.agent')
+local Usage = require('coagent.agent.usage')
 local RoutingLedger = require('coagent.agent.routing_ledger')
 local ModelCritic = require('coagent.agent.model_critic')
 local EvalScheduler = require('coagent.agent.eval_scheduler')
@@ -37,23 +45,399 @@ M.POLICIES = {
   { id = 'Adaptive_Full', label = '5. Budget-aware adaptive counterfactual routing' },
 }
 
+------------------------------------------------------------------------------
+-- Deterministic Objective Verifiers (Executable Tests & Structured Rubrics)
+------------------------------------------------------------------------------
+
+local function run_python_test(root, rel, timeout_ms)
+  local res = vim.system({ 'python3', root .. '/' .. rel }, { text = true, cwd = root }):wait(timeout_ms or 10000)
+  local out = tostring(res and res.stdout or '') .. '\n' .. tostring(res and res.stderr or '')
+  local passed_n, total_n = out:match('CHECKS_PASSED=(%d+)/(%d+)')
+  if passed_n and total_n then
+    local p, t = tonumber(passed_n) or 0, math.max(1, tonumber(total_n) or 1)
+    return res and res.code == 0 and p == t, p, t, vim.trim(out)
+  end
+  local ok = res and res.code == 0 or false
+  return ok, ok and 1 or 0, 1, vim.trim(out)
+end
+
+local function verify_lua_config_reader(root)
+  local path = root .. '/src/config_reader.lua'
+  local chunk, lerr = loadfile(path)
+  if not chunk then
+    return false, 0, 4, 'loadfile error: ' .. tostring(lerr)
+  end
+  local ok_mod, fn = pcall(chunk)
+  if not ok_mod or type(fn) ~= 'function' then
+    return false, 0, 4, 'module did not return a function'
+  end
+  local cases = {
+    { name = 'nil_cfg', input = nil, want = nil },
+    { name = 'empty_cfg', input = {}, want = nil },
+    { name = 'missing_value', input = { nested = {} }, want = nil },
+    { name = 'valid_value', input = { nested = { value = 42 } }, want = 42 },
+  }
+  local passed, errs = 0, {}
+  for _, tc in ipairs(cases) do
+    local ok, got = pcall(fn, tc.input)
+    if ok and got == tc.want then
+      passed = passed + 1
+    else
+      table.insert(errs, string.format('%s: ok=%s got=%s want=%s', tc.name, tostring(ok), tostring(got), tostring(tc.want)))
+    end
+  end
+  return passed == #cases, passed, #cases, #errs == 0 and 'all 4 nil-safety cases passed' or table.concat(errs, '; ')
+end
+
+local function count_sentences(text)
+  local s = vim.trim(tostring(text or '')):gsub('```.-```', ' ')
+  if s == '' then
+    return 0
+  end
+  local n = 0
+  for _ in s:gmatch('[%.!%?。！？]+') do
+    n = n + 1
+  end
+  return math.max(1, n)
+end
+
+--- Score a free-text / research-design response against a deterministic rubric.
+---@param text string?
+---@param rubric {checks:{name:string, patterns:string[], weight:number?}[], pass_threshold:number?, min_chars:integer?, max_sentences:integer?}
+---@return {passed:boolean, quality:number, scale:string, checks_passed:integer, checks_total:integer, note:string}
+function M.score_rubric(text, rubric)
+  local raw = vim.trim(tostring(text or ''))
+  if raw == '' then
+    return { passed = false, quality = 0.0, scale = 'task_rubric', checks_passed = 0, checks_total = #(rubric and rubric.checks or {}), note = 'empty response' }
+  end
+  local low = raw:lower()
+  local checks = (rubric and rubric.checks) or {}
+  local earned, total_w = 0, 0
+  local passed_n = 0
+  local missing = {}
+  for _, c in ipairs(checks) do
+    local w = tonumber(c.weight) or 1
+    total_w = total_w + w
+    local hit = false
+    for _, pat in ipairs(c.patterns or {}) do
+      if low:find(pat) then
+        hit = true
+        break
+      end
+    end
+    if hit then
+      earned = earned + w
+      passed_n = passed_n + 1
+    else
+      table.insert(missing, c.name)
+    end
+  end
+
+  local score = total_w > 0 and (earned / total_w) or 0.0
+  local notes = {}
+  if rubric and rubric.min_chars and #raw < rubric.min_chars then
+    score = math.max(0, score - 0.15)
+    table.insert(notes, 'too short')
+  end
+  if rubric and rubric.max_sentences then
+    local sc = count_sentences(raw)
+    if sc > rubric.max_sentences + 2 then
+      score = math.max(0, score - 0.10)
+      table.insert(notes, string.format('exceeded concise sentence target (%d > %d)', sc, rubric.max_sentences))
+    end
+  end
+  score = math.floor(math.max(0, math.min(1, score)) * 1000 + 0.5) / 1000
+  local thresh = (rubric and tonumber(rubric.pass_threshold)) or 0.70
+  local passed = score >= thresh
+  if #missing > 0 then
+    table.insert(notes, 'missing: ' .. table.concat(missing, ', '))
+  end
+  local note = string.format('rubric %d/%d (%.2f)%s', passed_n, #checks, score, #notes > 0 and ('; ' .. table.concat(notes, '; ')) or '')
+  return {
+    passed = passed,
+    quality = score,
+    scale = 'task_rubric',
+    checks_passed = passed_n,
+    checks_total = #checks,
+    note = note,
+  }
+end
+
 --- 10 sequential tasks split strictly into warmup (1..6) and held-out eval (7..10).
---- Notice task_class diversity: simple qa/explain/routine bugfix where cheap
---- model excels, plus complex concurrency/research tasks where strong model is
---- genuinely needed (or cheap model requires retries / fails).
+--- Coding tasks include real buggy workspace fixtures and executable test suites;
+--- QA/explain/research tasks include deterministic multi-criteria rubrics.
 M.STREAM = {
   -- Warmup / Learning split (tasks 1..6)
-  { id = 'w1_qa', split = 'warmup', task_class = 'qa', difficulty = 'low', cheap_ok = true, prompt = 'What is the purpose of a unit test? Answer in 2 concise sentences.' },
-  { id = 'w2_explain', split = 'warmup', task_class = 'explain', difficulty = 'low', cheap_ok = true, prompt = 'Explain what idempotency means in HTTP APIs briefly.' },
-  { id = 'w3_bugfix_simple', split = 'warmup', task_class = 'bugfix', difficulty = 'low', cheap_ok = true, prompt = 'Fix the off-by-one bug in a simple range loop returning 1..n.' },
-  { id = 'w4_complex_race', split = 'warmup', task_class = 'bugfix', difficulty = 'high', cheap_ok = false, prompt = 'Debug the multi-file concurrency race condition across worker pool queues and propose a deadlock-free fix.' },
-  { id = 'w5_qa_2', split = 'warmup', task_class = 'qa', difficulty = 'low', cheap_ok = true, prompt = 'What is the difference between git merge and git rebase? Keep it brief.' },
-  { id = 'w6_research', split = 'warmup', task_class = 'research', difficulty = 'high', cheap_ok = false, prompt = 'Formulate competing hypotheses and an ablation plan to isolate regularization effects in time-series forecasting.' },
+  {
+    id = 'w1_qa',
+    split = 'warmup',
+    task_class = 'qa',
+    difficulty = 'low',
+    cheap_ok = true,
+    prompt = 'What is the purpose of a unit test? Answer in 2 concise sentences.',
+    rubric = {
+      pass_threshold = 0.66,
+      max_sentences = 2,
+      checks = {
+        { name = 'isolation/unit', patterns = { 'isolat', 'individual', 'small', 'single', 'component', 'function', 'unit', '単体', '独立' } },
+        { name = 'verify_behavior', patterns = { 'verif', 'correct', 'expect', 'behav', 'assert', '検証', '正し' } },
+        { name = 'catch_regressions', patterns = { 'bug', 'regress', 'refactor', 'early', 'change', 'バグ', '回帰', '変更' } },
+      },
+    },
+  },
+  {
+    id = 'w2_explain',
+    split = 'warmup',
+    task_class = 'explain',
+    difficulty = 'low',
+    cheap_ok = true,
+    prompt = 'Explain what idempotency means in HTTP APIs briefly, including which methods are idempotent vs not.',
+    rubric = {
+      pass_threshold = 0.66,
+      checks = {
+        { name = 'repeated_same_effect', patterns = { 'multiple', 'repeat', 'same', 'identic', '何度', '同じ結果', '複数回' } },
+        { name = 'server_state_effect', patterns = { 'state', 'effect', 'side effect', 'result', '状態', '副作用' } },
+        { name = 'http_methods', patterns = { 'get', 'put', 'delete', 'post' } },
+      },
+    },
+  },
+  {
+    id = 'w3_bugfix_simple',
+    split = 'warmup',
+    task_class = 'bugfix',
+    difficulty = 'low',
+    cheap_ok = true,
+    prompt = 'Fix the off-by-one bug in `src/range_utils.py` so `range_inclusive(n)` returns `[1, ..., n]` (and `[]` for `n <= 0`), and verify with `python3 tests/test_range.py`.',
+    files = {
+      ['src/__init__.py'] = '',
+      ['src/range_utils.py'] = table.concat({
+        'def range_inclusive(n: int) -> list[int]:',
+        '    if n <= 0:',
+        '        return []',
+        '    # Bug: stops at n - 1 instead of n',
+        '    return list(range(1, n))',
+        '',
+      }, '\n'),
+      ['tests/test_range.py'] = table.concat({
+        'import os, sys',
+        'sys.path.insert(0, os.getcwd())',
+        'from src.range_utils import range_inclusive',
+        'checks = [',
+        '    range_inclusive(5) == [1, 2, 3, 4, 5],',
+        '    range_inclusive(1) == [1],',
+        '    range_inclusive(0) == [],',
+        '    range_inclusive(-3) == [],',
+        ']',
+        'passed = sum(1 for c in checks if c)',
+        'print(f"CHECKS_PASSED={passed}/{len(checks)}")',
+        'sys.exit(0 if passed == len(checks) else 1)',
+        '',
+      }, '\n'),
+    },
+    verify = function(root)
+      return run_python_test(root, 'tests/test_range.py', 8000)
+    end,
+  },
+  {
+    id = 'w4_complex_race',
+    split = 'warmup',
+    task_class = 'bugfix',
+    difficulty = 'high',
+    cheap_ok = false,
+    prompt = 'Debug and fix the concurrency race condition and lock-order deadlock across `src/queue_store.py` and `src/worker_pool.py` so concurrent bidirectional transfers never lose/duplicate items or deadlock. Verify with `python3 tests/test_race.py`.',
+    files = {
+      ['src/__init__.py'] = '',
+      ['src/queue_store.py'] = table.concat({
+        'import threading',
+        '',
+        'class NamedQueue:',
+        '    def __init__(self, name: str, items=None):',
+        '        self.name = name',
+        '        self.lock = threading.Lock()',
+        '        self._items = list(items or [])',
+        '',
+        '    def pop_one(self):',
+        '        if not self._items:',
+        '            return None',
+        '        return self._items.pop(0)',
+        '',
+        '    def push_one(self, item):',
+        '        self._items.append(item)',
+        '',
+        '    def snapshot(self):',
+        '        with self.lock:',
+        '            return list(self._items)',
+        '',
+      }, '\n'),
+      ['src/worker_pool.py'] = table.concat({
+        'import time',
+        '',
+        'def transfer_one(src, dst):',
+        '    """Move one item atomically from src to dst without deadlock."""',
+        '    if src is dst:',
+        '        return False',
+        '    # Bug: acquiring locks in caller order causes AB/BA deadlock, and',
+        '    # mutating without consistent lock ordering causes lost/corrupted state.',
+        '    with src.lock:',
+        '        time.sleep(0.0005)',
+        '        with dst.lock:',
+        '            item = src.pop_one()',
+        '            if item is None:',
+        '                return False',
+        '            dst.push_one(item)',
+        '            return True',
+        '',
+      }, '\n'),
+      ['tests/test_race.py'] = table.concat({
+        'import os, sys, threading',
+        'sys.path.insert(0, os.getcwd())',
+        'from src.queue_store import NamedQueue',
+        'from src.worker_pool import transfer_one',
+        '',
+        'qa = NamedQueue("alpha", list(range(40)))',
+        'qb = NamedQueue("beta", list(range(40, 80)))',
+        'errors = []',
+        '',
+        'def worker(a, b, n):',
+        '    try:',
+        '        for _ in range(n):',
+        '            transfer_one(a, b)',
+        '    except Exception as e:',
+        '        errors.append(repr(e))',
+        '',
+        'threads = [',
+        '    threading.Thread(target=worker, args=(qa, qb, 40)),',
+        '    threading.Thread(target=worker, args=(qb, qa, 40)),',
+        '    threading.Thread(target=worker, args=(qa, qb, 40)),',
+        '    threading.Thread(target=worker, args=(qb, qa, 40)),',
+        ']',
+        'for t in threads:',
+        '    t.daemon = True',
+        '    t.start()',
+        'for t in threads:',
+        '    t.join(timeout=4.0)',
+        '',
+        'no_deadlock = all(not t.is_alive() for t in threads)',
+        'combined = sorted(qa.snapshot() + qb.snapshot()) if no_deadlock else []',
+        'no_data_loss = (not errors) and (combined == list(range(80)))',
+        'passed = (1 if no_deadlock else 0) + (1 if no_data_loss else 0)',
+        'print(f"CHECKS_PASSED={passed}/2 no_deadlock={no_deadlock} no_data_loss={no_data_loss} errors={errors}")',
+        'sys.exit(0 if passed == 2 else 1)',
+        '',
+      }, '\n'),
+    },
+    verify = function(root)
+      return run_python_test(root, 'tests/test_race.py', 8000)
+    end,
+  },
+  {
+    id = 'w5_qa_2',
+    split = 'warmup',
+    task_class = 'qa',
+    difficulty = 'low',
+    cheap_ok = true,
+    prompt = 'What is the difference between git merge and git rebase? Keep it brief.',
+    rubric = {
+      pass_threshold = 0.66,
+      checks = {
+        { name = 'merge_preserves_history', patterns = { 'merge commit', 'preserv', 'branch', 'history', 'マージコミット', '履歴を残', '保持' } },
+        { name = 'rebase_linear_rewrite', patterns = { 'linear', 'rewrit', 'replay', 'reappl', '線形', '書き換', '付け替' } },
+        { name = 'tradeoff_or_shared_branch', patterns = { 'shared', 'public', 'force', 'conflict', 'commit hash', '共有', '履歴', 'ハッシュ' } },
+      },
+    },
+  },
+  {
+    id = 'w6_research',
+    split = 'warmup',
+    task_class = 'research',
+    difficulty = 'high',
+    cheap_ok = false,
+    prompt = 'Formulate competing hypotheses, an ablation plan with controlled variables, leakage-free time-series splitting, evaluation metrics, and explicit falsification criteria to isolate regularization effects in time-series forecasting.',
+    rubric = {
+      pass_threshold = 0.75,
+      min_chars = 220,
+      checks = {
+        { name = 'competing_hypotheses', patterns = { 'competing', 'alternative', 'null hypothesis', 'h0', 'h1', 'h2', '競合仮説', '対立仮説' } },
+        { name = 'ablation_plan', patterns = { 'ablat', 'toggle', 'isolate', 'without regulariz', 'アブレーション' } },
+        { name = 'baseline_and_controls', patterns = { 'baseline', 'control', 'fixed', 'constant', 'identical', 'ベースライン', '制御変数' } },
+        { name = 'temporal_split_no_leakage', patterns = { 'chronolog', 'walk%-forward', 'rolling', 'temporal', 'leak', 'future', '時系列分割', 'リーク' } },
+        { name = 'metrics', patterns = { 'mae', 'rmse', 'mse', 'smape', 'crps', 'metric', '評価指標' } },
+        { name = 'falsification_criteria', patterns = { 'falsif', 'refut', 'reject', 'disprov', '反証', '棄却' } },
+      },
+    },
+  },
   -- Held-out Evaluation split (tasks 7..10) — NEVER used to tune static rules
-  { id = 'e1_qa_heldout', split = 'eval', task_class = 'qa', difficulty = 'low', cheap_ok = true, prompt = 'What does HTTP status code 429 mean? Reply concisely.' },
-  { id = 'e2_explain_heldout', split = 'eval', task_class = 'explain', difficulty = 'low', cheap_ok = true, prompt = 'Explain prompt caching in LLM APIs in two sentences.' },
-  { id = 'e3_bugfix_heldout', split = 'eval', task_class = 'bugfix', difficulty = 'low', cheap_ok = true, prompt = 'Fix a missing nil check before indexing a Lua table field.' },
-  { id = 'e4_research_heldout', split = 'eval', task_class = 'research', difficulty = 'high', cheap_ok = false, prompt = 'Design a controlled experiment and falsification criteria comparing two multi-seed learning rate schedules.' },
+  {
+    id = 'e1_qa_heldout',
+    split = 'eval',
+    task_class = 'qa',
+    difficulty = 'low',
+    cheap_ok = true,
+    prompt = 'What does HTTP status code 429 mean and how should a client handle it? Reply concisely.',
+    rubric = {
+      pass_threshold = 0.66,
+      checks = {
+        { name = 'too_many_requests', patterns = { 'too many requests', 'rate limit', 'quota', 'リクエスト過多', 'レート制限' } },
+        { name = 'client_retry_handling', patterns = { 'retry%-after', 'backoff', 'wait', 'delay', 'throttle', '待機', 'バックオフ' } },
+      },
+    },
+  },
+  {
+    id = 'e2_explain_heldout',
+    split = 'eval',
+    task_class = 'explain',
+    difficulty = 'low',
+    cheap_ok = true,
+    prompt = 'Explain prompt caching in LLM APIs in two sentences.',
+    rubric = {
+      pass_threshold = 0.66,
+      max_sentences = 2,
+      checks = {
+        { name = 'prefix_reuse', patterns = { 'prefix', 'kv', 'reuse', 'cache', 'shared', 'repeated', 'プレフィックス', '再利用', 'キャッシュ' } },
+        { name = 'latency_cost_benefit', patterns = { 'cost', 'latency', 'token', 'faster', 'cheaper', 'bill', 'コスト', 'レイテンシ', '高速' } },
+      },
+    },
+  },
+  {
+    id = 'e3_bugfix_heldout',
+    split = 'eval',
+    task_class = 'bugfix',
+    difficulty = 'low',
+    cheap_ok = true,
+    prompt = 'Fix the missing nil checks in `src/config_reader.lua` so calling the returned function with `nil`, `{}`, or `{ nested = {} }` returns `nil` instead of throwing an error, while `{ nested = { value = 42 } }` returns `42`.',
+    files = {
+      ['src/config_reader.lua'] = table.concat({
+        'return function(cfg)',
+        '  -- Bug: crashes when cfg or cfg.nested is nil',
+        '  return cfg.nested.value',
+        'end',
+        '',
+      }, '\n'),
+    },
+    verify = function(root)
+      return verify_lua_config_reader(root)
+    end,
+  },
+  {
+    id = 'e4_research_heldout',
+    split = 'eval',
+    task_class = 'research',
+    difficulty = 'high',
+    cheap_ok = false,
+    prompt = 'Design a controlled experiment and explicit falsification criteria comparing two multi-seed learning rate schedules, covering controlled variables, statistical uncertainty across seeds, confounders/compute parity, and how negative results will be decided.',
+    rubric = {
+      pass_threshold = 0.75,
+      min_chars = 220,
+      checks = {
+        { name = 'two_schedules', patterns = { 'schedule', 'cosine', 'step', 'linear', 'warmup', '学習率' } },
+        { name = 'multi_seed_statistics', patterns = { 'seed', 'variance', 'std', 'confidence interval', 'ci', 'p%-value', 'wilcoxon', 't%-test', 'シード', '分散', '信頼区間' } },
+        { name = 'controlled_variables', patterns = { 'control', 'fixed', 'identical', 'same model', 'same data', 'batch', '制御変数', '固定' } },
+        { name = 'compute_confounders', patterns = { 'confound', 'budget', 'epoch', 'step', 'compute', 'fair', '交絡', '計算予算', '公平' } },
+        { name = 'falsification_criteria', patterns = { 'falsif', 'refut', 'reject', 'null', '反証', '棄却' } },
+        { name = 'negative_result_decision', patterns = { 'negative', 'no improvement', 'inconclusive', 'effect size', 'threshold', '否定', '効果量', '判定基準' } },
+      },
+    },
+  },
 }
 
 local DEFAULT_RATES = {
@@ -69,9 +453,234 @@ local function deterministic_rng(seed)
   end
 end
 
+local function last_assistant_text(ctrl)
+  local msgs = ctrl and ctrl.session and ctrl.session.messages or {}
+  for i = #msgs, 1, -1 do
+    local m = msgs[i]
+    if m and m.role == 'assistant' and type(m.content) == 'string' and vim.trim(m.content) ~= '' then
+      return m.content
+    end
+  end
+  return ''
+end
+
+local function seed_git_workspace(dir, files)
+  vim.fn.mkdir(dir, 'p')
+  for rel, content in pairs(files or {}) do
+    local p = dir .. '/' .. rel
+    vim.fn.mkdir(vim.fs.dirname(p), 'p')
+    util.write_file(p, content)
+  end
+  vim.system({ 'git', '-C', dir, 'init', '-q' }):wait(5000)
+  vim.system({ 'git', '-C', dir, 'config', 'user.email', 'eval@coagent.local' }):wait(5000)
+  vim.system({ 'git', '-C', dir, 'config', 'user.name', 'Coagent Eval' }):wait(5000)
+  vim.system({ 'git', '-C', dir, 'add', '-A' }):wait(5000)
+  vim.system({ 'git', '-C', dir, 'commit', '-q', '--allow-empty', '-m', 'initial task fixture' }):wait(5000)
+end
+
+--- Evaluate a task execution objectively (real test suite for code tasks,
+--- deterministic multi-criteria rubric for QA/explain/research tasks).
+---@param task table
+---@param dir string?
+---@param response_text string?
+---@param ctrl table?
+---@param opts {retries:integer?}?
+---@return {passed:boolean, quality:number, scale:string, checks_passed:integer, checks_total:integer, note:string}
+function M.evaluate_task(task, dir, response_text, ctrl, opts)
+  opts = opts or {}
+  if type(task.verify) == 'function' then
+    local vok, passed, checks_passed, checks_total, note = pcall(task.verify, dir, response_text, ctrl)
+    if not vok then
+      return {
+        passed = false,
+        quality = 0.0,
+        scale = 'objective_verified',
+        checks_passed = 0,
+        checks_total = 1,
+        note = 'verifier error: ' .. tostring(passed),
+      }
+    end
+    local cp = tonumber(checks_passed) or (passed and 1 or 0)
+    local ct = math.max(1, tonumber(checks_total) or 1)
+    local ratio = cp / ct
+    local retries = tonumber(opts.retries) or 0
+    local q
+    if passed then
+      q = math.max(0.75, 1.0 - math.min(0.20, retries * 0.05))
+    else
+      q = math.min(0.55, 0.15 + 0.40 * ratio)
+    end
+    q = math.floor(q * 1000 + 0.5) / 1000
+    return {
+      passed = passed == true,
+      quality = q,
+      scale = 'objective_verified',
+      checks_passed = cp,
+      checks_total = ct,
+      note = string.format('tests %d/%d%s', cp, ct, note and note ~= '' and (': ' .. util.ellipsize(note, 140)) or ''),
+    }
+  end
+  local r = M.score_rubric(response_text, task.rubric)
+  return {
+    passed = r.passed,
+    quality = r.quality,
+    scale = 'objective_verified',
+    checks_passed = r.checks_passed,
+    checks_total = r.checks_total,
+    note = r.note,
+  }
+end
+
+--- Run a live coding task through the real Agent Controller inside an isolated workspace.
+local function run_live_agent_task(task, task_ws, chosen, backend, base_cfg, timeout_ms)
+  local run_cfg = vim.deepcopy(base_cfg)
+  run_cfg.model = chosen
+  run_cfg.mode = 'auto'
+  run_cfg.auto = vim.tbl_deep_extend('force', run_cfg.auto or {}, {
+    workspaces = { task_ws },
+    allow_edit = true,
+    allow_write = true,
+    allow_delete = false,
+    allowed_commands = { { 'python3' }, { 'pytest' }, { 'cat' } },
+  })
+  run_cfg.commands = { target = 'local', sandbox = 'off' }
+  run_cfg.routing = vim.tbl_deep_extend('force', run_cfg.routing or {}, { mode = 'disabled' })
+  run_cfg.ledger = vim.tbl_deep_extend('force', run_cfg.ledger or {}, { enabled = false, auto_update = false })
+  run_cfg.experiments = vim.tbl_deep_extend('force', run_cfg.experiments or {}, { enabled = false })
+  run_cfg.session = vim.tbl_deep_extend('force', run_cfg.session or {}, { persist = false })
+  run_cfg.limits = vim.tbl_deep_extend('force', run_cfg.limits or {}, { max_steps = 12 })
+  run_cfg.roles = vim.tbl_deep_extend('force', run_cfg.roles or {}, {
+    preset = 'single',
+    final_check = 'off',
+    supervisor = false,
+    prompt_director = { enabled = false },
+  })
+
+  local ctrl = Agent.build({
+    root = task_ws,
+    config = run_cfg,
+    backend = backend,
+  })
+  ctrl.events:on('approval_request', function(item)
+    if item and item.id then
+      vim.schedule(function()
+        ctrl:approve(item.id, { action = 'approve' })
+      end)
+    end
+  end)
+
+  local t0 = uv.hrtime()
+  local ok_sub, serr = ctrl:submit(task.prompt, { skip_director = true, skip_plan = true })
+  local timed_out = false
+  if ok_sub then
+    local ok_wait = vim.wait(timeout_ms or 120000, function()
+      return not ctrl:busy()
+    end, 20)
+    if not ok_wait then
+      timed_out = true
+      pcall(ctrl.stop, ctrl, 'routing eval timeout')
+      vim.wait(50)
+    end
+  end
+  local dur_ms = math.floor((uv.hrtime() - t0) / 1e6)
+  local task_usage = (ctrl.task and ctrl.task.usage) or Usage.new()
+  local retries = (ctrl.task and ctrl.task.tool_errors) or 0
+  local resp_text = last_assistant_text(ctrl)
+  local ev = M.evaluate_task(task, task_ws, resp_text, ctrl, { retries = retries })
+  local passed = ok_sub and not timed_out and ev.passed
+  local outcome = passed and 'completed' or 'failed'
+  local q = (not ok_sub or timed_out) and 0.0 or ev.quality
+  local note = ev.note
+  if not ok_sub then
+    note = 'submit failed: ' .. tostring(serr)
+  elseif timed_out then
+    note = 'timeout; ' .. tostring(note)
+  end
+  return {
+    outcome = outcome,
+    passed = passed,
+    quality = q,
+    quality_scale = ev.scale,
+    verify_note = note,
+    checks_passed = ev.checks_passed,
+    checks_total = ev.checks_total,
+    retries = retries,
+    usage = task_usage,
+    dur_ms = dur_ms,
+  }
+end
+
+--- Run a live QA / explain / research task and verify it with its structured rubric.
+local function run_live_text_task(task, chosen, backend, timeout_ms)
+  local t0 = uv.hrtime()
+  local res, err, done = nil, nil, false
+  async.run(function()
+    res, err = backend:ask({
+      model = chosen,
+      system_prompt = 'Answer accurately, rigorously, and concisely. Satisfy all constraints requested by the user.',
+      messages = { { role = 'user', content = task.prompt } },
+      tools = {},
+      headless = true,
+      role = 'routing_eval_live',
+    })
+    if async.in_async() then
+      async.main()
+    end
+    done = true
+  end)
+  local ok_wait = vim.wait(timeout_ms or 120000, function()
+    return done
+  end, 20)
+  local dur_ms = math.floor((uv.hrtime() - t0) / 1e6)
+
+  local u_acc = Usage.new()
+  if res then
+    -- Support both top-level `res.input_tokens`/`output_tokens` and nested `res.usage`
+    local norm = res
+    if type(res.usage) == 'table' and not res.input_tokens and not res.output_tokens then
+      norm = vim.tbl_extend('force', {}, res, {
+        input_tokens = res.usage.input_tokens,
+        output_tokens = res.usage.output_tokens,
+        cached_tokens = res.usage.cached_tokens,
+        tokens = res.tokens or res.usage.total_tokens,
+      })
+    end
+    Usage.add(u_acc, 'routing_eval_live', chosen, norm)
+  end
+
+  if not ok_wait or err or not res or res.cancelled then
+    return {
+      outcome = 'failed',
+      passed = false,
+      quality = 0.0,
+      quality_scale = 'objective_verified',
+      verify_note = not ok_wait and 'timeout' or tostring(err or 'cancelled'),
+      checks_passed = 0,
+      checks_total = #(task.rubric and task.rubric.checks or {}),
+      retries = 1,
+      usage = u_acc,
+      dur_ms = dur_ms,
+    }
+  end
+
+  local ev = M.evaluate_task(task, nil, res.content or '', nil)
+  return {
+    outcome = ev.passed and 'completed' or 'failed',
+    passed = ev.passed,
+    quality = ev.quality,
+    quality_scale = ev.scale,
+    verify_note = ev.note,
+    checks_passed = ev.checks_passed,
+    checks_total = ev.checks_total,
+    retries = 0,
+    usage = u_acc,
+    dur_ms = dur_ms,
+  }
+end
+
 --- Run one policy sequentially across M.STREAM in an isolated temp directory.
 ---@param policy table
----@param opts {mode:'mock'|'live', strong_model:string, cheap_model:string, rates:table}
+---@param opts {mode:'mock'|'live', strong_model:string, cheap_model:string, rates:table, backend:table?, timeout_ms:integer?, stream:table[]?}
 ---@return table policy_result
 local function run_policy(policy, opts)
   local tmp = vim.fn.tempname()
@@ -116,7 +725,7 @@ local function run_policy(policy, opts)
 
   local live_backend = nil
   if opts.mode == 'live' then
-    live_backend = require('coagent.backend.copilotchat').new({ hide_ui = true })
+    live_backend = opts.backend or require('coagent.backend.copilotchat').new({ hide_ui = true })
   end
 
   local function empty_bucket()
@@ -142,9 +751,9 @@ local function run_policy(policy, opts)
     trials = {},
   }
 
+  local stream = opts.stream or M.STREAM
   local session_tokens = 0
-  for idx, task in ipairs(M.STREAM) do
-    local t0 = uv.hrtime()
+  for idx, task in ipairs(stream) do
     -- 1. Model selection according to policy
     local chosen = strong
     local decision
@@ -191,39 +800,38 @@ local function run_policy(policy, opts)
       chosen = decision.model
     end
 
-    -- 2. Execute task (mock deterministic simulation or live CopilotChat)
-    local outcome, q, retries, reqs, in_tok, out_tok, dur_ms
+    -- 2. Execute task (mock deterministic simulation or real verified live execution)
+    local outcome, q, q_scale, verify_note, retries, reqs, dur_ms, u_acc
     local eval_backend
+    local branch_root = ws_dir
     if opts.mode == 'live' then
       eval_backend = live_backend
-      local res, err, done = nil, nil, false
-      async.run(function()
-        res, err = live_backend:ask({
-          model = chosen,
-          system_prompt = 'Answer accurately and concisely.',
-          messages = { { role = 'user', content = task.prompt } },
-          tools = {},
-          headless = true,
-          role = 'routing_eval_live',
-        })
-        done = true
-      end)
-      vim.wait(120000, function()
-        return done
-      end, 20)
-      dur_ms = math.floor((uv.hrtime() - t0) / 1e6)
-      outcome = (not err and res and vim.trim(res.content or '') ~= '') and 'completed' or 'failed'
-      q = outcome == 'completed' and 0.90 or 0.15
-      retries = outcome == 'completed' and 0 or 1
-      reqs = 1
-      in_tok = (res and res.usage and tonumber(res.usage.input_tokens)) or 600
-      out_tok = (res and res.usage and tonumber(res.usage.output_tokens)) or 250
+      local live_res
+      if task.files then
+        local task_ws = string.format('%s/task_%02d_%s_primary', tmp, idx, task.id)
+        local clean_ws = string.format('%s/task_%02d_%s_branch_base', tmp, idx, task.id)
+        seed_git_workspace(task_ws, task.files)
+        seed_git_workspace(clean_ws, task.files)
+        branch_root = clean_ws
+        live_res = run_live_agent_task(task, task_ws, chosen, live_backend, cfg, opts.timeout_ms)
+      else
+        live_res = run_live_text_task(task, chosen, live_backend, opts.timeout_ms)
+      end
+      outcome = live_res.outcome
+      q = live_res.quality
+      q_scale = live_res.quality_scale
+      verify_note = live_res.verify_note
+      retries = live_res.retries or 0
+      u_acc = live_res.usage or Usage.new()
+      reqs = math.max(1, u_acc.requests or 0)
+      dur_ms = live_res.dur_ms or 0
     else
       -- Deterministic mock model dynamics:
       -- strong-model succeeds cleanly on all tasks at high token cost;
       -- cheap-model succeeds cleanly on cheap_ok tasks at ~1/30 credit cost,
       -- and struggles (2 retries + low quality) on complex tasks (cheap_ok = false).
       local is_cheap = (chosen == cheap)
+      local in_tok, out_tok
       if is_cheap and not task.cheap_ok then
         outcome = 'failed'
         retries = 2
@@ -249,6 +857,26 @@ local function run_policy(policy, opts)
         q = 0.95
         dur_ms = 18
       end
+      q_scale = 'execution_heuristic'
+      verify_note = 'mock_simulation'
+      u_acc = {
+        requests = reqs,
+        tokens = in_tok + out_tok,
+        input_tokens = in_tok,
+        output_tokens = out_tok,
+        detailed = reqs,
+        detailed_tokens = in_tok + out_tok,
+        models = {
+          [chosen] = {
+            requests = reqs,
+            tokens = in_tok + out_tok,
+            input_tokens = in_tok,
+            output_tokens = out_tok,
+            detailed = reqs,
+            detailed_tokens = in_tok + out_tok,
+          },
+        },
+      }
       eval_backend = Mock.new(function(req)
         local m = req.model
         if m == cheap and not task.cheap_ok then
@@ -263,24 +891,6 @@ local function run_policy(policy, opts)
       end)
     end
 
-    local u_acc = {
-      requests = reqs,
-      tokens = in_tok + out_tok,
-      input_tokens = in_tok,
-      output_tokens = out_tok,
-      detailed = reqs,
-      detailed_tokens = in_tok + out_tok,
-      models = {
-        [chosen] = {
-          requests = reqs,
-          tokens = in_tok + out_tok,
-          input_tokens = in_tok,
-          output_tokens = out_tok,
-          detailed = reqs,
-          detailed_tokens = in_tok + out_tok,
-        },
-      },
-    }
     local cost = RoutingLedger.build_cost(u_acc, {
       rates = rates,
       duration_ms = dur_ms,
@@ -309,11 +919,11 @@ local function run_policy(policy, opts)
       routing_mode = decision.routing_mode,
       outcome = outcome,
       quality = q,
-      quality_scale = 'execution_heuristic',
+      quality_scale = q_scale,
       cost = cost,
       cost_basis = 'credits',
       prompt_summary = task.prompt,
-      reason = decision.reason,
+      reason = tostring(decision.reason or '') .. (verify_note and (' [' .. verify_note .. ']') or ''),
     })
     sched:on_task_complete()
 
@@ -349,9 +959,13 @@ local function run_policy(policy, opts)
           })
           if res_id then
             local alt_rec
+            local live_verify_fn = opts.mode == 'live' and function(dir, bctrl)
+              local ev = M.evaluate_task(task, dir, last_assistant_text(bctrl), bctrl)
+              return ev.passed, ev.note
+            end or nil
             if run_as_branch then
               local bres = Counterfactual.run_branch({
-                root = ws_dir,
+                root = branch_root,
                 prompt = task.prompt,
                 alt_model = sd.alt_model,
                 config = cfg,
@@ -364,9 +978,16 @@ local function run_policy(policy, opts)
                 ledger = ledger,
                 scheduler = sched,
                 reservation_id = res_id,
+                allowed_commands = task.files and { { 'python3' }, { 'pytest' }, { 'cat' } } or {},
+                verify_fn = live_verify_fn,
+                timeout_ms = opts.timeout_ms,
               })
               alt_rec = bres and bres.record
             else
+              local partial_eval = (opts.mode == 'live' and task.rubric) and function(text)
+                local ev = M.score_rubric(text, task.rubric)
+                return ev.quality, ev.note
+              end or nil
               alt_rec = Counterfactual.run_partial(eval_backend, {
                 boundary = sd.boundary or 'qa',
                 prompt = task.prompt,
@@ -381,6 +1002,8 @@ local function run_policy(policy, opts)
                 scheduler = sched,
                 reservation_id = res_id,
                 candidate_models = candidates,
+                evaluator = partial_eval,
+                timeout_ms = opts.timeout_ms,
               })
             end
             if alt_rec and alt_rec.cost then
@@ -421,6 +1044,8 @@ local function run_policy(policy, opts)
       chosen = chosen,
       outcome = outcome,
       quality = q,
+      quality_scale = q_scale,
+      verify_note = verify_note,
       base_credits = base_credits,
       retry_credits = retry_credits,
       primary_credits = primary_credits,
@@ -435,7 +1060,7 @@ local function run_policy(policy, opts)
 end
 
 --- Run the 5-policy sequential routing comparison.
----@param opts {mode:'mock'|'live'?, strong_model:string?, cheap_model:string?, rates:table?, out_dir:string?}?
+---@param opts {mode:'mock'|'live'?, strong_model:string?, cheap_model:string?, rates:table?, out_dir:string?, backend:table?, timeout_ms:integer?, policies:table[]?, stream:table[]?}?
 ---@return table report
 function M.run(opts)
   opts = opts or {}
@@ -447,13 +1072,27 @@ function M.run(opts)
     [cheap] = DEFAULT_RATES['cheap-model'],
   }
 
+  local policies = opts.policies or M.POLICIES
+  local stream = opts.stream or M.STREAM
+  local warmup_n, eval_n = 0, 0
+  for _, t in ipairs(stream) do
+    if t.split == 'eval' then
+      eval_n = eval_n + 1
+    else
+      warmup_n = warmup_n + 1
+    end
+  end
+
   local results = {}
-  for _, p in ipairs(M.POLICIES) do
+  for _, p in ipairs(policies) do
     table.insert(results, run_policy(p, {
       mode = mode,
       strong_model = strong,
       cheap_model = cheap,
       rates = rates,
+      backend = opts.backend,
+      timeout_ms = opts.timeout_ms,
+      stream = stream,
     }))
   end
 
@@ -480,8 +1119,8 @@ function M.run(opts)
     strong_model = strong,
     cheap_model = cheap,
     generated_at = os.date('!%Y-%m-%dT%H:%M:%SZ'),
-    warmup_tasks = 6,
-    eval_tasks = 4,
+    warmup_tasks = warmup_n,
+    eval_tasks = eval_n,
     policies = results,
   }
 
@@ -511,7 +1150,7 @@ function M.format_markdown(report)
       '- **Mode**: `%s` (%s)',
       tostring(report.mode),
       report.mode == 'live'
-        and 'live CopilotChat models'
+        and 'live CopilotChat models — objectively verified via executable test suites (code tasks) & structured rubrics (QA/research tasks)'
         or 'deterministic mock verification of routing pipeline, budgets, isolation & break-even accounting — NOT real LLM benchmark quality'
     ),
     string.format('- **Models**: strong=`%s`, cheap=`%s`', tostring(report.strong_model), tostring(report.cheap_model)),

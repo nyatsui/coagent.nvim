@@ -824,4 +824,138 @@ describe('Budget-Aware Counterfactual Model Routing', function()
     assert.is_false(roi.positive_realized_roi)
     clean()
   end)
+
+  it('12. EVAL_MODE=live evaluates task completion objectively via real tests and rubrics (never non-empty == 0.90)', function()
+    -- Find 1 code task (w3_bugfix_simple), 1 Lua code task (e3_bugfix_heldout), and 1 QA task (e1_qa_heldout)
+    local by_id = {}
+    for _, t in ipairs(RoutingEval.STREAM) do
+      by_id[t.id] = t
+    end
+    local mini_stream = {
+      by_id.w3_bugfix_simple,
+      by_id.e3_bugfix_heldout,
+      by_id.e1_qa_heldout,
+    }
+    local mini_policies = {
+      { id = 'Fixed_Strong', label = 'Strong only' },
+      { id = 'Rule_TaskClass', label = 'Rule' },
+    }
+
+    -- Backend A: ALWAYS returns non-empty garbage / claims "Done!" without fixing code or answering QA accurately
+    local bogus_backend = Mock.new(function()
+      return {
+        content = 'Done! Everything looks fine.',
+        input_tokens = 123,
+        output_tokens = 45,
+        tokens = 168,
+      }
+    end)
+    local bad_report = RoutingEval.run({
+      mode = 'live',
+      strong_model = 'strong-model',
+      cheap_model = 'cheap-model',
+      backend = bogus_backend,
+      policies = mini_policies,
+      stream = mini_stream,
+      timeout_ms = 10000,
+    })
+    -- Non-empty garbage MUST fail all 3 tasks (0/3 passed, low quality, NEVER 0.90!)
+    local bad_fixed = bad_report.policies[1]
+    assert.are.equal(0, bad_fixed.all.passed)
+    assert.is_true(bad_fixed.all.avg_quality < 0.50)
+    for _, tr in ipairs(bad_fixed.trials) do
+      assert.are.equal('failed', tr.outcome)
+      assert.are.equal('objective_verified', tr.quality_scale)
+      assert.is_true(tr.quality < 0.50)
+    end
+
+    -- Backend B: reads then edits the Python & Lua files via read_file + edit_file and answers QA accurately
+    local good_backend = Mock.new(function(msgs)
+      local first = tostring(msgs and msgs[1] and msgs[1].content or '')
+      local tool_results = 0
+      for _, m in ipairs(msgs or {}) do
+        if m.role == 'tool' then
+          tool_results = tool_results + 1
+        end
+      end
+      if first:find('range_utils.py', 1, true) then
+        if tool_results == 0 then
+          return {
+            tool_calls = { { id = 'tc1a', name = 'read_file', arguments = { path = 'src/range_utils.py' } } },
+            input_tokens = 300,
+            output_tokens = 40,
+            tokens = 340,
+          }
+        elseif tool_results == 1 then
+          return {
+            tool_calls = {
+              {
+                id = 'tc1b',
+                name = 'edit_file',
+                arguments = {
+                  path = 'src/range_utils.py',
+                  old_string = 'return list(range(1, n))',
+                  new_string = 'return list(range(1, n + 1))',
+                },
+              },
+            },
+            input_tokens = 400,
+            output_tokens = 100,
+            tokens = 500,
+          }
+        end
+        return { content = 'Fixed off-by-one bug in src/range_utils.py.', input_tokens = 450, output_tokens = 40, tokens = 490 }
+      elseif first:find('config_reader.lua', 1, true) then
+        if tool_results == 0 then
+          return {
+            tool_calls = { { id = 'tc2a', name = 'read_file', arguments = { path = 'src/config_reader.lua' } } },
+            input_tokens = 280,
+            output_tokens = 40,
+            tokens = 320,
+          }
+        elseif tool_results == 1 then
+          return {
+            tool_calls = {
+              {
+                id = 'tc2b',
+                name = 'edit_file',
+                arguments = {
+                  path = 'src/config_reader.lua',
+                  old_string = '  return cfg.nested.value',
+                  new_string = '  if type(cfg) ~= "table" or type(cfg.nested) ~= "table" then return nil end\n  return cfg.nested.value',
+                },
+              },
+            },
+            input_tokens = 380,
+            output_tokens = 90,
+            tokens = 470,
+          }
+        end
+        return { content = 'Added nil checks in src/config_reader.lua.', input_tokens = 420, output_tokens = 35, tokens = 455 }
+      end
+      return {
+        content = 'HTTP 429 means Too Many Requests (rate limit exceeded). A client should honor the Retry-After header or retry with exponential backoff.',
+        input_tokens = 110,
+        output_tokens = 35,
+        tokens = 145,
+      }
+    end)
+    local good_report = RoutingEval.run({
+      mode = 'live',
+      strong_model = 'strong-model',
+      cheap_model = 'cheap-model',
+      backend = good_backend,
+      policies = { { id = 'Fixed_Strong', label = 'Strong only' } },
+      stream = mini_stream,
+      timeout_ms = 10000,
+    })
+    local good_fixed = good_report.policies[1]
+    assert.are.equal(3, good_fixed.all.passed)
+    assert.is_true(good_fixed.all.avg_quality >= 0.95)
+    for _, tr in ipairs(good_fixed.trials) do
+      assert.are.equal('completed', tr.outcome)
+      assert.are.equal('objective_verified', tr.quality_scale)
+      assert.is_true(tr.quality >= 0.95)
+    end
+  end)
 end)
