@@ -845,4 +845,145 @@ describe('/supervise slash command and /new carry', function()
     assert.is_false(c:roles().supervisor)
     app._reset()
   end)
+
+  it('allocates brief budget dynamically in supervisor messages (prioritizing request, answer, verification, diff over ledger; no double truncation)', function()
+    local target = root .. '/src/sup_target.lua'
+    vim.fn.mkdir(root .. '/src', 'p')
+    local fd = assert(io.open(target, 'wb'))
+    fd:write('return { value = 1 }\n')
+    fd:close()
+
+    local seen_sup_msg
+    local ans_tail = 'SUP_ANSWER_TAIL_OK'
+    local long_ans = '作業完了レポート：\n' .. string.rep('詳細な変更点と確認内容。', 80) .. '\n' .. ans_tail
+    local app = require('coagent')
+    app._reset()
+    local step = 0
+    local backend = Mock.new(function(messages, _, req)
+      if req.role == 'supervisor' then
+        seen_sup_msg = messages[#messages].content
+        return { content = 'DONE: all verified' }
+      end
+      step = step + 1
+      if step == 1 then
+        return { tool_calls = { { id = 'r1', name = 'read_file', arguments = { path = 'src/sup_target.lua' } } } }
+      elseif step == 2 then
+        return { tool_calls = { { id = 'e1', name = 'edit_file', arguments = { path = 'src/sup_target.lua', old_string = 'value = 1', new_string = 'value = 2 -- SUP_DIFF_MARKER' } } } }
+      end
+      return { content = long_ans }
+    end)
+    app.setup({
+      backend = backend,
+      root = root,
+      mode = 'auto',
+      auto = { workspaces = { root }, allow_edit = true, allow_write = true },
+      session = { persist = false },
+      roles = {
+        supervisor = true,
+        supervisor_model = 'opus-5.5',
+        supervisor_opts = { max_brief_bytes = 6500 },
+      },
+      usage = { dir = vim.fn.tempname() },
+      ledger = { dir = vim.fn.tempname() },
+    })
+    local c = app.controller()
+    c.ledger:ensure()
+    c.ledger:update_sections('goals', { Objective = 'HUGE_SUP_LEDGER ' .. string.rep('プロジェクト全体の長い背景説明。', 120) })
+    local done = false
+    c.events:on('done', function()
+      done = true
+    end)
+    assert.is_true(c:submit('SUP_USER_REQ: update value to 2'))
+    h.wait(function()
+      return done
+    end, 15000)
+
+    assert.is_truthy(seen_sup_msg)
+    assert.is_true(#seen_sup_msg <= 6500, 'supervisor brief must fit strictly inside max_brief_bytes')
+    assert.is_true(vim.startswith(seen_sup_msg, '[SUPERVISOR]\n'))
+    assert.is_truthy(seen_sup_msg:find('SUP_USER_REQ', 1, true))
+    assert.is_truthy(seen_sup_msg:find(ans_tail, 1, true), 'supervisor must receive the full answer ahead of huge ledger')
+    assert.is_truthy(seen_sup_msg:find('Verification:', 1, true))
+    assert.is_truthy(seen_sup_msg:find('SUP_DIFF_MARKER', 1, true))
+    app._reset()
+  end)
+
+  it('passes full diff to supervisor when critic ran a partial review (diff omitted), without looping', function()
+    local target = root .. '/src/big_edit.lua'
+    vim.fn.mkdir(root .. '/src', 'p')
+    local orig_lines = {}
+    for i = 1, 90 do
+      table.insert(orig_lines, string.format('local line_%02d = %d', i, i))
+    end
+    local fd = assert(io.open(target, 'wb'))
+    fd:write(table.concat(orig_lines, '\n') .. '\n')
+    fd:close()
+
+    local new_lines = {}
+    for i = 1, 90 do
+      table.insert(new_lines, string.format('local updated_%02d = %d -- BIG_DIFF_ROW_%02d', i, i * 2, i))
+    end
+    local new_content = table.concat(new_lines, '\n') .. '\n'
+
+    local critic_calls, sup_calls = 0, 0
+    local seen_critic_msg, seen_sup_msg
+    local app = require('coagent')
+    app._reset()
+    local step = 0
+    local backend = Mock.new(function(messages, _, req)
+      if req.role == 'critic' then
+        critic_calls = critic_calls + 1
+        seen_critic_msg = messages[#messages].content
+        return { content = 'LGTM' }
+      elseif req.role == 'supervisor' then
+        sup_calls = sup_calls + 1
+        seen_sup_msg = messages[#messages].content
+        return { content = 'DONE: verified full diff' }
+      end
+      step = step + 1
+      if step == 1 then
+        return { tool_calls = { { id = 'r1', name = 'read_file', arguments = { path = 'src/big_edit.lua' } } } }
+      elseif step == 2 then
+        return { tool_calls = { { id = 'w1', name = 'write_file', arguments = { path = 'src/big_edit.lua', content = new_content } } } }
+      end
+      return { content = 'Updated all 90 lines in src/big_edit.lua as requested.' }
+    end)
+    app.setup({
+      backend = backend,
+      root = root,
+      mode = 'auto',
+      auto = { workspaces = { root }, allow_edit = true, allow_write = true },
+      session = { persist = false },
+      roles = {
+        final_check = 'critic',
+        critic_model = 'critic-model',
+        critic = { max_brief_bytes = 2200 }, -- tight budget forces diff omission in critic (partial review!)
+        supervisor = true,
+        supervisor_model = 'sup-model',
+        supervisor_opts = { max_brief_bytes = 24000 },
+      },
+      usage = { dir = vim.fn.tempname() },
+      ledger = { dir = vim.fn.tempname() },
+    })
+    local c = app.controller()
+    local done = false
+    c.events:on('done', function()
+      done = true
+    end)
+    assert.is_true(c:submit('Update src/big_edit.lua values'))
+    h.wait(function()
+      return done
+    end, 15000)
+
+    -- Critic saw an excerpted diff (partial review), so Supervisor MUST NOT skip Current diff!
+    assert.are.equal(1, critic_calls)
+    assert.are.equal(1, sup_calls)
+    assert.is_truthy(seen_critic_msg and seen_critic_msg:find('HARNESS OMITTED', 1, true))
+    assert.is_truthy(seen_sup_msg)
+    assert.is_nil(seen_sup_msg:find('diff already reviewed by final check', 1, true), 'supervisor must not treat a partial diff review as fully reviewed')
+    assert.is_truthy(seen_sup_msg:find('Current diff:', 1, true), 'supervisor must receive Current diff after partial critic review')
+    assert.is_truthy(seen_sup_msg:find('BIG_DIFF_ROW_90', 1, true))
+    assert.is_truthy(seen_sup_msg:find('partial review: diff excerpted', 1, true))
+    app._reset()
+  end)
 end)

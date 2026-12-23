@@ -6,6 +6,7 @@
 --- results are appended to its history as well (prefix never rewritten).
 local async = require('coagent.core.async')
 local util = require('coagent.core.util')
+local ReviewBrief = require('coagent.agent.review_brief')
 
 local M = {}
 
@@ -26,7 +27,7 @@ Answer in exactly one of these forms:
 - "LGTM", optionally followed by one short sentence, when nothing important is wrong.
 - At most 6 short numbered points the agent must address. Be concrete (path:line, names, numbers).
 - "BLOCK: <reason>" only for a serious problem that must not go ahead without the user: data leakage, evaluation on the wrong data, a destructive or irreversible change, results about to be reported wrongly. BLOCK stops the action and pauses the task for the user.
-]]
+]] .. ReviewBrief.HARNESS_OMISSION_GUIDANCE .. '\n'
 
 -- read-only tools the advisor may call to verify a brief
 M.TOOLS = {
@@ -170,7 +171,13 @@ function Advisor:review(gen, kind, brief, opts)
   local model = spec.model or roles.advisor_model
   local role = spec.role or 'advisor'
   local mark = #self.history
-  table.insert(self.history, { role = 'user', content = '[' .. kind .. ']\n' .. util.clip(brief, aopts.max_brief_bytes) })
+  local prefix = '[' .. kind .. ']\n'
+  local brief_cap = tonumber(aopts.max_brief_bytes) or 24000
+  local body_cap = math.max(1, brief_cap - #prefix)
+  -- Briefs constructed via ReviewBrief.compose already fit within `body_cap`;
+  -- only apply a single safety excerpt if a raw caller exceeded the cap (never double-truncate).
+  local content_body = (#brief <= body_cap) and brief or ReviewBrief.excerpt_middle(brief, body_cap)
+  table.insert(self.history, { role = 'user', content = prefix .. content_body })
   local item = { type = 'advisor', kind = kind, who = spec.who, model = model, text = '', streaming = true, title = opts.title }
   if opts.item ~= false then
     ctrl:_add(item)

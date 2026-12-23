@@ -244,7 +244,7 @@ Do NOT nitpick writing style or invent out-of-scope work.
 Answer in one of two forms:
 - "LGTM" followed by one short sentence if claims are well-grounded and methodologically sound.
 - At most 5 concise numbered objections, each naming the exact location/claim, severity (major/minor), and concrete check or correction needed.
-]]
+]] .. require('coagent.agent.review_brief').HARNESS_OMISSION_GUIDANCE .. '\n'
 
 --- Build compact Research Context snippet (Evidence Ledger digest + similar
 --- past experiments) for Prompt Director / Critic / Supervisor briefs.

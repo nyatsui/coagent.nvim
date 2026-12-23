@@ -572,4 +572,162 @@ describe('final check: with other features', function()
     assert.are.equal('CANCELLED', r.done.state)
     assert.are.equal(1, #by_role(r, 'builder'))
   end)
+
+  it('passes full long answers (>12KB) within budget without fixed answer cap, and distinguishes real model cutoff from harness omission', function()
+    -- 1. ~14KB Japanese answer (far larger than old 4KB/8KB/12KB fixed caps, yet fits in 24KB budget)
+    local ja_head = '冒頭サマリー：時系列モデルの評価比較を開始します。'
+    local ja_body = string.rep('日本語の評価結果と考察の詳細な説明です。', 220)
+    local ja_tail = '最終結論：すべての検証が正常に完了しました。'
+    local ja_answer = ja_head .. '\n\n' .. ja_body .. '\n\n' .. ja_tail
+    assert.is_true(#ja_answer > 12000)
+
+    local seen_critic_msg
+    local r = build(root, steps({ { content = ja_answer } }), function(messages)
+      seen_critic_msg = messages[#messages].content
+      return { content = 'LGTM' }
+    end, CRITIC)
+    run(r, '分析結果をまとめてください')
+    assert.is_truthy(seen_critic_msg)
+    assert.is_truthy(seen_critic_msg:find(ja_head, 1, true))
+    assert.is_truthy(seen_critic_msg:find(ja_tail, 1, true), 'critic must receive the full >12KB Japanese answer verbatim when within budget')
+    assert.is_nil(seen_critic_msg:find('HARNESS OMITTED', 1, true))
+
+    -- 2. Genuine abrupt model cutoff (short answer ending at "それ"): NO harness omission marker added!
+    local abrupt = string.rep('分析結果の途中経過を記載します。', 15) .. 'それ'
+    local seen_abrupt_msg
+    local r_cut = build(root, steps({ { content = abrupt } }), function(messages)
+      seen_abrupt_msg = messages[#messages].content
+      return { content = 'LGTM' }
+    end, CRITIC)
+    run(r_cut, '分析結果をまとめてください')
+    assert.is_truthy(seen_abrupt_msg)
+    assert.is_truthy(seen_abrupt_msg:find('それ', 1, true))
+    assert.is_nil(seen_abrupt_msg:find('HARNESS OMITTED', 1, true), 'genuine model truncation must NOT be labeled as harness omission')
+  end)
+
+  it('prioritizes user request, final answer, diff, and verification over long ledger and tool evidence in sent critic messages', function()
+    local target_file = root .. '/src/m.lua'
+    vim.fn.mkdir(root .. '/src', 'p')
+    local fd = assert(io.open(target_file, 'wb'))
+    fd:write('local function f(x)\n  return x + 1\nend\nreturn f\n')
+    fd:close()
+
+    local ans_tail = 'FINAL_EDIT_ANSWER_TAIL_OK'
+    local long_ans = '変更の要約：\n' .. string.rep('修正理由と影響範囲の詳細説明。', 100) .. '\n' .. ans_tail
+    local seen_edit_msg
+    local r = build(root, steps({
+      { tool_calls = { { id = 'r1', name = 'read_file', arguments = { path = 'src/m.lua' } } } },
+      { tool_calls = { { id = 'e1', name = 'edit_file', arguments = { path = 'src/m.lua', old_string = 'return x + 1', new_string = 'return x + 2 -- CRITICAL_DIFF_TOKEN' } } } },
+      { content = long_ans },
+    }), function(messages)
+      seen_edit_msg = messages[#messages].content
+      return { content = 'LGTM' }
+    end, vim.tbl_deep_extend('force', CRITIC, {
+      critic = { max_brief_bytes = 9000 },
+    }))
+    -- Seed a huge project ledger (goals + status) that would overflow max_brief_bytes if not compressed first
+    r.c.ledger:ensure()
+    r.c.ledger:update_sections('goals', { Objective = 'BIG_LEDGER_GOAL ' .. string.rep('背景情報と補助メモ。', 120) })
+    r.c.ledger:update_sections('status', { Current = 'BIG_LEDGER_STATUS ' .. string.rep('進捗履歴の長い記録。', 120) })
+
+    run(r, 'USER_REQ_MARKER: update src/m.lua to add 2')
+    assert.is_truthy(seen_edit_msg)
+    assert.is_true(#seen_edit_msg <= 9000, 'sent critic message must stay strictly within max_brief_bytes (no advisor double-truncation)')
+    assert.is_truthy(seen_edit_msg:find('USER_REQ_MARKER', 1, true))
+    assert.is_truthy(seen_edit_msg:find(ans_tail, 1, true), 'final answer must stay intact ahead of huge ledger')
+    assert.is_truthy(seen_edit_msg:find('Verification:', 1, true), 'verification status must be preserved')
+    assert.is_truthy(seen_edit_msg:find('CRITICAL_DIFF_TOKEN', 1, true), 'code diff must be preserved for code review')
+    -- Ledger (lower priority) was compressed first instead of the final answer
+    assert.is_nil(seen_edit_msg:find('Final message of the agent %(EXCERPTED BY HARNESS', 1, false))
+  end)
+
+  it('compresses long tool evidence before final answer, respects small max_brief_bytes without double truncation, and marks omitted spans unreviewed', function()
+    -- Create a big file so read_file produces large tool Evidence
+    local big_file = root .. '/big_notes.txt'
+    local fd = assert(io.open(big_file, 'wb'))
+    fd:write(string.rep('TOOL_EVIDENCE_NOISE_LINE_0123456789\n', 250))
+    fd:close()
+
+    local ans_tail = 'KEEP_THIS_ANSWER_ENDING'
+    local answer_text = '回答冒頭。\n' .. string.rep('重要な考察と結論の詳細。', 70) .. '\n' .. ans_tail
+
+    -- A. Moderate budget (6000B) with huge Evidence -> Evidence compressed first, full answer kept verbatim!
+    local seen_ev_msg
+    local r1 = build(root, steps({
+      { tool_calls = { { id = 'r1', name = 'read_file', arguments = { path = 'big_notes.txt' } } } },
+      { content = answer_text },
+    }), function(messages)
+      seen_ev_msg = messages[#messages].content
+      return { content = 'LGTM' }
+    end, vim.tbl_deep_extend('force', CRITIC, {
+      critic = { max_brief_bytes = 6000 },
+    }))
+    run(r1, 'REQ_EVIDENCE_TEST: summarize big_notes.txt')
+    assert.is_truthy(seen_ev_msg)
+    assert.is_true(#seen_ev_msg <= 6000)
+    assert.is_truthy(seen_ev_msg:find('REQ_EVIDENCE_TEST', 1, true))
+    assert.is_truthy(seen_ev_msg:find(ans_tail, 1, true), 'final answer must survive verbatim while tool evidence is compressed first')
+    assert.is_nil(seen_ev_msg:find('Answer of the agent %(no files were changed; EXCERPTED', 1, false))
+
+    -- B. Small max_brief_bytes (2600B) with a 15KB answer -> single-pass harness omission (no advisor double-truncation!),
+    -- explicit UNREVIEWED / NOT MODEL TRUNCATION notice, and answer tail preserved!
+    local huge_tail = 'FINAL_END_MARKER_VERIFIED'
+    local huge_answer = 'START_MARKER\n' .. string.rep('詳細なログと数値の解説です。', 400) .. '\n' .. huge_tail
+    local seen_small_msg
+    local r2 = build(root, steps({ { content = huge_answer } }), function(messages)
+      seen_small_msg = messages[#messages].content
+      return { content = 'LGTM' }
+    end, vim.tbl_deep_extend('force', CRITIC, {
+      critic = { max_brief_bytes = 2600 },
+    }))
+    run(r2, 'SMALL_BUDGET_REQ: provide detailed report')
+    assert.is_truthy(seen_small_msg)
+    assert.is_true(#seen_small_msg <= 2600, 'brief must fit within small max_brief_bytes without triggering second advisor clip')
+    assert.is_truthy(seen_small_msg:find('SMALL_BUDGET_REQ', 1, true))
+    assert.is_truthy(seen_small_msg:find(huge_tail, 1, true), 'ending of huge answer must remain visible')
+    assert.is_truthy(seen_small_msg:find('HARNESS OMITTED', 1, true))
+    assert.is_truthy(seen_small_msg:find('UNREVIEWED', 1, true))
+    assert.is_truthy(seen_small_msg:find('NOT MODEL TRUNCATION', 1, true))
+    -- Verify NO double-truncation: the outer `[CRITIC]\n` header is intact and there is only 1 omission block in the answer
+    assert.is_true(vim.startswith(seen_small_msg, '[CRITIC]\n'))
+    local omit_count = 0
+    for _ in seen_small_msg:gmatch('HARNESS OMITTED') do
+      omit_count = omit_count + 1
+    end
+    assert.are.equal(1, omit_count, 'must not double-truncate in Advisor:review')
+  end)
+
+  it('preserves the tail of long user requests (>3KB), enforces tiny max_brief_bytes strictly, and includes harness omission guidance in Research Skeptic prompt', function()
+    -- 1. Long user request (>5KB, previously cut off at 3000B inside _task_brief!)
+    local req_tail = 'END_OF_LONG_USER_REQUIREMENT_MUST_SURVIVE'
+    local long_req = '仕様の前提条件：\n' .. string.rep('詳細な背景制約と入力条件の説明文です。', 120) .. '\n' .. req_tail
+    assert.is_true(#long_req > 5000)
+
+    local seen_req_msg
+    local r = build(root, steps({ { content = LONG } }), function(messages)
+      seen_req_msg = messages[#messages].content
+      return { content = 'LGTM' }
+    end, CRITIC)
+    run(r, long_req)
+    assert.is_truthy(seen_req_msg)
+    assert.is_truthy(seen_req_msg:find(req_tail, 1, true), 'critic must receive the tail of a >3KB user request')
+
+    -- 2. Strict enforcement under very small max_brief_bytes (600B and 250B)
+    for _, tiny_cap in ipairs({ 600, 250 }) do
+      local seen_tiny
+      local r_tiny = build(root, steps({ { content = string.rep('長い回答テキスト。', 150) .. 'TAIL_END' } }), function(messages)
+        seen_tiny = messages[#messages].content
+        return { content = 'LGTM' }
+      end, vim.tbl_deep_extend('force', CRITIC, {
+        critic = { max_brief_bytes = tiny_cap },
+      }))
+      run(r_tiny, 'TINY_CAP_TEST: ' .. string.rep('要求詳細。', 80))
+      assert.is_truthy(seen_tiny)
+      assert.is_true(#seen_tiny <= tiny_cap, string.format('sent critic message (%dB) exceeded tiny max_brief_bytes (%dB)', #seen_tiny, tiny_cap))
+    end
+
+    -- 3. Research Skeptic prompt includes the shared harness omission guidance
+    local Research = require('coagent.agent.research')
+    assert.is_truthy(Research.SKEPTIC_PROMPT:find('HARNESS OMITTED', 1, true))
+  end)
 end)

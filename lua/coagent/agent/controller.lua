@@ -3327,7 +3327,10 @@ end
 
 --- The task's request (the prompts of this task) and what the builder said
 --- since it began.
-function Controller:_task_brief()
+---@param opts {full_request:boolean?}? when `full_request = true`, return the untruncated request so ReviewBrief can budget it dynamically
+function Controller:_task_brief(opts)
+  opts = opts or {}
+  local full_req = opts.full_request == true
   local Ledger = require('coagent.agent.ledger')
   local msgs = self.session.messages
   local from = self.task and self.task.brief_from
@@ -3347,7 +3350,9 @@ function Controller:_task_brief()
         table.insert(said, text)
       end
     end
-    return util.clip(table.concat(asks, '\n---\n'), 3000), util.clip(table.concat(said, '\n---\n'), 4000)
+    local req_joined = table.concat(asks, '\n---\n')
+    local req_out = full_req and req_joined or util.clip(req_joined, 3000)
+    return req_out, util.clip(table.concat(said, '\n---\n'), 4000)
   end
   local function prompt(m)
     return m.role == 'user' and not Controller.generated_note(m)
@@ -3383,7 +3388,13 @@ function Controller:_task_brief()
       table.insert(said, vim.trim(m.content))
     end
   end
-  local request = #asks > 1 and util.truncate_middle(table.concat(asks, '\n---\n'), 3000) or util.clip(asks[1] or '', 3000)
+  local joined_asks = table.concat(asks, '\n---\n')
+  local request
+  if full_req then
+    request = joined_asks
+  else
+    request = #asks > 1 and util.truncate_middle(joined_asks, 3000) or util.clip(asks[1] or '', 3000)
+  end
   -- earlier prompts of the session: a follow-up ("resume", "続けて")
   -- continues the task they set
   local earlier = {}
@@ -3761,31 +3772,47 @@ function Controller:_review_final(gen, answer)
     return nil -- roles.final_check takes the place of this review
   end
   local verdict, text, reason, kind
+  local ReviewBrief = require('coagent.agent.review_brief')
+  local aopts = self:roles().advisor_opts or {}
+  local max_brief = tonumber(aopts.max_brief_bytes) or 24000
+  local raw_answer = vim.trim(answer or '')
   if t.edit_seq then
     kind = 'BEFORE_DONE'
     if not self:_checkpoint_on(kind) then
       return nil
     end
-    local task, plan = self:_task_brief()
+    local task, plan = self:_task_brief({ full_request = true })
     local v = self:_verification()
-    verdict, text, reason = self:_supervise(gen, kind, table.concat({
-      'Task:\n' .. task,
-      'Agent notes:\n' .. plan,
-      'Verification: ' .. v.status .. (v.command and (' (' .. v.command .. ' -> ' .. tostring(v.summary) .. ')') or ''),
-      'Full diff:\n' .. util.truncate_middle(self:_changes_diff(), 10000),
-    }, '\n\n'))
+    local diff = self:_changes_diff()
+    local diff_floor = math.min(#diff, math.max(1200, math.floor(max_brief * 0.30)))
+    local b = ReviewBrief.compose({
+      { key = 'task', header = 'Task:', body = task, priority = 1, min_bytes = 400 },
+      { key = 'notes', header = 'Agent notes:', body = plan, priority = 3, min_bytes = 0 },
+      { key = 'answer', header = 'Final message of the agent:', body = raw_answer, priority = 1, min_bytes = 600, is_answer = true },
+      {
+        key = 'verification',
+        header = 'Verification: ',
+        body = v.status .. (v.command and (' (' .. v.command .. ' -> ' .. tostring(v.summary) .. ')') or ''),
+        inline = true,
+        priority = 1,
+        min_bytes = 200,
+      },
+      { key = 'diff', header = 'Full diff:', body = diff, priority = 2, min_bytes = diff_floor, keep_empty = true },
+    }, max_brief, { reserve_overhead = 32 })
+    verdict, text, reason = self:_supervise(gen, kind, b)
   else
     kind = 'ANSWER'
-    local min = tonumber(self:roles().advisor_opts.answer_min_chars) or 400
-    if not self:_checkpoint_on(kind) or #vim.trim(answer or '') < min then
+    local min = tonumber(aopts.answer_min_chars) or 400
+    if not self:_checkpoint_on(kind) or #raw_answer < min then
       return nil
     end
-    local task = self:_task_brief()
-    verdict, text, reason = self:_supervise(gen, kind, table.concat({
-      'Task:\n' .. task,
-      'Answer of the agent (no files were changed):\n' .. util.clip(vim.trim(answer), 6000),
-      'Evidence (tool calls of this task with short results):\n' .. self:_evidence(6000),
-    }, '\n\n'))
+    local task = self:_task_brief({ full_request = true })
+    local b = ReviewBrief.compose({
+      { key = 'task', header = 'Task:', body = task, priority = 1, min_bytes = 400 },
+      { key = 'answer', header = 'Answer of the agent (no files were changed):', body = raw_answer, priority = 1, min_bytes = 800, is_answer = true },
+      { key = 'evidence', header = 'Evidence (tool calls of this task with short results):', body = self:_evidence(math.max(6000, max_brief)), priority = 4, min_bytes = 0, keep_empty = true },
+    }, max_brief, { reserve_overhead = 32 })
+    verdict, text, reason = self:_supervise(gen, kind, b)
   end
   if self.gen ~= gen then
     return nil, true

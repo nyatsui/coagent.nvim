@@ -21,6 +21,7 @@
 ---      NEVER overrides token/credit spending budgets or manual `/stop`.
 local Advisor = require('coagent.agent.advisor')
 local FinalCheck = require('coagent.agent.final_check')
+local ReviewBrief = require('coagent.agent.review_brief')
 local async = require('coagent.core.async')
 local util = require('coagent.core.util')
 
@@ -51,7 +52,7 @@ Answer with the FIRST line in EXACTLY one of these forms:
 - DONE: <one short sentence>
 - NEED_USER: <concise reason or question for the user>
 - CONTINUE: <concrete next instruction for the agent>
-]]
+]] .. ReviewBrief.HARNESS_OMISSION_GUIDANCE .. ' Do NOT issue CONTINUE solely because a prior review or brief was partial/excerpted by the harness.\n'
 
 M.STEP_LIMIT = 'Tool call limit reached. Answer now (DONE:, NEED_USER:, or CONTINUE:) without calling tools.'
 
@@ -264,78 +265,134 @@ end
 local function build_brief(ctrl, answer, opts, round, max_rounds)
   local Judge = require('coagent.agent.judge')
   local t = ctrl.task
-  local parts = {}
+  local max_bytes = tonumber(opts.max_brief_bytes) or 24000
+  local sections = {}
   if round == 1 then
-    table.insert(parts, string.format('Supervisor checkpoint (round %d of at most %d).', round, max_rounds))
-    local overall_req = util.clip(Judge.user_request(ctrl, 4000), 4000)
-    table.insert(parts, 'Overall session request:\n' .. overall_req)
+    table.insert(sections, {
+      key = 'checkpoint',
+      header = '',
+      body = string.format('Supervisor checkpoint (round %d of at most %d).', round, max_rounds),
+      inline = true,
+      priority = 1,
+      min_bytes = 80,
+    })
+    local overall_req = Judge.user_request(ctrl, math.max(12000, max_bytes))
+    table.insert(sections, { key = 'request', header = 'Overall session request:', body = overall_req, priority = 1, min_bytes = 400 })
     if t.director_spec then
       local TaskSpec = require('coagent.agent.task_spec')
       local spec_text = TaskSpec.format_for_supervisor(t.director_spec, 2400)
       if spec_text then
-        table.insert(parts, 'Prompt Director Task Spec (auxiliary reference; original user request above takes precedence):\n' .. spec_text)
+        table.insert(sections, {
+          key = 'director_spec',
+          header = 'Prompt Director Task Spec (auxiliary reference; original user request above takes precedence):',
+          body = spec_text,
+          priority = 3,
+          min_bytes = 0,
+        })
       end
     end
-    local goal_ctx = FinalCheck.ledger_goal_context(ctrl, 4000, overall_req)
+    local goal_ctx = FinalCheck.ledger_goal_context(ctrl, 6000, overall_req)
     if goal_ctx then
-      table.insert(parts, 'Project goals & status (ledger):\n' .. goal_ctx)
+      table.insert(sections, { key = 'ledger', header = 'Project goals & status (ledger):', body = goal_ctx, priority = 4, min_bytes = 0 })
     end
   else
-    table.insert(parts, string.format('Supervisor checkpoint (round %d of at most %d). Overall request and project ledger from round 1 still apply.', round, max_rounds))
+    table.insert(sections, {
+      key = 'checkpoint',
+      header = '',
+      body = string.format('Supervisor checkpoint (round %d of at most %d). Overall request and project ledger from round 1 still apply.', round, max_rounds),
+      inline = true,
+      priority = 1,
+      min_bytes = 120,
+    })
   end
 
   local from_item = round == 1 and t.item_start or (t.supervisor_last_item or t.item_start)
   local digest = ctrl:_progress_digest(from_item)
   if digest and digest ~= '' then
-    local label = round == 1 and 'Actions taken in this task:\n' or 'New actions since the last supervisor check:\n'
-    table.insert(parts, label .. util.clip(digest, round == 1 and 5000 or 3000))
+    local label = round == 1 and 'Actions taken in this task:' or 'New actions since the last supervisor check:'
+    table.insert(sections, { key = 'actions', header = label, body = digest, priority = 3, min_bytes = 0 })
   end
 
   if t.final_check_result then
-    table.insert(parts, 'Final check: ' .. tostring(t.final_check_result))
+    table.insert(sections, {
+      key = 'final_check',
+      header = 'Final check: ',
+      body = tostring(t.final_check_result),
+      inline = true,
+      priority = 1,
+      min_bytes = 120,
+    })
   end
 
   local v = ctrl:_verification()
   if t.edit_seq then
-    table.insert(parts, 'Verification: ' .. v.status .. (v.command and (' (' .. v.command .. ' -> ' .. tostring(v.summary) .. ')') or ''))
+    table.insert(sections, {
+      key = 'verification',
+      header = 'Verification: ',
+      body = v.status .. (v.command and (' (' .. v.command .. ' -> ' .. tostring(v.summary) .. ')') or ''),
+      inline = true,
+      priority = 1,
+      min_bytes = 200,
+    })
   end
 
-  table.insert(parts, 'Latest message from the agent:\n' .. util.clip(vim.trim(answer or ''), 4000))
+  local raw_answer = vim.trim(answer or '')
+  table.insert(sections, {
+    key = 'answer',
+    header = 'Latest message from the agent:',
+    body = raw_answer,
+    priority = 1,
+    min_bytes = 600,
+    is_answer = true,
+    keep_empty = true,
+  })
 
   if t.edit_seq then
     local already_reviewed = t.final_check_ran and t.final_check_reviewed_edit_seq ~= nil and t.final_check_reviewed_edit_seq == t.edit_seq
     if already_reviewed then
       local summary = changed_files_summary(ctrl)
       if summary ~= '' then
-        table.insert(parts, 'Changed files (diff already reviewed by final check):\n' .. util.clip(summary, 2000))
+        table.insert(sections, {
+          key = 'changed_files',
+          header = 'Changed files (diff already reviewed by final check):',
+          body = summary,
+          priority = 3,
+          min_bytes = 0,
+        })
       end
     elseif round > 1 then
       local has_new_edits = t.edit_seq ~= (t.supervisor_last_edits or 0)
       local delta = has_new_edits and changes_diff_since(ctrl, t.supervisor_last_snap) or ''
       if delta ~= '' then
-        local max_bytes = tonumber(opts.max_brief_bytes) or 24000
-        local room = max_bytes - #table.concat(parts, '\n\n') - 200
-        if room > 1000 then
-          table.insert(parts, 'New diff since the last supervisor check:\n' .. util.truncate_middle(delta, room))
-        end
+        local diff_floor = math.min(#delta, math.max(1200, math.floor(max_bytes * 0.28)))
+        table.insert(sections, {
+          key = 'diff',
+          header = 'New diff since the last supervisor check:',
+          body = delta,
+          priority = 2,
+          min_bytes = diff_floor,
+        })
       else
         local summary = changed_files_summary(ctrl)
         if summary ~= '' then
-          table.insert(parts, 'Changed files so far:\n' .. util.clip(summary, 2000))
+          table.insert(sections, { key = 'changed_files', header = 'Changed files so far:', body = summary, priority = 3, min_bytes = 0 })
         end
       end
     else
-      local max_bytes = tonumber(opts.max_brief_bytes) or 24000
-      local room = max_bytes - #table.concat(parts, '\n\n') - 200
-      if room > 1000 then
-        local diff = changes_diff(ctrl)
-        if diff ~= '' then
-          table.insert(parts, 'Current diff:\n' .. util.truncate_middle(diff, room))
-        end
+      local diff = changes_diff(ctrl)
+      if diff ~= '' then
+        local diff_floor = math.min(#diff, math.max(1200, math.floor(max_bytes * 0.28)))
+        table.insert(sections, {
+          key = 'diff',
+          header = 'Current diff:',
+          body = diff,
+          priority = 2,
+          min_bytes = diff_floor,
+        })
       end
     end
   end
-  return util.redact(table.concat(parts, '\n\n'))
+  return (ReviewBrief.compose(sections, max_bytes, { reserve_overhead = 32 }))
 end
 
 local function update_summary(t, model, verdict_label)

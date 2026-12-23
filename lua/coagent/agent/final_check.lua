@@ -19,6 +19,7 @@
 --- ask. Which models take part comes from the user's config or session only,
 --- never from repository files.
 local Advisor = require('coagent.agent.advisor')
+local ReviewBrief = require('coagent.agent.review_brief')
 local util = require('coagent.core.util')
 
 local M = {}
@@ -36,7 +37,7 @@ Do not escalate for style, naming, or improvements the task did not ask for: tak
 Answer in exactly one of these forms:
 - "LGTM", optionally followed by one short sentence.
 - "ESCALATE: <what is wrong>", at most 4 short points. Be concrete (path:line, names, numbers).
-]]
+]] .. ReviewBrief.HARNESS_OMISSION_GUIDANCE .. '\n'
 
 M.CRITIC_PROMPT = [[
 You are an independent critic. Another model wrote the draft below (a change to the repository or an answer) and will revise it once after your review. You did not write it and you change nothing.
@@ -50,7 +51,7 @@ Style, naming and improvements the task did not ask for are not points.
 Answer in exactly one of these forms:
 - "LGTM", optionally followed by one short sentence, when nothing important is wrong and the objective is satisfied.
 - At most 6 short numbered points the author must address. Be concrete (path:line, names, numbers, or the missing step toward the overall goal), and say how each problem shows up.
-]]
+]] .. ReviewBrief.HARNESS_OMISSION_GUIDANCE .. '\n'
 
 M.CRITIC_STEP_LIMIT = 'Tool call limit reached. Answer now (LGTM or numbered points) without calling tools.'
 
@@ -353,35 +354,79 @@ function M.ledger_goal_context(ctrl, max_bytes, query)
 end
 
 --- What the gate and the critic see: never the builder's history.
+--- Uses shared priority-budget allocation (user request & final answer first,
+--- diff & verification protected when files changed, ledger & tool evidence
+--- compressed first) so `Advisor:review` never double-truncates.
 ---@param ctrl Coagent.Controller
 ---@param answer string?
 ---@param opts table with max_brief_bytes
 ---@return string
 local function brief(ctrl, answer, opts)
-  local task, notes = ctrl:_task_brief()
-  local parts = { 'Task:\n' .. task }
+  local max_brief = tonumber(opts.max_brief_bytes) or 24000
+  local task, notes = ctrl:_task_brief({ full_request = true })
+  local sections = {
+    { key = 'task', header = 'Task:', body = task, priority = 1, min_bytes = 400 },
+  }
   local Judge = require('coagent.agent.judge')
-  local overall = Judge.user_request(ctrl, 3000)
+  local overall = Judge.user_request(ctrl, math.max(8000, max_brief))
   if overall and overall ~= '' and overall:find('Earlier messages of the developer', 1, true) then
-    table.insert(parts, 'Overall session request:\n' .. overall)
+    table.insert(sections, { key = 'overall_request', header = 'Overall session request:', body = overall, priority = 1, min_bytes = 300 })
   end
-  local goal_ctx = M.ledger_goal_context(ctrl, 4000, task .. '\n' .. (notes or ''))
+  local goal_ctx = M.ledger_goal_context(ctrl, 6000, task .. '\n' .. (notes or ''))
   if goal_ctx then
-    table.insert(parts, 'Project goals & status (ledger):\n' .. goal_ctx)
+    table.insert(sections, { key = 'ledger', header = 'Project goals & status (ledger):', body = goal_ctx, priority = 4, min_bytes = 0 })
   end
-  local final = util.clip(vim.trim(answer or ''), 4000)
+  local raw_answer = vim.trim(answer or '')
   if ctrl.task.edit_seq then
     local v = ctrl:_verification()
-    table.insert(parts, 'Agent notes:\n' .. notes)
-    table.insert(parts, 'Final message of the agent:\n' .. final)
-    table.insert(parts, 'Verification: ' .. v.status .. (v.command and (' (' .. v.command .. ' -> ' .. tostring(v.summary) .. ')') or ''))
-    local room = (tonumber(opts.max_brief_bytes) or 24000) - #table.concat(parts, '\n\n') - 100
-    table.insert(parts, 'Full diff:\n' .. util.truncate_middle(changes_diff(ctrl), math.max(2000, room)))
+    local diff = changes_diff(ctrl)
+    local diff_floor = math.min(#diff, math.max(1200, math.floor(max_brief * 0.30)))
+    table.insert(sections, { key = 'notes', header = 'Agent notes:', body = notes, priority = 3, min_bytes = 0 })
+    table.insert(sections, {
+      key = 'answer',
+      header = 'Final message of the agent:',
+      body = raw_answer,
+      priority = 1,
+      min_bytes = 600,
+      is_answer = true,
+      keep_empty = true,
+    })
+    table.insert(sections, {
+      key = 'verification',
+      header = 'Verification: ',
+      body = v.status .. (v.command and (' (' .. v.command .. ' -> ' .. tostring(v.summary) .. ')') or ''),
+      inline = true,
+      priority = 1,
+      min_bytes = 200,
+    })
+    table.insert(sections, {
+      key = 'diff',
+      header = 'Full diff:',
+      body = diff,
+      priority = 2,
+      min_bytes = diff_floor,
+      keep_empty = true,
+    })
   else
-    table.insert(parts, 'Answer of the agent (no files were changed):\n' .. final)
-    table.insert(parts, 'Evidence (tool calls of this task with short results):\n' .. ctrl:_evidence(6000))
+    table.insert(sections, {
+      key = 'answer',
+      header = 'Answer of the agent (no files were changed):',
+      body = raw_answer,
+      priority = 1,
+      min_bytes = 800,
+      is_answer = true,
+      keep_empty = true,
+    })
+    table.insert(sections, {
+      key = 'evidence',
+      header = 'Evidence (tool calls of this task with short results):',
+      body = ctrl:_evidence(math.max(6000, max_brief)),
+      priority = 4,
+      min_bytes = 0,
+      keep_empty = true,
+    })
   end
-  return util.redact(table.concat(parts, '\n\n'))
+  return ReviewBrief.compose(sections, max_brief, { reserve_overhead = 32 })
 end
 
 --- A final check without its model says so once per session (the task still finishes).
@@ -419,7 +464,8 @@ local function gate(ctrl, gen, answer, roles)
     who = 'Quality gate', role = 'gate', model = roles.gate_model, prompt = gate_prompt,
     opts = vim.tbl_extend('force', opts, { tools = 'none' }),
   })
-  local text, item = reviewer:review(gen, 'GATE', brief(ctrl, answer, opts))
+  local btext, bmeta = brief(ctrl, answer, opts)
+  local text, item = reviewer:review(gen, 'GATE', btext)
   if ctrl.gen ~= gen then
     return nil, true
   end
@@ -429,8 +475,17 @@ local function gate(ctrl, gen, answer, roles)
   end
   local verdict, reason = M.parse_gate(text)
   if verdict == 'accept' then
-    t.final_check_result = 'gate: accepted by ' .. roles.gate_model
-    t.final_check_reviewed_edit_seq = t.edit_seq
+    local diff_omitted = bmeta and bmeta.truncated_keys and vim.tbl_contains(bmeta.truncated_keys, 'diff') or false
+    local is_partial = bmeta and bmeta.truncated == true or false
+    t.final_check_partial = is_partial
+    t.final_check_omitted_keys = is_partial and vim.deepcopy(bmeta.truncated_keys) or nil
+    if diff_omitted then
+      t.final_check_result = 'gate: accepted (partial review: diff excerpted) by ' .. roles.gate_model
+      t.final_check_reviewed_edit_seq = nil
+    else
+      t.final_check_result = 'gate: accepted by ' .. roles.gate_model .. (is_partial and ' (partial brief)' or '')
+      t.final_check_reviewed_edit_seq = t.edit_seq
+    end
     return nil
   elseif verdict == nil then
     t.final_check_result = 'gate: unclear answer, the draft stands'
@@ -484,7 +539,7 @@ local function critic(ctrl, gen, answer, roles)
   if rcfg.enabled and rcfg.scientific_review ~= false then
     critic_prompt = critic_prompt .. Research.SCIENTIFIC_REVIEW_RUBRIC
   end
-  local btext = brief(ctrl, answer, opts)
+  local btext, bmeta = brief(ctrl, answer, opts)
   local reviewer = Advisor.new(ctrl, {
     who = 'Critic', role = 'critic', model = model, prompt = critic_prompt, step_limit = M.CRITIC_STEP_LIMIT, opts = opts,
   })
@@ -509,8 +564,17 @@ local function critic(ctrl, gen, answer, roles)
   local primary_ok = (not text) or Advisor.is_lgtm(text)
   local skeptic_ok = (not skeptic_text) or Advisor.is_lgtm(skeptic_text)
   if primary_ok and skeptic_ok then
-    t.final_check_result = 'critic: no issues found by ' .. model .. (skeptic_text and ' (2 perspectives)' or '')
-    t.final_check_reviewed_edit_seq = t.edit_seq
+    local diff_omitted = bmeta and bmeta.truncated_keys and vim.tbl_contains(bmeta.truncated_keys, 'diff') or false
+    local is_partial = bmeta and bmeta.truncated == true or false
+    t.final_check_partial = is_partial
+    t.final_check_omitted_keys = is_partial and vim.deepcopy(bmeta.truncated_keys) or nil
+    if diff_omitted then
+      t.final_check_result = 'critic: no issues found (partial review: diff excerpted) by ' .. model .. (skeptic_text and ' (2 perspectives)' or '')
+      t.final_check_reviewed_edit_seq = nil
+    else
+      t.final_check_result = 'critic: no issues found by ' .. model .. (skeptic_text and ' (2 perspectives)' or '') .. (is_partial and ' (partial brief)' or '')
+      t.final_check_reviewed_edit_seq = t.edit_seq
+    end
     return nil
   end
   local combined = {}
