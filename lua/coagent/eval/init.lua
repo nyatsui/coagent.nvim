@@ -474,4 +474,11 @@ function M.run_routing_comparison(opts)
   return require('coagent.eval.routing').run(opts)
 end
 
+--- Run 6-policy x 7-category Counterfactual Execution Routing evaluation.
+---@param opts table?
+---@return table report
+function M.run_execution_routing_comparison(opts)
+  return require('coagent.eval.execution_routing').run(opts)
+end
+
 return M

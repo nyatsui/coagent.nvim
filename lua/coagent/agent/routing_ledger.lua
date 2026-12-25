@@ -182,9 +182,11 @@ function M.classify_task(prompt, opts)
 end
 
 --- Build a non-conflated cost vector from UsageAcc + runtime metrics.
---- Never fabricates unavailable credits or multipliers.
+--- Never fabricates unavailable credits or multipliers, never applies a single
+--- model's multiplier across heterogeneous multi-model runs, and never treats
+--- requests with missing usage telemetry as free.
 ---@param usage_acc table?
----@param opts {rates:table?, multiplier:number?, duration_ms:integer?, retries:integer?, supervisor_requests:integer?, eval_requests:integer?, eval_tokens_billed_eq:number?, eval_credits:number?, eval_multiplier_units:number?, cache_invalidations:integer?, user_interventions:integer?, budget_counts:string?}?
+---@param opts {rates:table?, multiplier:number?, model_multipliers:table<string,number>?, duration_ms:integer?, retries:integer?, supervisor_requests:integer?, eval_requests:integer?, eval_tokens_billed_eq:number?, eval_credits:number?, eval_multiplier_units:number?, cache_invalidations:integer?, user_interventions:integer?, budget_counts:string?}?
 ---@return table
 function M.build_cost(usage_acc, opts)
   opts = opts or {}
@@ -192,23 +194,129 @@ function M.build_cost(usage_acc, opts)
   local requests = tonumber(usage_acc.requests) or 0
   local tokens_total = tonumber(usage_acc.tokens) or 0
   local tokens_billed_eq = Usage.budget_tokens(usage_acc, opts.budget_counts or 'billed_equivalent')
+  local missing_usage = tonumber(usage_acc.missing_usage_requests) or 0
 
-  local credits, unpriced, rough = nil, 0, false
-  if opts.rates and next(opts.rates) ~= nil then
-    local c, u, r = Usage.estimate(usage_acc, opts.rates)
-    -- Only report credits as complete if no unpriced tokens exist
-    if c ~= nil and (u or 0) == 0 then
-      credits = c
-      rough = r == true
-    elseif c ~= nil then
-      credits = c
-      unpriced = u or 0
-      rough = true
+  local Pricing = require('coagent.agent.pricing')
+  local use_catalog = opts.use_pricing_catalog ~= false
+  local pest = Pricing.estimate_usage(usage_acc, opts.rates, { use_catalog = use_catalog })
+  local credits, unpriced, rough = pest.credits, pest.unpriced_tokens or 0, pest.rough == true
+  if credits ~= nil and unpriced > 0 then
+    rough = true
+  end
+
+  -- Per-model monetary & token breakdown (unified from Pricing engine so
+  -- sum(by_model.credits) == sum(by_role.credits) == cost.credits!)
+  local by_model = {}
+  local model_count = 0
+  local per_model_mult_sum = 0
+  local all_models_have_mult = true
+  local mmults = type(opts.model_multipliers) == 'table' and opts.model_multipliers or nil
+  for name, m in pairs(usage_acc.models or {}) do
+    model_count = model_count + 1
+    local m_cr = pest.by_model_credits and pest.by_model_credits[name] or nil
+    local c_tok = m.cached_tokens or 0
+    local w_tok = m.cache_write_tokens or 0
+    local uncached = m.input_tokens and math.max(0, m.input_tokens - c_tok - w_tok) or nil
+    by_model[name] = {
+      requests = m.requests or 0,
+      tokens = m.tokens or 0,
+      input_tokens = m.input_tokens,
+      uncached_input_tokens = uncached,
+      cached_tokens = m.cached_tokens,
+      cache_write_tokens = m.cache_write_tokens,
+      output_tokens = m.output_tokens,
+      reasoning_tokens = m.reasoning_tokens,
+      resolved = m.resolved,
+      efforts = m.efforts and vim.deepcopy(m.efforts) or nil,
+      credits = m_cr,
+      credits_rough = (m_cr ~= nil and rough) or nil,
+      missing_usage_requests = usage_acc.missing_usage_models and usage_acc.missing_usage_models[name] or m.missing_usage_requests,
+    }
+    if mmults and tonumber(mmults[name]) then
+      per_model_mult_sum = per_model_mult_sum + (m.requests or 0) * tonumber(mmults[name])
+    else
+      all_models_have_mult = false
     end
   end
 
+  local by_role = {}
+  local role_src = (type(usage_acc.execution_roles) == 'table' and next(usage_acc.execution_roles) ~= nil) and usage_acc.execution_roles or (usage_acc.roles or {})
+  for rname, rs in pairs(role_src) do
+    by_role[rname] = {
+      requests = rs.requests or 0,
+      tokens = rs.tokens or 0,
+      credits = pest.by_role_credits and pest.by_role_credits[rname] or nil,
+    }
+  end
+  -- Ensure any role credited in tier_buckets (e.g. mixed execution_roles) is reflected
+  for rname, rcr in pairs(pest.by_role_credits or {}) do
+    if not by_role[rname] then
+      by_role[rname] = { requests = 0, tokens = 0, credits = rcr }
+    elseif by_role[rname].credits == nil then
+      by_role[rname].credits = rcr
+    end
+  end
+
+  -- Persist lossless tier_buckets (bounded by #models x #roles x 2 tiers) so
+  -- saved-ledger re-evaluation NEVER undercounts long tasks (>64 or >256 reqs).
+  local saved_buckets = nil
+  if type(usage_acc.tier_buckets) == 'table' and next(usage_acc.tier_buckets) ~= nil then
+    saved_buckets = {}
+    local bkeys = vim.tbl_keys(usage_acc.tier_buckets)
+    table.sort(bkeys)
+    for _, bk in ipairs(bkeys) do
+      local b = usage_acc.tier_buckets[bk]
+      if type(b) == 'table' and (tonumber(b.requests) or 0) > 0 then
+        table.insert(saved_buckets, vim.deepcopy(b))
+      end
+    end
+    if #saved_buckets == 0 then
+      saved_buckets = nil
+    end
+  end
+
+  -- Compact per-request detail sample (up to 64); explicitly flag truncation
+  -- whenever any request was omitted so re-evaluation NEVER treats a truncated
+  -- sample as a complete history!
+  local compact_reqs = nil
+  local reqs_truncated = usage_acc.request_records_truncated == true
+  if type(usage_acc.request_records) == 'table' and #usage_acc.request_records > 0 then
+    compact_reqs = {}
+    local cap = math.min(#usage_acc.request_records, 64)
+    if #usage_acc.request_records > 64 then
+      reqs_truncated = true
+    end
+    for i = 1, cap do
+      table.insert(compact_reqs, vim.deepcopy(usage_acc.request_records[i]))
+    end
+  elseif requests > missing_usage then
+    reqs_truncated = true
+  end
+
+  -- Never apply a single scalar multiplier across heterogeneous multi-model runs!
   local mult = tonumber(opts.multiplier)
-  local mult_units = mult ~= nil and (requests * mult) or nil
+  local mult_units = nil
+  if model_count > 1 then
+    if mmults and all_models_have_mult then
+      mult_units = per_model_mult_sum
+    end
+    mult = nil
+  elseif mult ~= nil then
+    mult_units = requests * mult
+  elseif model_count == 1 and mmults and all_models_have_mult then
+    mult_units = per_model_mult_sum
+  end
+
+  local cost_status = pest.cost_status or 'unavailable'
+  local cost_incomplete = (
+    missing_usage > 0
+    or (pest.unknown_model_requests or 0) > 0
+    or (pest.partial_breakdown_requests or 0) > 0
+    or pest.buckets_incomplete == true
+    or (cost_status == 'monetary_partial' and not pest.exact_tiers)
+    or cost_status == 'incomplete'
+    or cost_status == 'unavailable'
+  ) or nil
 
   return {
     requests = requests,
@@ -216,7 +324,28 @@ function M.build_cost(usage_acc, opts)
     tokens_billed_eq = tokens_billed_eq,
     input_tokens = tonumber(usage_acc.input_tokens),
     cached_tokens = tonumber(usage_acc.cached_tokens),
+    cache_write_tokens = tonumber(usage_acc.cache_write_tokens),
     output_tokens = tonumber(usage_acc.output_tokens),
+    reasoning_tokens = tonumber(usage_acc.reasoning_tokens),
+    missing_usage_requests = missing_usage > 0 and missing_usage or nil,
+    unknown_model_requests = (pest.unknown_model_requests or 0) > 0 and pest.unknown_model_requests or nil,
+    partial_breakdown_requests = (pest.partial_breakdown_requests or 0) > 0 and pest.partial_breakdown_requests or nil,
+    buckets_incomplete = pest.buckets_incomplete == true or nil,
+    coverage_error = pest.coverage_error,
+    cost_incomplete = cost_incomplete,
+    cost_status = cost_status,
+    cost_confidence = cost_status,
+    heterogeneous_models = model_count > 1 or nil,
+    by_model = next(by_model) ~= nil and by_model or nil,
+    by_role = next(by_role) ~= nil and by_role or nil,
+    tier_buckets = saved_buckets,
+    request_records = compact_reqs,
+    request_records_truncated = reqs_truncated or nil,
+    exact_tiers = pest.exact_tiers == true,
+    reeval_precision = pest.reeval_precision,
+    pricing_version = credits ~= nil and pest.pricing_version or nil,
+    pricing_source = credits ~= nil and pest.pricing_source or nil,
+    long_context_requests = (pest.long_context_requests or 0) > 0 and pest.long_context_requests or nil,
     credits = credits,
     credits_unpriced_tokens = unpriced > 0 and unpriced or nil,
     credits_rough = rough or nil,
@@ -225,6 +354,7 @@ function M.build_cost(usage_acc, opts)
     duration_ms = math.max(0, math.floor(tonumber(opts.duration_ms) or 0)),
     retries = math.max(0, math.floor(tonumber(opts.retries) or 0)),
     supervisor_requests = math.max(0, math.floor(tonumber(opts.supervisor_requests) or 0)),
+    consultation_requests = (by_role.consultation and by_role.consultation.requests) or 0,
     eval_requests = math.max(0, math.floor(tonumber(opts.eval_requests) or 0)),
     eval_tokens_billed_eq = tonumber(opts.eval_tokens_billed_eq) or 0,
     eval_credits = tonumber(opts.eval_credits),
@@ -236,6 +366,8 @@ end
 
 --- Choose a single common cost basis across a list of cost tables without
 --- ever adding incompatible units. Priority: credits > multiplier > tokens.
+--- Incomplete cost records (missing usage telemetry) are never treated as
+--- complete monetary totals.
 ---@param costs table[]
 ---@return 'credits'|'multiplier'|'tokens'
 function M.select_cost_basis(costs)
@@ -244,10 +376,17 @@ function M.select_cost_basis(costs)
   end
   local all_credits, all_mult = true, true
   for _, c in ipairs(costs) do
-    if type(c) ~= 'table' or tonumber(c.credits) == nil or (c.credits_unpriced_tokens and c.credits_unpriced_tokens > 0) then
+    local st = type(c) == 'table' and (c.cost_status or c.cost_confidence) or nil
+    if
+      type(c) ~= 'table'
+      or tonumber(c.credits) == nil
+      or (c.credits_unpriced_tokens and c.credits_unpriced_tokens > 0)
+      or c.cost_incomplete == true
+      or (st ~= nil and st ~= 'monetary_estimated')
+    then
       all_credits = false
     end
-    if type(c) ~= 'table' or tonumber(c.multiplier_units) == nil then
+    if type(c) ~= 'table' or tonumber(c.multiplier_units) == nil or c.heterogeneous_models == true then
       all_mult = false
     end
   end
@@ -617,6 +756,64 @@ function Ledger:task_class_frequency(task_class)
   return n, #recs
 end
 
+--- Resolve effective credits for a historical cost record non-destructively:
+---   * Preserves stored execution-time credits in JSONL (never mutates records).
+---   * When `opts.reevaluate ~= false` and either `opts.current_rates` is given
+---     or `c.pricing_version` differs from the current `Pricing.META.version`,
+---     re-evaluates the stored token breakdown (`request_records` / `tier_buckets`
+---     / `by_model`) under the latest rates so records across price revisions are
+---     NEVER naively averaged together!
+---   * Excludes incomplete/partial cost records from complete monetary averages
+---     and flags `uncertain = true` when old records lack sufficient token details.
+---@param c table?
+---@param opts {current_rates:table?, reevaluate:boolean?}?
+---@return number? credits, boolean reevaluated, boolean uncertain
+local function effective_record_credits(c, opts)
+  if type(c) ~= 'table' then
+    return nil, false, false
+  end
+  local Pricing = require('coagent.agent.pricing')
+  local st = c.cost_status or c.cost_confidence
+  local has_tokens_for_reeval = (type(c.tier_buckets) == 'table' and next(c.tier_buckets) ~= nil)
+    or (type(c.request_records) == 'table' and #c.request_records > 0)
+    or (type(c.by_model) == 'table' and next(c.by_model) ~= nil)
+
+  local want_reeval = opts.reevaluate ~= false
+    and (
+      (type(opts.current_rates) == 'table' and next(opts.current_rates) ~= nil)
+      or (c.pricing_version ~= nil and c.pricing_version ~= Pricing.META.version)
+    )
+
+  if want_reeval then
+    if has_tokens_for_reeval then
+      local re = Pricing.reevaluate_cost(c, opts.current_rates, { use_catalog = true })
+      if re.credits ~= nil and re.cost_status == 'monetary_estimated' then
+        return re.credits, true, false
+      end
+      -- Old record had partial/approximate token info under new pricing:
+      -- flag uncertainty rather than silently mixing into exact averages.
+      return nil, true, true
+    end
+    -- Price version changed, and legacy record lacks token breakdown: flag uncertainty!
+    if c.pricing_version ~= nil and c.pricing_version ~= Pricing.META.version then
+      return nil, false, true
+    end
+  end
+
+  -- Same pricing version (or re-evaluation disabled): accept only complete monetary costs
+  local complete = tonumber(c.credits) ~= nil
+    and not (c.credits_unpriced_tokens and c.credits_unpriced_tokens > 0)
+    and not c.cost_incomplete
+    and (st == nil or st == 'monetary_estimated')
+  if complete then
+    return tonumber(c.credits), false, false
+  end
+  if tonumber(c.credits) ~= nil then
+    return nil, false, true
+  end
+  return nil, false, false
+end
+
 --- Aggregate per-model empirical statistics.
 --- IMPORTANT:
 ---   * Only 'actual' and comparable 'branch' records feed full-task empirical stats.
@@ -628,7 +825,10 @@ end
 ---     and are NOT blindly mixed when a specific `opts.quality_scale` is requested or
 ---     when selecting a primary scale (priority: objective_verified > user_rating >
 ---     execution_heuristic).
----@param opts {task_class:string?, difficulty:string?, role:string?, quality_scale:string?, current_versions:table<string,string>?, stale_weight:number?}?
+---   * Historical costs from older pricing versions are non-destructively re-evaluated
+---     under current pricing before averaging (and flagged uncertain if token details
+---     are insufficient).
+---@param opts {task_class:string?, difficulty:string?, role:string?, quality_scale:string?, current_versions:table<string,string>?, stale_weight:number?, current_rates:table?, reevaluate:boolean?}?
 ---@return table<string, table>
 function Ledger:model_stats(opts)
   opts = opts or {}
@@ -655,6 +855,8 @@ function Ledger:model_stats(opts)
         tokens_wsum = 0,
         credits_wsum = 0,
         credits_w = 0,
+        cost_reevaluated_count = 0,
+        cost_uncertain_count = 0,
         mult_wsum = 0,
         mult_w = 0,
         duration_wsum = 0,
@@ -722,8 +924,15 @@ function Ledger:model_stats(opts)
             end
             local c = r.cost or {}
             s.tokens_wsum = s.tokens_wsum + w * (tonumber(c.tokens_billed_eq) or tonumber(c.tokens_total) or 0)
-            if tonumber(c.credits) and not (c.credits_unpriced_tokens and c.credits_unpriced_tokens > 0) then
-              s.credits_wsum = s.credits_wsum + w * tonumber(c.credits)
+            local eff_cr, was_reeval, is_uncertain = effective_record_credits(c, opts)
+            if was_reeval then
+              s.cost_reevaluated_count = s.cost_reevaluated_count + 1
+            end
+            if is_uncertain then
+              s.cost_uncertain_count = s.cost_uncertain_count + 1
+            end
+            if eff_cr ~= nil then
+              s.credits_wsum = s.credits_wsum + w * eff_cr
               s.credits_w = s.credits_w + w
             end
             if tonumber(c.multiplier_units) then
@@ -776,6 +985,171 @@ function Ledger:model_stats(opts)
     s.avg_duration_ms = w > 0 and (s.duration_wsum / w) or nil
     s.avg_retries = s.n_empirical > 0 and (s.retries_sum / s.n_empirical) or nil
     s.avg_partial_quality = s.n_partial > 0 and (s.partial_quality_sum / s.n_partial) or nil
+  end
+  return stats
+end
+
+--- Aggregate empirical performance keyed by Execution Profile ID so
+--- heterogeneous topologies (e.g. `single_strong` vs `lead_worker` vs
+--- `consultative`) are NEVER conflated even when they share the same primary
+--- model ID.
+--- Backward-compatible with legacy records without `profile_id` (derives
+--- synthetic key `legacy_single:<model_id>` unless `opts.profiles_only`).
+---@param opts {task_class:string?, difficulty:string?, topology:string?, quality_scale:string?, by_final_profile:boolean?, profiles_only:boolean?, current_versions:table<string,string>?, stale_weight:number?}?
+---@return table<string, table>
+function Ledger:execution_stats(opts)
+  opts = opts or {}
+  local stale_w = tonumber(opts.stale_weight) or 0.25
+  local cur_ver = opts.current_versions or {}
+  local recs = self:list()
+  local stats = {}
+
+  local function slot(pid, r)
+    local s = stats[pid]
+    if not s then
+      s = {
+        profile_id = pid,
+        topology = r.topology or (pid:match('^([^|]+)|') or 'single'),
+        label = r.profile_label or pid,
+        model_id = r.model_id,
+        n_actual = 0,
+        n_branch = 0,
+        n_partial = 0,
+        n_control = 0,
+        n_estimate = 0,
+        n_non_model_excluded = 0,
+        weight_sum = 0,
+        quality_wsum = 0,
+        completed_wsum = 0,
+        tokens_wsum = 0,
+        credits_wsum = 0,
+        credits_w = 0,
+        cost_reevaluated_count = 0,
+        cost_uncertain_count = 0,
+        duration_wsum = 0,
+        retries_sum = 0,
+        consultations_sum = 0,
+        transitions_sum = 0,
+        latest_ts = 0,
+        by_quality_scale = {},
+      }
+      stats[pid] = s
+    end
+    return s
+  end
+
+  for _, r in ipairs(recs) do
+    local pid = opts.by_final_profile and (r.profile_id or r.initial_profile_id) or (r.initial_profile_id or r.profile_id)
+    if not pid and not opts.profiles_only and r.model_id then
+      pid = 'legacy_single|' .. tostring(r.model_id)
+    end
+    if
+      pid
+      and (not opts.task_class or r.task_class == opts.task_class)
+      and (not opts.difficulty or r.difficulty == opts.difficulty)
+      and (not opts.topology or r.topology == opts.topology)
+    then
+      local s = slot(pid, r)
+      if (r.ts or 0) >= s.latest_ts then
+        s.latest_ts = r.ts or 0
+        if r.profile_label then
+          s.label = r.profile_label
+        end
+      end
+      if r.kind == 'estimate' then
+        s.n_estimate = s.n_estimate + 1
+      elseif r.kind == 'partial' then
+        s.n_partial = s.n_partial + 1
+      elseif r.kind == 'control' then
+        s.n_control = s.n_control + 1
+      elseif r.kind == 'actual' or (r.kind == 'branch' and r.comparability ~= 'incomparable') then
+        if r.non_model_failure == true or r.root_cause == 'non_model_issue' then
+          s.n_non_model_excluded = s.n_non_model_excluded + 1
+        else
+          local qscale = r.quality_scale or 'execution_heuristic'
+          if not opts.quality_scale or opts.quality_scale == qscale then
+            if r.kind == 'actual' then
+              s.n_actual = s.n_actual + 1
+            else
+              s.n_branch = s.n_branch + 1
+            end
+            local w = 1.0
+            if r.comparability == 'approximate' then
+              w = w * 0.6
+            end
+            local rec_ver = r.resolved_model or r.model_version_sig
+            if r.model_id and cur_ver[r.model_id] and rec_ver and cur_ver[r.model_id] ~= rec_ver then
+              w = w * stale_w
+            end
+            s.weight_sum = s.weight_sum + w
+            s.quality_wsum = s.quality_wsum + w * (tonumber(r.quality) or 0)
+            local sc = s.by_quality_scale[qscale]
+            if not sc then
+              sc = { n = 0, weight_sum = 0, quality_wsum = 0 }
+              s.by_quality_scale[qscale] = sc
+            end
+            sc.n = sc.n + 1
+            sc.weight_sum = sc.weight_sum + w
+            sc.quality_wsum = sc.quality_wsum + w * (tonumber(r.quality) or 0)
+            if r.outcome == 'completed' then
+              s.completed_wsum = s.completed_wsum + w
+            end
+            local c = r.cost or {}
+            s.tokens_wsum = s.tokens_wsum + w * (tonumber(c.tokens_billed_eq) or tonumber(c.tokens_total) or 0)
+            local eff_cr, was_reeval, is_uncertain = effective_record_credits(c, opts)
+            if was_reeval then
+              s.cost_reevaluated_count = s.cost_reevaluated_count + 1
+            end
+            if is_uncertain then
+              s.cost_uncertain_count = s.cost_uncertain_count + 1
+            end
+            if eff_cr ~= nil then
+              s.credits_wsum = s.credits_wsum + w * eff_cr
+              s.credits_w = s.credits_w + w
+            end
+            s.duration_wsum = s.duration_wsum + w * (tonumber(c.duration_ms) or 0)
+            s.retries_sum = s.retries_sum + (tonumber(c.retries) or 0)
+            s.consultations_sum = s.consultations_sum + (tonumber(r.consultations_count) or tonumber(c.consultation_requests) or 0)
+            if (tonumber(r.transitions_count) or 0) > 0 then
+              s.transitions_sum = s.transitions_sum + 1
+            end
+          end
+        end
+      end
+    end
+  end
+
+  local SCALE_PRIORITY = { 'objective_verified', 'user_rating', 'execution_heuristic' }
+  for _, s in pairs(stats) do
+    local w = s.weight_sum
+    s.n_empirical = s.n_actual + s.n_branch
+    local chosen_scale, chosen_sc = nil, nil
+    for _, name in ipairs(SCALE_PRIORITY) do
+      if s.by_quality_scale[name] and s.by_quality_scale[name].weight_sum > 0 then
+        chosen_scale = name
+        chosen_sc = s.by_quality_scale[name]
+        break
+      end
+    end
+    if not chosen_sc then
+      for name, sc in pairs(s.by_quality_scale) do
+        if sc.weight_sum > 0 then
+          chosen_scale, chosen_sc = name, sc
+          break
+        end
+      end
+    end
+    s.dominant_quality_scale = chosen_scale
+    s.quality_wsum_consistent = chosen_sc and chosen_sc.quality_wsum or 0
+    s.quality_weight_consistent = chosen_sc and chosen_sc.weight_sum or 0
+    s.avg_quality = chosen_sc and (chosen_sc.quality_wsum / chosen_sc.weight_sum) or nil
+    s.completion_rate = w > 0 and (s.completed_wsum / w) or nil
+    s.avg_tokens = w > 0 and (s.tokens_wsum / w) or nil
+    s.avg_credits = s.credits_w > 0 and (s.credits_wsum / s.credits_w) or nil
+    s.avg_duration_ms = w > 0 and (s.duration_wsum / w) or nil
+    s.avg_retries = s.n_empirical > 0 and (s.retries_sum / s.n_empirical) or nil
+    s.avg_consultations = s.n_empirical > 0 and (s.consultations_sum / s.n_empirical) or nil
+    s.transition_rate = s.n_empirical > 0 and (s.transitions_sum / s.n_empirical) or nil
   end
   return stats
 end
@@ -1050,6 +1424,34 @@ function Ledger:format_models_report(opts)
         s.avg_retries and string.format('%.1f', s.avg_retries) or 'n/a'
       )
     )
+  end
+  local estats = self:execution_stats({ profiles_only = true, task_class = opts and opts.task_class or nil })
+  local ekeys = vim.tbl_keys(estats)
+  table.sort(ekeys)
+  if #ekeys > 0 then
+    table.insert(lines, '')
+    table.insert(lines, '### Execution Profile Performance (Separated by Topology & Roles)')
+    table.insert(lines, '')
+    table.insert(lines, '| Execution Profile | Topology | Actual | Branch | Avg Q | Done% | Avg Credits | Avg Billed Tok | Avg Consults |')
+    table.insert(lines, '|---|---|---:|---:|---:|---:|---:|---:|---:|')
+    for _, pid in ipairs(ekeys) do
+      local s = estats[pid]
+      table.insert(
+        lines,
+        string.format(
+          '| %s | %s | %d | %d | %s | %s | %s | %s | %s |',
+          s.label or s.profile_id,
+          s.topology or '-',
+          s.n_actual,
+          s.n_branch,
+          s.avg_quality and string.format('%.2f', s.avg_quality) or 'n/a',
+          s.completion_rate and string.format('%d%%', math.floor(s.completion_rate * 100 + 0.5)) or 'n/a',
+          s.avg_credits and string.format('%.2f', s.avg_credits) or 'n/a',
+          s.avg_tokens and Usage.k(math.floor(s.avg_tokens + 0.5)) or 'n/a',
+          s.avg_consultations and string.format('%.1f', s.avg_consultations) or 'n/a'
+        )
+      )
+    end
   end
   return table.concat(lines, '\n')
 end

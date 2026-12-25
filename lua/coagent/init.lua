@@ -4109,13 +4109,17 @@ local function month_lines()
   local d, b = m.data, m.budget
   local lines = { '' }
   if m.credits then
-    local text = string.format('  this month (estimate): %s, since %s', Monthly.credits_text(m.credits, b.credits), m.period.since)
+    local est_tag = m.credits_complete and 'estimate' or 'partial estimate'
+    local text = string.format('  this month (%s): %s, since %s', est_tag, Monthly.credits_text(m.credits, b.credits), m.period.since)
     if b.credits and b.credits > 0 then
       text = text .. string.format(' (%d%%)', math.floor(m.credits / b.credits * 100 + 0.5))
     end
     table.insert(lines, text)
     if (d.unpriced_tokens or 0) > 0 then
       table.insert(lines, string.format('    %s tokens had no rate (not in the estimate)', Usage.k(d.unpriced_tokens)))
+    end
+    if (d.partial_requests or 0) > 0 or (d.missing_usage_requests or 0) > 0 then
+      table.insert(lines, string.format('    incomplete telemetry: %d partial-breakdown, %d missing-usage request(s)', d.partial_requests or 0, d.missing_usage_requests or 0))
     end
   else
     table.insert(lines, string.format('  this month: no credit estimate (set usage.rates), since %s', m.period.since))
@@ -4203,7 +4207,12 @@ local function token_lines()
       end
     end
     if any_credits then
-      table.insert(lines, '    credits are an ESTIMATE from usage.rates (1 credit = $0.01), not billing data')
+      local has_user_rates = type(rates) == 'table' and next(rates) ~= nil
+      if has_user_rates then
+        table.insert(lines, '    credits are an ESTIMATE from usage.rates (1 credit = $0.01), not billing data')
+      else
+        table.insert(lines, '    credits are an ESTIMATE from official Copilot pricing table (1 credit = $0.01), not billing data')
+      end
     end
     local rb = c.session.read_bytes
     if rb and next(rb) then
@@ -4348,7 +4357,7 @@ function M.usage(arg)
       table.insert(lines, '')
       table.insert(lines, '  Requests by role (this session)')
       -- known roles in this order, then any other (summary, skills, ...)
-      local order = { 'director', 'builder', 'worker', 'explorer', 'advisor', 'gate', 'critic', 'supervisor', 'review_gate', 'judge', 'judge_review', 'progress', 'keepalive', 'ledger' }
+      local order = { 'director', 'builder', 'worker', 'consultation', 'explorer', 'advisor', 'gate', 'critic', 'supervisor', 'review_gate', 'judge', 'judge_review', 'progress', 'keepalive', 'ledger', 'routing_eval' }
       local listed = {}
       for _, r in ipairs(order) do
         listed[r] = true
@@ -4572,9 +4581,26 @@ function M.route(arg)
     end
     c:notice('info', 'Counterfactual model routing mode set to `' .. mode .. '`.')
     return true
-  elseif sub == 'models' or sub == 'stats' then
+  elseif sub == 'models' or sub == 'stats' or sub == 'profiles' then
     c:notice('info', c:get_routing_ledger():format_models_report())
     return true
+  elseif sub == 'exec' or sub == 'execution' then
+    local ExecRouter = require('coagent.agent.execution_router')
+    local tok = words[2] and words[2]:lower() or 'status'
+    if tok == 'status' then
+      c:notice('info', ExecRouter.format_execution_report(c))
+      return true
+    elseif tok == 'on' or tok == 'off' then
+      c:set_routing({ execution = { enabled = tok == 'on' } })
+      c:notice('info', 'Execution routing ' .. (tok == 'on' and 'enabled' or 'disabled') .. '.')
+      return true
+    elseif ExecRouter.valid_objective(tok) then
+      c:set_routing({ execution = { enabled = true, objective = tok } })
+      c:notice('info', 'Execution routing objective set to `' .. tok .. '` (enabled).')
+      return true
+    end
+    c:notice('warn', '/route exec: expected status | on | off | economy | balanced | quality')
+    return false
   elseif sub == 'recommend' then
     c:notice('info', ModelCritic.summarize_recommendations(c:get_routing_ledger()))
     return true

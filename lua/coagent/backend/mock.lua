@@ -168,18 +168,31 @@ Mock.ask = async.wrap(function(self, req, cb)
       end
       vim.defer_fn(tick, step.delay_ms or 1)
     else
+      local su = type(step.usage) == 'table' and step.usage or nil
+      local usage_out
+      if su and next(su) == nil and step.tokens == nil and step.input_tokens == nil and step.output_tokens == nil then
+        usage_out = {}
+      else
+        local inp = (su and su.input_tokens ~= nil) and su.input_tokens or step.input_tokens
+        local out = (su and su.output_tokens ~= nil) and su.output_tokens or step.output_tokens
+        local tot = (su and su.total_tokens ~= nil) and su.total_tokens or step.tokens
+        if tot == nil then
+          tot = (su and (inp ~= nil or out ~= nil)) and ((inp or 0) + (out or 0)) or (#content + 100)
+        end
+        usage_out = {
+          total_tokens = tot,
+          max_tokens = (su and su.max_tokens) or step.max_tokens or 64000,
+          input_tokens = inp,
+          output_tokens = out,
+          cached_tokens = (su and su.cached_tokens ~= nil) and su.cached_tokens or step.cached_tokens,
+          cache_write_tokens = (su and su.cache_write_tokens ~= nil) and su.cache_write_tokens or step.cache_write_tokens,
+          reasoning_tokens = (su and su.reasoning_tokens ~= nil) and su.reasoning_tokens or step.reasoning_tokens,
+        }
+      end
       finish({
         content = content,
         tool_calls = tool_calls,
-        usage = {
-          total_tokens = step.tokens or (#content + 100),
-          max_tokens = step.max_tokens or 64000,
-          input_tokens = step.input_tokens,
-          output_tokens = step.output_tokens,
-          cached_tokens = step.cached_tokens,
-          cache_write_tokens = step.cache_write_tokens,
-          reasoning_tokens = step.reasoning_tokens,
-        },
+        usage = usage_out,
         model = step.resolved_model or req.model,
         effort = step.effort or (req.model ~= 'auto' and req.effort or nil),
         notices = step.notices,

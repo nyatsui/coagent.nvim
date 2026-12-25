@@ -335,6 +335,20 @@ local defaults = {
       roi_halt_evals = 12, -- evals before negative ROI auto-pauses automatic evals
       auto_branch = false, -- automatic post-task Method C branching (opt-in; manual `/route eval` always works)
     },
+    -- Counterfactual Execution Routing: optimizes execution topology
+    -- (single_cheap / single_strong / lead_worker / consultative) + dynamic
+    -- mid-task transitions + bidirectional model consultation (opt-in).
+    execution = {
+      enabled = false, -- opt-in; when false, preserves model-only routing behavior
+      objective = 'balanced', -- 'economy' | 'balanced' | 'quality' (preset resolving onto weights/floors)
+      profiles = {
+        single = true,
+        lead_worker = true,
+        consultative = true,
+      },
+      dynamic_transition = true, -- allow model-initiated safe-boundary transitions
+      model_initiated_consultation = true, -- allow `consult` tool in lead_worker & consultative topologies
+    },
   },
 
   -- Workspace root. nil = git root of cwd, or cwd.

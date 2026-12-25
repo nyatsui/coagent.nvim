@@ -2090,8 +2090,9 @@ Opt-in (`routing.mode = 'disabled'` by default) admission-level & role-boundary 
 
 - **5 Modes**: `disabled` (default, zero overhead) → `observe` (OPE-ready telemetry) → `recommend` (zero-LLM Method A post-hoc critic) → `evaluate` (VoI scheduler + budgeted Method B/C counterfactuals) → `adaptive` (Empirical-Bayes + UCB routing with quality floor, cold-start safety, effort scaling, and version-staleness decay).
 - **Closed-loop counterfactuals (Method B & C)**: Method B runs side-effect-free partial re-execution (`director`, `plan`, `review`, `qa`) without inflating full-task stats; Method C runs closed-loop branching rollouts in isolated Git worktrees (or temp copies) with optional same-model control reruns and approval-gated rescue (`/route apply` / `/route discard`).
-- **Safety & transparency**: Explicit user model overrides (`/model`, `/strong`) always win; only permitted models are candidates; non-conflated cost accounting (`credits` > `multiplier` > `tokens`); hard eval budgets + automatic ROI brake; versioned policies with `/route rollback` and `/route reset`.
-- **Commands**: `/route [status|mode <m>|models|recommend|eval [last|<id>] [model] [partial|branch|rescue|control]|budget|policy|rollback|reset|apply|discard]`, `:CoagentRoute`.
+- **Execution Routing (`routing.execution`, opt-in)**: Extends model routing to select and transition across multi-model **Execution Profiles** (`single_cheap`, `single_strong`, `lead_worker`, `consultative`) per task without mutating `session.roles` or `session.model`, powered by protected read-only Task Context (`CTX-REQUEST`, `CTX-SPEC`, `CTX-PLAN`), bidirectional `consult` (local retrieval → non-recursive side consultation → Main Lead escalation), safe-boundary dynamic transitions (`execution_control`), per-model monetary cost accounting, and profile-separated counterfactual evaluation (`lua/coagent/eval/execution_routing.lua`).
+- **Safety & transparency**: Explicit user model/preset pins (`/model`, `/strong`, `:CoagentRoles`) always win; only permitted models are candidates; non-conflated monetary cost accounting (`usage.rates` credits > tokens proxy, flagging missing usage); hard eval budgets + automatic ROI brake; versioned policies with `/route rollback` and `/route reset`.
+- **Commands**: `/route [status|mode <m>|models|profiles|exec <status|on|off|economy|balanced|quality>|recommend|eval [last|<id>] [model|topology] [partial|branch|rescue|control]|budget|policy|rollback|reset|apply|discard]`, `:CoagentRoute`.
 
 ```lua
 opts = {
@@ -2099,6 +2100,13 @@ opts = {
     mode = 'disabled', -- 'disabled' | 'observe' | 'recommend' | 'evaluate' | 'adaptive'
     candidates = { 'claude-sonnet-4.6', 'gpt-5-mini' },
     min_quality = 0.70,
+    execution = {
+      enabled = false, -- opt-in: enable Execution Profile routing & dynamic transitions
+      objective = 'balanced', -- 'economy' | 'balanced' | 'quality'
+      profiles = { single = true, lead_worker = true, consultative = true },
+      dynamic_transition = true,
+      model_initiated_consultation = true,
+    },
     eval_budget = {
       max_share = 0.15,
       max_calls_per_session = 6,

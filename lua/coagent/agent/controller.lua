@@ -310,9 +310,16 @@ function Controller:model()
 end
 
 --- Effective model roles (preset 'single' unless the user opted in).
+--- When the running task has an active Execution Profile, overlays it for
+--- this task ONLY without mutating `session.roles` or `session.model`.
 ---@return CopilotAgent.Roles
 function Controller:roles()
-  return Roles.resolve(self.config, self.session, self:model())
+  local base = Roles.resolve(self.config, self.session, self:model())
+  local t = self.task
+  if t and not t.finished and t.execution_profile then
+    return require('coagent.agent.execution_profile').apply_to_roles(base, t.execution_profile)
+  end
+  return base
 end
 
 ---@param preset string
@@ -540,6 +547,9 @@ function Controller:set_routing(opts)
     if type(opts.eval_budget) == 'table' then
       cur.eval_budget = vim.tbl_deep_extend('force', cur.eval_budget or {}, opts.eval_budget)
     end
+    if type(opts.execution) == 'table' then
+      cur.execution = vim.tbl_deep_extend('force', cur.execution or {}, opts.execution)
+    end
     self.session.routing = cur
   end
   self.events:emit('routing', self:routing())
@@ -572,7 +582,7 @@ end
 ---@param t table
 function Controller:_routing_after_task(state, summary, t)
   local rt_cfg = self:routing()
-  if rt_cfg.mode == 'disabled' then
+  if rt_cfg.mode == 'disabled' or (t and t.skip_routing_telemetry == true) then
     return
   end
   if summary.plan or summary.director_review or summary.director_clarify then
@@ -585,9 +595,18 @@ function Controller:_routing_after_task(state, summary, t)
   local sched = self:get_eval_scheduler()
 
   local decision = t.routing_decision or {}
-  local model_id = t.strong or t.model_override or t.routed_model or decision.model or self:active_model()
+  local active_ep = t.execution_profile
+  local initial_ep = t.initial_execution_profile or active_ep
+  local baseline_ep = decision.baseline_profile
+  local model_id = t.strong or t.model_override or t.routed_model or (active_ep and active_ep.models and active_ep.models.primary) or decision.model or self:active_model()
   local infos = t.routing_model_infos or {}
   local mult = infos[model_id] and tonumber(infos[model_id].multiplier) or nil
+  local model_mults = {}
+  for mid, info in pairs(infos) do
+    if type(info) == 'table' and tonumber(info.multiplier) then
+      model_mults[mid] = tonumber(info.multiplier)
+    end
+  end
   local u = t.usage or Usage.new()
   local tool_errs = 0
   for _, cnt in pairs(t.fail_counts or {}) do
@@ -596,10 +615,11 @@ function Controller:_routing_after_task(state, summary, t)
   local sup_reqs = (u.roles and u.roles.supervisor and u.roles.supervisor.requests) or 0
   local critic_reqs = (u.roles and u.roles.critic and u.roles.critic.requests) or 0
   local retries = tool_errs + (t.escalated and 1 or 0) + (sup_reqs > 1 and (sup_reqs - 1) or 0) + critic_reqs
-  local cache_invs = (t.escalated and 1 or 0) + (t.model_override and 1 or 0)
+  local cache_invs = (t.escalated and 1 or 0) + (t.model_override and 1 or 0) + ((t.execution_state and t.execution_state.cache_invalidations) or 0)
   local cost = RoutingLedger.build_cost(u, {
     rates = self.config.usage and self.config.usage.rates,
     multiplier = mult,
+    model_multipliers = next(model_mults) ~= nil and model_mults or nil,
     duration_ms = summary.duration_ms or 0,
     retries = retries,
     supervisor_requests = sup_reqs,
@@ -626,18 +646,33 @@ function Controller:_routing_after_task(state, summary, t)
 
   -- Estimate realized adaptive routing savings relative to baseline empirical average
   local routed_sav_tok, routed_sav_cr = nil, nil
-  if rt_cfg.mode == 'adaptive' and decision.baseline_model and decision.baseline_model ~= model_id and outcome == 'completed' and q >= (tonumber(rt_cfg.min_quality) or 0.70) then
-    local bstats = ledger:model_stats({ task_class = decision.task_class, difficulty = decision.difficulty, role = decision.role })
-    local bs = bstats[decision.baseline_model]
-    if not bs then
-      bstats = ledger:model_stats({ task_class = decision.task_class, role = decision.role })
-      bs = bstats[decision.baseline_model]
-    end
-    if bs and bs.avg_tokens and bs.avg_tokens > (cost.tokens_billed_eq or 0) then
-      routed_sav_tok = bs.avg_tokens - (cost.tokens_billed_eq or 0)
-    end
-    if bs and bs.avg_credits and cost.credits and bs.avg_credits > cost.credits then
-      routed_sav_cr = bs.avg_credits - cost.credits
+  if rt_cfg.mode == 'adaptive' and outcome == 'completed' and q >= (tonumber(rt_cfg.min_quality) or 0.70) then
+    if initial_ep and baseline_ep and initial_ep.id ~= baseline_ep.id then
+      local bstats = ledger:execution_stats({ task_class = decision.task_class, difficulty = decision.difficulty })
+      local bs = bstats[baseline_ep.id]
+      if not bs then
+        bstats = ledger:execution_stats({ task_class = decision.task_class })
+        bs = bstats[baseline_ep.id]
+      end
+      if bs and bs.avg_tokens and bs.avg_tokens > (cost.tokens_billed_eq or 0) then
+        routed_sav_tok = bs.avg_tokens - (cost.tokens_billed_eq or 0)
+      end
+      if bs and bs.avg_credits and cost.credits and not cost.cost_incomplete and bs.avg_credits > cost.credits then
+        routed_sav_cr = bs.avg_credits - cost.credits
+      end
+    elseif decision.baseline_model and decision.baseline_model ~= model_id then
+      local bstats = ledger:model_stats({ task_class = decision.task_class, difficulty = decision.difficulty, role = decision.role })
+      local bs = bstats[decision.baseline_model]
+      if not bs then
+        bstats = ledger:model_stats({ task_class = decision.task_class, role = decision.role })
+        bs = bstats[decision.baseline_model]
+      end
+      if bs and bs.avg_tokens and bs.avg_tokens > (cost.tokens_billed_eq or 0) then
+        routed_sav_tok = bs.avg_tokens - (cost.tokens_billed_eq or 0)
+      end
+      if bs and bs.avg_credits and cost.credits and not cost.cost_incomplete and bs.avg_credits > cost.credits then
+        routed_sav_cr = bs.avg_credits - cost.credits
+      end
     end
   end
 
@@ -657,6 +692,16 @@ function Controller:_routing_after_task(state, summary, t)
     model_id = model_id,
     resolved_model = resolved_model,
     effort = t.routed_effort or decision.effort,
+    profile_id = active_ep and active_ep.id or nil,
+    initial_profile_id = initial_ep and initial_ep.id or nil,
+    baseline_profile_id = baseline_ep and baseline_ep.id or nil,
+    topology = active_ep and active_ep.topology or nil,
+    profile_label = active_ep and active_ep.label or nil,
+    candidate_profiles = decision.candidate_profile_ids,
+    execution_trajectory = t.execution_trajectory,
+    assignment_specs = (t.assignment_records and #t.assignment_records > 0) and t.assignment_records or nil,
+    consultations_count = t.consultations and #t.consultations or 0,
+    transitions_count = (t.execution_state and t.execution_state.transitions) or 0,
     candidate_models = decision.candidate_models or { model_id },
     policy_version = decision.policy_version or 1,
     selection_prob = decision.selection_prob or 1.0,
@@ -693,11 +738,17 @@ function Controller:_routing_after_task(state, summary, t)
   -- Method A: Zero-LLM post-hoc critic
   local est = ModelCritic.evaluate(actual, {
     candidates = decision.candidate_models,
+    candidate_profiles = decision.candidate_profiles,
+    execution_profile = active_ep,
+    initial_execution_profile = initial_ep,
     rates = self.config.usage and self.config.usage.rates,
     model_infos = infos,
     ledger = ledger,
     steps = summary.steps,
     tool_calls = summary.tool_calls,
+    lead_read_bytes = t.lead_read_bytes or 0,
+    worker_requests = (u.roles and u.roles.worker and u.roles.worker.requests) or 0,
+    consultations = t.consultations or {},
     permission_denials = t.denials or 0,
     user_stopped = state == S.CANCELLED,
     escalated = t.escalated == true,
@@ -730,6 +781,9 @@ function Controller:_routing_after_task(state, summary, t)
       ledger = ledger,
       session_tokens = ses_tok,
       allow_branch = rt_cfg.eval_budget and rt_cfg.eval_budget.auto_branch == true,
+      candidate_profiles = decision.candidate_profiles,
+      primary_profile = initial_ep,
+      permitted_models = decision.candidate_models,
     })
     self.last_scheduler_decision = sched_dec
     if sched_dec.action == 'partial' or sched_dec.action == 'branch' then
@@ -745,7 +799,8 @@ function Controller:_routing_after_task(state, summary, t)
           est_credits = cost.credits or 0,
         })
         if res_id then
-          async.run(function()
+          local function run_eval_job()
+            self._routing_eval_inflight = (self._routing_eval_inflight or 0) + 1
             local ok_ev = pcall(function()
               if sched_dec.action == 'partial' then
                 Counterfactual.run_partial(self.backend, {
@@ -772,6 +827,8 @@ function Controller:_routing_after_task(state, summary, t)
                   snapshot = snap,
                   prompt = eval_prompt,
                   alt_model = sched_dec.alt_model,
+                  alternative_profile = sched_dec.alt_profile,
+                  primary_profile = initial_ep,
                   effort = actual.effort,
                   config = self.config,
                   backend = self.backend,
@@ -780,6 +837,7 @@ function Controller:_routing_after_task(state, summary, t)
                   boundary = sched_dec.boundary,
                   rates = self.config.usage and self.config.usage.rates,
                   multiplier = infos[sched_dec.alt_model] and tonumber(infos[sched_dec.alt_model].multiplier) or nil,
+                  model_multipliers = next(model_mults) ~= nil and model_mults or nil,
                   weights = rt_cfg.weights,
                   ledger = ledger,
                   scheduler = sched,
@@ -796,6 +854,7 @@ function Controller:_routing_after_task(state, summary, t)
                       snapshot = snap,
                       prompt = eval_prompt,
                       alt_model = actual.model_id,
+                      primary_profile = initial_ep,
                       effort = actual.effort,
                       config = self.config,
                       backend = self.backend,
@@ -805,6 +864,7 @@ function Controller:_routing_after_task(state, summary, t)
                       boundary = sched_dec.boundary,
                       rates = self.config.usage and self.config.usage.rates,
                       multiplier = mult,
+                      model_multipliers = next(model_mults) ~= nil and model_mults or nil,
                       weights = rt_cfg.weights,
                       ledger = ledger,
                       scheduler = sched,
@@ -817,7 +877,13 @@ function Controller:_routing_after_task(state, summary, t)
             if not ok_ev then
               sched:release(res_id)
             end
-          end)
+            self._routing_eval_inflight = math.max(0, (self._routing_eval_inflight or 1) - 1)
+          end
+          if rt_cfg.eval_budget and rt_cfg.eval_budget.sync_eval == true then
+            run_eval_job()
+          else
+            async.run(run_eval_job)
+          end
         end
       end
     end
@@ -846,7 +912,26 @@ function Controller:run_counterfactual_eval(opts)
   end
 
   local cands, infos = ModelRouter.resolve_candidates(rt_cfg, self.config, self:roles(), actual.model_id or self:model(), self.backend)
+  local ExecutionProfile = require('coagent.agent.execution_profile')
+  local alt_profile = opts.alternative_profile
   local alt = opts.alt_model
+  if type(alt_profile) == 'string' or (type(alt) == 'string' and ExecutionProfile.valid_topology(alt)) then
+    local want_topo = type(alt_profile) == 'string' and alt_profile or alt
+    local profiles = ExecutionProfile.build_candidates(rt_cfg, self.config, self:roles(), actual.model_id or self:model(), cands, infos)
+    for _, p in ipairs(profiles) do
+      if p.topology == want_topo or p.id == want_topo then
+        alt_profile = p
+        break
+      end
+    end
+    if type(alt_profile) ~= 'table' then
+      return nil, string.format('execution profile %q is not available in permitted candidates', tostring(want_topo))
+    end
+    alt = alt_profile.models and alt_profile.models.primary or alt
+  elseif type(alt_profile) == 'table' then
+    alt_profile = alt_profile.id and alt_profile or ExecutionProfile.new(alt_profile)
+    alt = alt or (alt_profile.models and alt_profile.models.primary)
+  end
   if not alt or alt == '' then
     if self.last_routing_estimate and self.last_routing_estimate.parent_record_id == actual.id and self.last_routing_estimate.alternative_model then
       alt = self.last_routing_estimate.alternative_model
@@ -904,11 +989,19 @@ function Controller:run_counterfactual_eval(opts)
     return { record = rec, method = 'partial' }, err
   end
 
+  local model_mults = {}
+  for mid, info in pairs(infos or {}) do
+    if type(info) == 'table' and tonumber(info.multiplier) then
+      model_mults[mid] = tonumber(info.multiplier)
+    end
+  end
   local res, err = Counterfactual.run_branch({
     root = self.ws.root,
     snapshot = ctx_match and ctx_match.snapshot or nil,
     prompt = eval_prompt,
     alt_model = alt,
+    alternative_profile = alt_profile,
+    primary_profile = opts.primary_profile,
     effort = actual.effort,
     config = self.config,
     backend = self.backend,
@@ -918,6 +1011,7 @@ function Controller:run_counterfactual_eval(opts)
     boundary = opts.boundary or 'task_start',
     rates = rates,
     multiplier = mult,
+    model_multipliers = next(model_mults) ~= nil and model_mults or nil,
     weights = rt_cfg.weights,
     ledger = ledger,
     scheduler = sched,
@@ -940,13 +1034,20 @@ function Controller:_record_role(role, model, res)
       self:notice('info', text)
     end
   end
+  local exec_role = role
+  if role == 'builder' and self:_is_lead_call() then
+    exec_role = 'lead'
+  elseif role == 'routing_eval' or role == 'routing_branch' or role == 'routing_control' then
+    exec_role = 'routing_evaluation'
+  end
+  local usage_opts = { rates = self.config.usage.rates }
   self.session.usage_totals = self.session.usage_totals or Usage.new()
-  Usage.add(self.session.usage_totals, role, model, res)
+  Usage.add(self.session.usage_totals, role, model, res, exec_role, usage_opts)
   -- monthly ledger shared by every session, project and instance
   pcall(Monthly.add, self.config.usage.dir, self:month_period(), Monthly.entry(role, model, res, self.config.usage.rates), self.ws and self.ws.root or self.session.root)
   -- `/compact summary` runs while idle or paused: it counts for the session only
   if self.task and self.task.usage and State.is_busy(self.machine.current) then
-    Usage.add(self.task.usage, role, model, res)
+    Usage.add(self.task.usage, role, model, res, exec_role, usage_opts)
   end
   local stats = self.session.role_stats or {}
   self.session.role_stats = stats
@@ -1330,18 +1431,56 @@ function Controller:submit(text, opts)
         self.task.director_result = 'fallback (' .. tostring(dres.reason or 'error') .. ')'
       end
     end
-    -- Budget-Aware Counterfactual Model Routing admission hook (opt-in; zero overhead when disabled)
+    -- Sync protected read-only Task Context (untruncated user request, Task Spec, approved plan)
+    local TaskBoard = require('coagent.agent.task_board')
+    if TaskBoard.enabled(self.config) then
+      TaskBoard.sync_from_controller(self, {
+        user_request = clean ~= '' and clean or text,
+        task_spec = director_spec,
+        approved_plan = approved and approved.text or nil,
+      })
+    end
+    -- Explicit per-task Execution Profile override (e.g. counterfactual branch eval)
+    if type(opts.execution_profile) == 'table' then
+      local ExecutionProfile = require('coagent.agent.execution_profile')
+      local ep = opts.execution_profile.id and opts.execution_profile or ExecutionProfile.new(opts.execution_profile)
+      self.task.execution_profile = ep
+      self.task.initial_execution_profile = ep
+      self.task.execution_state = { transitions = 0, cache_invalidations = 0 }
+      self.task.execution_trajectory = {
+        {
+          boundary = 'task_start',
+          action = 'initial_profile',
+          profile_id = ep.id,
+          topology = ep.topology,
+          model = ep.models and ep.models.primary or nil,
+          selection_prob = 1.0,
+          reason = 'explicit_execution_profile',
+          ts = os.time(),
+        },
+      }
+      if ep.models and ep.models.primary then
+        self.task.routed_model = ep.models.primary
+      end
+      if ep.efforts and ep.efforts.primary then
+        self.task.routed_effort = ep.efforts.primary
+      end
+    end
+    -- Budget-Aware Counterfactual Model / Execution Routing admission hook (opt-in; zero overhead when disabled)
     local rt_cfg = self:routing()
-    if rt_cfg.mode ~= 'disabled' and not opts.generated then
+    if rt_cfg.mode ~= 'disabled' and not opts.generated and not opts.execution_profile then
       local ModelRouter = require('coagent.agent.model_router')
+      local ExecutionRouter = require('coagent.agent.execution_router')
       local Worktree = require('coagent.tools.worktree')
       local roles_now = self:roles()
       local role_name = roles_now.lead and 'lead' or 'builder'
       local default_model = self:active_model()
       local default_effort = Roles.effort(self.config, self.session, role_name == 'lead' and 'advisor' or 'builder')
-      local user_override = (strong ~= nil)
+      local user_pinned_model = (strong ~= nil)
         or (opts.model ~= nil)
         or (self.session.model ~= nil and rt_cfg.respect_explicit_model ~= false)
+      local user_pinned_preset = (self.session.roles ~= nil and self.session.roles.preset ~= nil and rt_cfg.respect_explicit_model ~= false)
+      local user_override = user_pinned_model or user_pinned_preset
       local cands, infos = ModelRouter.resolve_candidates(rt_cfg, self.config, roles_now, default_model, self.backend, {
         needs_vision = images and #images > 0 or false,
       })
@@ -1355,22 +1494,60 @@ function Controller:submit(text, opts)
       if not budget_pressure and bud and bud.credits and bud.credits > 0 and bu and bu.credits and (bu.credits / bud.credits) >= pressure_ratio then
         budget_pressure = true
       end
-      local decision = ModelRouter.select({
-        config = self.config,
-        session = self.session,
-        prompt = clean,
-        task_spec = director_spec,
-        role = role_name,
-        default_model = default_model,
-        default_effort = default_effort,
-        user_override = user_override,
-        candidates = cands,
-        model_infos = infos,
-        ledger = self:get_routing_ledger(),
-        budget_pressure = budget_pressure,
-        research_enabled = self:research().enabled == true,
-        attachments = #(atts or {}) + #(images or {}),
-      })
+      local exec_cfg = ExecutionRouter.resolve_config(rt_cfg)
+      local decision
+      if exec_cfg.enabled then
+        -- Single authority for initial Execution Profile selection (prevents conflict with ModelRouter)
+        decision = ExecutionRouter.select_profile({
+          config = self.config,
+          session = self.session,
+          rt_cfg = rt_cfg,
+          roles = roles_now,
+          prompt = clean,
+          task_spec = director_spec,
+          default_model = default_model,
+          candidates = cands,
+          model_infos = infos,
+          ledger = self:get_routing_ledger(),
+          user_override = user_override,
+          budget_pressure = budget_pressure,
+          research_enabled = self:research().enabled == true,
+          attachments = #(atts or {}) + #(images or {}),
+        })
+        local chosen_p = (rt_cfg.mode == 'adaptive' and not decision.user_override) and decision.profile or decision.baseline_profile
+        self.task.execution_profile = chosen_p
+        self.task.initial_execution_profile = chosen_p
+        self.task.execution_state = { transitions = 0, cache_invalidations = 0 }
+        self.task.execution_trajectory = {
+          {
+            boundary = 'task_start',
+            action = 'initial_profile',
+            profile_id = chosen_p.id,
+            topology = chosen_p.topology,
+            model = chosen_p.models and chosen_p.models.primary or nil,
+            selection_prob = decision.selection_prob,
+            reason = decision.reason,
+            ts = os.time(),
+          },
+        }
+      else
+        decision = ModelRouter.select({
+          config = self.config,
+          session = self.session,
+          prompt = clean,
+          task_spec = director_spec,
+          role = role_name,
+          default_model = default_model,
+          default_effort = default_effort,
+          user_override = user_override,
+          candidates = cands,
+          model_infos = infos,
+          ledger = self:get_routing_ledger(),
+          budget_pressure = budget_pressure,
+          research_enabled = self:research().enabled == true,
+          attachments = #(atts or {}) + #(images or {}),
+        })
+      end
       self.task.routing_decision = decision
       self.task.routing_model_infos = infos
       self.task.routing_prompt = clean
@@ -1419,6 +1596,7 @@ function Controller:submit(text, opts)
     final_check = opts.final_check,
     supervisor = opts.supervisor,
     multi_perspective_review = opts.multi_perspective_review or nil,
+    skip_routing_telemetry = opts.skip_routing_telemetry or nil,
   })
 end
 
@@ -2104,6 +2282,11 @@ function Controller:_deliver_queue(gen)
   local msg = { role = 'user', content = table.concat(parts, '\n\n'), from_user = true, followup = true, user_text = table.concat(typed, '\n\n') }
   self:_attach_images(msg, nil, batch_images)
   table.insert(self.session.messages, msg)
+  if self.task and require('coagent.agent.task_board').enabled(self.config) then
+    require('coagent.agent.task_board').update_context(self.task, {
+      followup = table.concat(typed, '\n\n'),
+    })
+  end
 end
 
 --- After a task (or a `/compact summary`) ends: start a new task with the
@@ -2685,14 +2868,24 @@ function Controller:budgets()
 end
 
 --- Usage counted against each budget since the last (re)start of its window.
----@return {tokens:number, credits:number?, session_tokens:number}
+--- Explicitly distinguishes known monetary spend (`credits`) from completeness
+--- (`credits_status`, `credits_complete`, `unpriced_tokens`, `missing_usage_requests`).
+---@return {tokens:number, credits:number?, credits_status:string, credits_complete:boolean, unpriced_tokens:integer, missing_usage_requests:integer, session_tokens:number}
 function Controller:budget_usage()
   local mode = self.config.limits.budget_counts
   local t = self.task or {}
-  local credits = t.usage and (Usage.estimate(t.usage, self.config.usage.rates)) or nil
+  local credits, unpriced, _, detail = nil, 0, false, nil
+  if t.usage then
+    credits, unpriced, _, detail = Usage.estimate(t.usage, self.config.usage.rates)
+  end
+  local status = (detail and detail.cost_status) or 'unavailable'
   return {
     tokens = Usage.budget_tokens(t.usage, mode) - (t.budget_offset or 0),
     credits = credits and (credits - (t.credit_offset or 0)) or nil,
+    credits_status = status,
+    credits_complete = (status == 'monetary_estimated'),
+    unpriced_tokens = unpriced or 0,
+    missing_usage_requests = (t.usage and tonumber(t.usage.missing_usage_requests)) or 0,
     session_tokens = Usage.budget_tokens(self.session.usage_totals, mode) - (self.session.budget_offset or 0),
   }
 end
@@ -2721,21 +2914,31 @@ function Controller:month_period()
 end
 
 --- This month's usage (all instances and projects) against the monthly budgets.
---- `credits` is nil without `usage.rates` (no estimate); `budget.credits` then
---- does not apply and only `limits.max_monthly_tokens` can.
----@return {period:Coagent.MonthPeriod, data:table, budget:{credits:number?, tokens:number?, override:number|false|nil}, credits:number?, tokens:number, rates:boolean}
+--- `credits` is available whenever `usage.rates` is configured OR official
+--- Copilot pricing applied to recorded requests (`builtin_priced_requests > 0`);
+--- `cost_status` and `credits_complete` explicitly distinguish complete monetary
+--- totals (`monetary_estimated`) from partial totals (`monetary_partial`).
+---@return {period:Coagent.MonthPeriod, data:table, budget:{credits:number?, tokens:number?, override:number|false|nil}, credits:number?, cost_status:string, credits_complete:boolean, partial_requests:integer, missing_usage_requests:integer, unpriced_tokens:integer, tokens:number, rates:boolean}
 function Controller:monthly()
   local period = self:month_period()
   local data = Monthly.read(self.config.usage.dir, period)
   local rates = self.config.usage.rates
   local has_rates = type(rates) == 'table' and next(rates) ~= nil
+  local has_priced = has_rates or ((tonumber(data.builtin_priced_requests) or 0) > 0)
+  local status = Monthly.cost_status(data)
+  local complete = has_priced and (status == 'monetary_estimated' or (data.requests or 0) == 0)
   return {
     period = period,
     data = data,
     budget = Monthly.budgets(self.config.limits, data),
-    credits = has_rates and (tonumber(data.credits) or 0) or nil,
+    credits = has_priced and (tonumber(data.credits) or 0) or nil,
+    cost_status = has_priced and status or (status == 'monetary_estimated' and 'token_proxy' or status),
+    credits_complete = complete,
+    partial_requests = tonumber(data.partial_requests) or 0,
+    missing_usage_requests = tonumber(data.missing_usage_requests) or 0,
+    unpriced_tokens = tonumber(data.unpriced_tokens) or 0,
     tokens = Monthly.tokens(data, self.config.limits.budget_counts),
-    rates = has_rates,
+    rates = has_priced,
   }
 end
 
@@ -2757,9 +2960,10 @@ function Controller:_check_monthly()
   local m = self:monthly()
   local warn_at = tonumber(l.budget_warn_at) or 0.8
   self.monthly_warned = self.monthly_warned or {}
+  local credit_label = m.credits_complete and 'credits (estimate)' or 'credits (partial estimate; excludes unknown/unpriced spend)'
   local checks = {
     { 'monthly_credits', m.budget.credits, m.credits, function(n)
-      return Usage.format_credits(n) .. ' credits (estimate)'
+      return Usage.format_credits(n) .. ' ' .. credit_label
     end },
     { 'monthly_tokens', m.budget.tokens, m.tokens, function(n)
       return Usage.k(math.floor(n + 0.5)) .. ' tokens'
@@ -2790,8 +2994,9 @@ function Controller:_check_budgets()
   for _, kind in ipairs({ 'tokens', 'credits', 'session_tokens' }) do
     local max, used = b[kind], u[kind]
     if max and used then
+      local task_credit_label = u.credits_complete and 'credits (estimate)' or 'credits (partial estimate; excludes unknown/unpriced spend)'
       local fmt = kind == 'credits' and function(n)
-        return Usage.format_credits(n) .. ' credits (estimate)'
+        return Usage.format_credits(n) .. ' ' .. task_credit_label
       end or function(n)
         return Usage.k(math.floor(n + 0.5)) .. ' tokens'
       end
@@ -3268,6 +3473,13 @@ function Controller:_loop(gen)
       end
       if note then
         table.insert(self.session.messages, { role = 'user', content = note, injected = true })
+      end
+      -- Safe-boundary execution transition: ONLY after every tool_call in this
+      -- turn has committed its tool result to session.messages.
+      if self.task and self.task.pending_transition then
+        local tr = self.task.pending_transition
+        self.task.pending_transition = nil
+        require('coagent.agent.execution_router').apply_transition(self, tr)
       end
     end
     self:save()
@@ -4103,7 +4315,10 @@ function Controller:_request(gen)
   local term_key = term and (':' .. tostring(term.tag) .. ':' .. tostring(term.root) .. ':' .. (term.shared and '1' or '0')) or ''
   local Research = require('coagent.agent.research')
   local research_cfg = Research.resolve(self.config, self.session)
-  local key = Harness.signature(self.config, self.session) .. ':' .. Research.signature(self.config, self.session) .. ':' .. (planning and 'plan' or mode) .. term_key
+  local ExecutionProfile = require('coagent.agent.execution_profile')
+  local Consultation = require('coagent.agent.consultation')
+  local exec_sig = ExecutionProfile.signature(self.task.execution_profile)
+  local key = Harness.signature(self.config, self.session) .. ':' .. Research.signature(self.config, self.session) .. ':' .. exec_sig .. ':' .. (planning and 'plan' or mode) .. term_key
   if not self.task.system_prompt or self.task.system_mode ~= key then
     local prompt_opts = {
       root = self.ws.root,
@@ -4116,6 +4331,7 @@ function Controller:_request(gen)
       lead = self:roles().lead and not self.task.strong and not self.task.model_override,
       lead_hands = self:roles().lead_hands,
       lead_roles = self:roles(),
+      execution_profile = self.task.execution_profile,
       todo = not planning and hfeatures.todo and require('coagent.agent.todo').enabled(self.config),
       research = research_cfg,
       features = hfeatures,
@@ -4139,6 +4355,8 @@ function Controller:_request(gen)
     self:notice('info', string.format('Strict supervision: the plan phase runs on the advisor model %s; execution returns to %s. Each switch costs a one-time prompt-cache miss.', model, self:model()))
   end
   local forced = self.task.forced_tools
+  local consult_on = Consultation.enabled(self)
+  local dyn_on = roles.dynamic_transition == true and not planning
   local tools = vim.tbl_filter(function(t)
     if t.name == 'explore' and not roles.explorer then
       return false
@@ -4152,7 +4370,13 @@ function Controller:_request(gen)
     if t.name == 'worker' and not roles.lead then
       return false
     end
-    if t.name == 'task_board' and not (roles.lead and require('coagent.agent.task_board').enabled(self.config)) then
+    if t.name == 'task_board' and not ((roles.lead or consult_on) and require('coagent.agent.task_board').enabled(self.config)) then
+      return false
+    end
+    if t.name == 'consult' and not (consult_on and not self:_is_lead_call()) then
+      return false
+    end
+    if t.name == 'execution_control' and not dyn_on then
       return false
     end
     -- (also for document pages, with documents.enabled)
@@ -4168,6 +4392,8 @@ function Controller:_request(gen)
       planning = planning,
       lead = roles.lead,
       explorer = roles.explorer,
+      consultation = consult_on,
+      dynamic_transition = dyn_on,
       loop = self.loop and self.loop:active() or false,
     }) then
       return false
@@ -4542,6 +4768,9 @@ function Controller:_tool_ctx(item, gen)
     worker = self:roles().lead and function(args)
       return require('coagent.agent.worker').run(self, gen, args, item)
     end or nil,
+    consult = require('coagent.agent.consultation').enabled(self) and function(args)
+      return require('coagent.agent.consultation').run(self, gen, args)
+    end or nil,
     -- not for the worker's own calls (it is not offered there)
     read_images = not self.worker_item and function(args)
       return require('coagent.agent.worker').read_images(self, gen, args)
@@ -4656,11 +4885,14 @@ function Controller:_execute(gen, tc)
     return fail('denied', 'DENIED: ' .. tc.name .. ' is not available in ' .. self.permissions:effective_mode() .. ' mode.')
   end
   local Harness = require('coagent.agent.harness')
+  local roles_exec = self:roles()
   if not Harness.allows_tool(tool.name, tool.kind, self.permissions:effective_mode(), self.config, {
     session = self.session,
     planning = self.task and self.task.planning or false,
-    lead = self:roles().lead,
-    explorer = self:roles().explorer,
+    lead = roles_exec.lead,
+    explorer = roles_exec.explorer,
+    consultation = require('coagent.agent.consultation').enabled(self),
+    dynamic_transition = roles_exec.dynamic_transition == true and not (self.task and self.task.planning),
     loop = self.loop and self.loop:active() or false,
   }) then
     local group = Harness.TOOL_GROUPS[tc.name]
@@ -4971,6 +5203,9 @@ function Controller:_execute(gen, tc)
   if tool.kind == 'write' and res.ok then
     t.edit_seq = t.seq
     t.fail_counts, t.call_counts = {}, {}
+    if type(prepared) == 'table' and type(prepared.path) == 'table' and prepared.path.rel and require('coagent.agent.task_board').enabled(self.config) then
+      require('coagent.agent.task_board').update_context(t, { applied_changes = { prepared.path.rel } })
+    end
   elseif not (res.meta and res.meta.waiting) then
     -- (waiting for a running process again is progress, not a loop)
     -- The same call with the same RESULT is a loop; a different result (a
@@ -4997,6 +5232,28 @@ function Controller:_execute(gen, tc)
   end
   if tool.name == 'run_command' then
     table.insert(t.checks, { seq = t.seq, ok = res.ok, command = prepared.command, summary = res.summary })
+    if require('coagent.agent.task_board').enabled(self.config) then
+      require('coagent.agent.task_board').update_context(t, {
+        verification_result = string.format('%s (%s): %s', tostring(prepared.command or 'cmd'), res.ok and 'PASS' or 'FAIL', tostring(res.summary or '')),
+      })
+    end
+  end
+  if tool.name == 'consult' and not self.worker_item and res.ok and type(res.meta) == 'table' and res.meta.escalate == true then
+    -- Primary model (consultative mode) escalated: evaluate safe-boundary takeover
+    local ExecutionRouter = require('coagent.agent.execution_router')
+    local eval_res = ExecutionRouter.evaluate_transition(self, {
+      action = 'escalate',
+      consultant_recommended = true,
+      reason = (res.meta.escalation and res.meta.escalation.question) or 'consultation escalated to strong model',
+    })
+    if eval_res.approved and eval_res.target_profile then
+      t.pending_transition = {
+        action = 'escalate',
+        target_profile = eval_res.target_profile,
+        reason = eval_res.reason,
+        handoff_summary = res.meta.escalation and res.meta.escalation.decision or nil,
+      }
+    end
   end
   if tool.name == 'use_skill' and res.ok and prepared.skill then
     self:_activate_skill(prepared.skill)

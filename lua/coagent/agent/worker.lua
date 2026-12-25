@@ -19,11 +19,14 @@ local M = {}
 
 M.ROLE = [[
 <worker_role>
-You are a WORKER for a lead engineer (a stronger model) who planned this work and will check your result.
-- Do exactly the assigned work, nothing more: no unrelated refactoring, renaming or reformatting.
+You are a WORKER collaborating with a lead engineer (a stronger model) who sets goals, constraints, and decision boundaries and verifies results.
+- Stay focused on the assigned work: no unrelated refactoring, renaming, or reformatting.
 - Read the code you change first (read_file); keep the project's conventions. If the file already matches the
   requested state (or an earlier edit_file in this assignment already applied the change), do NOT call edit_file again
   with identical text — skip directly to verification and report that it is already in place.
+- You may make local implementation and design choices autonomously when they fit the assignment, constraints, and
+  shared Task Context (`task_board`). Weigh the impact of being wrong against the cost of consulting: do NOT consult
+  for easily reversible local details or facts you can verify by reading files/tests.
 - Work autonomously end-to-end: run the real checks/commands the assignment names directly (skip redundant environment
   probes like `which`/`--version`/`import` checks or throwaway smoke scripts), diagnose failures, fix what your change
   broke, and re-run until `done_when` passes.
@@ -31,21 +34,36 @@ You are a WORKER for a lead engineer (a stronger model) who planned this work an
   delete_file, and stop background processes you started with stop_process (not `kill`/`pkill`). If a command is
   blocked by policy/judge due to phrasing (e.g., `/tmp`, `rm`, `kill`), adapt to a clean workspace-local command or
   built-in tool and continue instead of giving up.
-- Only stop early if the assignment is genuinely impossible or needs a real design decision (approach, trade-off, data
-  or metric choices) that was not specified.
+{{CONSULT_GUIDANCE}}
 - When done (or blocked) reply WITHOUT tool calls with a short report:
   1. what you changed and why: path:line with a short verbatim quote (1-3 lines) of the key lines,
   2. what you ran and the results (exit codes, key numbers, error lines),
   3. for an investigation: the places found as path:line, each with a short verbatim quote,
-  4. anything left, uncertain or deviating from the assignment.
+  4. anything left, uncertain, assumed, or deviating from the assignment.
 </worker_role>]]
+
+M.WORKER_CONSULT_ON = [[
+- Shared context & consultation: check `task_board` (`CTX-REQUEST`, `CTX-SPEC`, `CTX-PLAN`, `B-*`) first when you need
+  original requirements or prior decisions. When you hit a high-impact design trade-off, specification contradiction,
+  genuine ambiguity, or blocker you cannot resolve locally, call `consult` with concise observed evidence (`path:line`,
+  what you attempted, and `impact_if_wrong`; include `alternatives` only when meaningful options exist) so the
+  consultant does not repeat your investigation. Use `request_handover: true` only when the subtask should be escalated
+  back to the Main Lead.]]
+
+M.WORKER_CONSULT_OFF = [[
+- Only stop early if the assignment is genuinely impossible or needs a real design decision (approach, trade-off, data
+  or metric choices) that was not specified.]]
 
 --- Worker role prompt tailored to the active harness feature flags so workers
 --- are never instructed to call tools disabled in the current harness.
 ---@param features table?
+---@param opts {consultation:boolean?}?
 ---@return string
-function M.worker_role(features)
-  local text = M.ROLE
+function M.worker_role(features, opts)
+  local consult_on = not opts or opts.consultation ~= false
+  local text = M.ROLE:gsub('{{CONSULT_GUIDANCE}}', function()
+    return vim.trim(consult_on and M.WORKER_CONSULT_ON or M.WORKER_CONSULT_OFF)
+  end)
   if type(features) ~= 'table' then
     return text
   end
@@ -66,19 +84,17 @@ end
 
 M.LEAD = [[
 <lead_role>
-You LEAD this task with a worker (a cheaper model) at your disposal through the `worker` tool. You plan, decide
-and verify; the worker implements and runs.
+You LEAD this task with a worker (a cheaper model) at your disposal through the `worker` tool. You set direction,
+constraints, and decision boundaries, and verify outcomes; the worker investigates, implements, and verifies.
 - Delegate meaningful chunks: implementing a change across one or a few files, running and fixing tests, preparing
-  and starting an experiment, collecting results. Give each assignment the goal, the files and functions involved,
-  the decisions you made (approach, names, parameters), the intent (`intent`: why this approach), any rejected
-  alternatives or off-limits changes (`rejected`), and the exact checks that define done (`done_when`). Only put
-  constraints in `rejected` that still apply to the current user request — never carry over superseded or
-  phase-specific constraints from earlier turns (e.g., an earlier "no retraining" constraint once the user asks
-  to train).
-  Each assignment is self-contained: the worker sees only what you write, the project's shared context (AGENTS.md and
-  ledger digest), and titles on the shared `task_board`.
-- Make each assignment DECISION COMPLETE: the worker chooses nothing - not the approach, names, interfaces,
-  parameters or what to do on an edge case. Decide (or investigate) first; a worker left to guess costs a retry.
+  and starting an experiment, collecting results. Give each assignment the goal, key constraints, important decision
+  boundaries, the files/areas involved, the intent (`intent`: why this direction), any rejected alternatives or
+  off-limits changes (`rejected`), and the exact checks that define done (`done_when`). Only put constraints in
+  `rejected` that still apply to the current user request — never carry over superseded or phase-specific constraints
+  from earlier turns (e.g., an earlier "no retraining" constraint once the user asks to train).
+  Each assignment sees what you write, the project's shared context (AGENTS.md and ledger digest), and an index of
+  the shared `task_board` (including read-only `CTX-REQUEST` / `CTX-SPEC` / `CTX-PLAN` and shared `B-*` notes).
+{{DELEGATION_POLICY}}
 - For larger or risky multi-file work where the worker must inspect details first, you may pass `plan_only: true`:
   the worker runs read-only, returns a short 3-6 line edit plan, and you then approve/adjust it with
   `continue_previous: true` (keeping the files it already read in its context). Skip `plan_only` for small, clear edits.
@@ -90,9 +106,10 @@ and verify; the worker implements and runs.
   corrective assignment, or fix it yourself, when it is wrong. In follow-up or corrective assignments, state clearly
   which changes are already applied versus still needed so the worker does not try to re-apply completed edits.
 - A new assignment starts a new worker with an empty context, which re-reads what it needs. `continue_previous: true`
-  lets the previous worker go on instead: choose it when the next assignment is a follow-up or a correction on the
-  same files or results and its context (shown in the report) is small next to what a new worker would re-read. Do
-  not choose it for unrelated work, or when the previous worker went wrong in a way its context would repeat.
+  lets the previous worker go on instead: choose it when the next assignment is a follow-up, an answer to a worker
+  escalation, or a correction on the same files or results and its context (shown in the report) is small next to what
+  a new worker would re-read. Do not choose it for unrelated work, or when the previous worker went wrong in a way its
+  context would repeat.
 - Images: you get the user's images by name only (each would cost your input on every step). Give a worker the ones
   it must look at with `images`. For what you need from an image yourself, `read_images` has the worker model write
   notes; reader "self" (your model, at its rate, once) only when the reading needs your judgement.
@@ -100,11 +117,27 @@ and verify; the worker implements and runs.
   reports quote the lines as path:line), then read a narrow range yourself when it matters - the critical lines (loss,
   metric, data split, an interface), a quote that looks wrong; read_symbol reads one function or class by name.
   Your reads are limited per call and per task.
-- Decisions stay with you: the approach, evaluation protocol, metrics, what to try next.
+- High-level decisions stay with you: architecture, evaluation protocol, metrics, what to try next.
 - Drive the task to verified completion autonomously: group cohesive edits and their verification into one worker
   assignment rather than micro-delegating single-step probes, skip unnecessary intermediate check-ins with the user,
   and iterate (inspect diff/results -> refine -> verify) until the user's goal passes end-to-end.
 </lead_role>]]
+
+M.DELEGATION_COLLABORATIVE = [[
+- Act as an Assignment Director maximizing the worker's autonomous execution:
+  - For simple, clear edits, a concise `task`, `files`, and `done_when` is sufficient.
+  - For complex or multi-file work, supply a structured `assignment_spec` (`objective`, `intent`, `scope`,
+    `context_refs`, `constraints`, `design_decisions` vs `decision_boundaries`, `dependencies`,
+    `acceptance_criteria`, `verification_methods`, `expected_output`) so key context is never dropped.
+  - Reference shared `CTX-REQUEST` / `CTX-SPEC` / `B-*` entries via `context_refs` instead of duplicating full
+    requirements; separate your settled `design_decisions` from `decision_boundaries` where the worker decides locally;
+    do not over-constrain implementation details.
+  - The worker can call `consult` when facing high-impact ambiguity, contradictions, or design trade-offs. If a worker
+    pauses for a Main Lead decision, respond concisely and resume it with `continue_previous: true`.]]
+
+M.DELEGATION_FIXED = [[
+- Make each assignment self-contained and specify the key choices (approach, names, interfaces, parameters, edge cases)
+  up front since bidirectional consultation is disabled in this configuration.]]
 
 M.HANDS = {
   -- roles.lead_hands = true
@@ -131,6 +164,10 @@ M.STRONG = [[
 ---@return string
 function M.lead_prompt(hands, roles)
   local strong = ''
+  local consult_on = not (roles and roles.worker_opts and roles.worker_opts.consultation == false)
+  if roles and roles.consultation_enabled ~= nil then
+    consult_on = roles.consultation_enabled == true
+  end
   if roles and roles.worker_strong_model then
     local o = roles.worker_strong
     local after = {}
@@ -145,7 +182,9 @@ function M.lead_prompt(hands, roles)
       #after > 0 and table.concat(after, ' and after ') or 'nothing (only on your request)',
       n == 0 and 'never (it is off)' or (n == 1 and 'once' or (n .. ' times')))
   end
-  return (M.LEAD:gsub('{{HANDS}}', function()
+  return (M.LEAD:gsub('{{DELEGATION_POLICY}}', function()
+    return vim.trim(consult_on and M.DELEGATION_COLLABORATIVE or M.DELEGATION_FIXED)
+  end):gsub('{{HANDS}}', function()
     return hands and M.HANDS.on or M.HANDS.off
   end):gsub('{{STRONG}}', function()
     return strong
@@ -217,14 +256,16 @@ local function record(ctrl, model, ok)
 end
 
 -- tools a worker does not get (no nesting, no lead-level orchestration)
-local EXCLUDE = { worker = true, explore = true, delegate = true, loop_control = true, read_images = true, todo = true }
+local EXCLUDE = { worker = true, explore = true, delegate = true, loop_control = true, read_images = true, todo = true, execution_control = true }
 
 ---@param ctrl Coagent.Controller
 ---@param plan_only boolean?
 local function tools_for(ctrl, plan_only)
   local Harness = require('coagent.agent.harness')
   local TaskBoard = require('coagent.agent.task_board')
+  local Consultation = require('coagent.agent.consultation')
   local mode = plan_only and 'readonly' or ctrl.permissions:effective_mode()
+  local consult_on = Consultation.enabled(ctrl)
   local out = {}
   for _, s in
     ipairs(ctrl.registry:schemas(function(kind)
@@ -239,10 +280,12 @@ local function tools_for(ctrl, plan_only)
       not EXCLUDE[s.name]
       and not (s.name == 'use_skill' and not (ctrl.task and ctrl.task.skills_section))
       and not (s.name == 'task_board' and not TaskBoard.enabled(ctrl.config))
+      and not (s.name == 'consult' and not consult_on)
       and (not tool or Harness.allows_tool(s.name, tool.kind, mode, ctrl.config, {
         session = ctrl.session,
         planning = plan_only == true,
         lead = true,
+        consultation = consult_on,
       }))
     then
       table.insert(out, s)
@@ -252,31 +295,44 @@ local function tools_for(ctrl, plan_only)
 end
 
 --- The assignment as the worker's first message.
+--- Uses structured AssignmentSpec formatting when structured fields are
+--- provided, and preserves the concise legacy format for simple tasks.
 local function brief(args, opts)
   opts = opts or {}
-  local parts = { 'Assignment from the lead:\n' .. vim.trim(tostring(args.task or '')) }
-  if type(args.intent) == 'string' and vim.trim(args.intent) ~= '' then
-    table.insert(parts, 'Intent (why this approach): ' .. vim.trim(args.intent))
-  end
-  local rejected = {}
-  if type(args.rejected) == 'table' then
-    for _, item in ipairs(args.rejected) do
-      local s = vim.trim(tostring(item or ''))
-      if s ~= '' then
-        table.insert(rejected, '- ' .. s)
-      end
+  local AssignmentSpec = require('coagent.agent.assignment_spec')
+  local spec, is_structured = AssignmentSpec.from_worker_args(args)
+  local parts
+  if is_structured then
+    parts = { 'Assignment Spec from the lead:\n' .. AssignmentSpec.format(spec) }
+    -- Keep legacy done_when wording if caller also supplied it outside acceptance_criteria
+    if type(args.done_when) == 'string' and vim.trim(args.done_when) ~= '' and not parts[1]:find(vim.trim(args.done_when), 1, true) then
+      table.insert(parts, 'Done when: ' .. vim.trim(args.done_when))
     end
-  elseif type(args.rejected) == 'string' and vim.trim(args.rejected) ~= '' then
-    table.insert(rejected, '- ' .. vim.trim(args.rejected))
-  end
-  if #rejected > 0 then
-    table.insert(parts, 'Rejected alternatives / do not do:\n' .. table.concat(rejected, '\n'))
-  end
-  if type(args.files) == 'table' and #args.files > 0 then
-    table.insert(parts, 'Files involved: ' .. table.concat(vim.tbl_map(tostring, args.files), ', '))
-  end
-  if type(args.done_when) == 'string' and vim.trim(args.done_when) ~= '' then
-    table.insert(parts, 'Done when: ' .. vim.trim(args.done_when))
+  else
+    parts = { 'Assignment from the lead:\n' .. vim.trim(tostring(args.task or spec.objective or '')) }
+    if type(args.intent) == 'string' and vim.trim(args.intent) ~= '' then
+      table.insert(parts, 'Intent (why this approach): ' .. vim.trim(args.intent))
+    end
+    local rejected = {}
+    if type(args.rejected) == 'table' then
+      for _, item in ipairs(args.rejected) do
+        local s = vim.trim(tostring(item or ''))
+        if s ~= '' then
+          table.insert(rejected, '- ' .. s)
+        end
+      end
+    elseif type(args.rejected) == 'string' and vim.trim(args.rejected) ~= '' then
+      table.insert(rejected, '- ' .. vim.trim(args.rejected))
+    end
+    if #rejected > 0 then
+      table.insert(parts, 'Rejected alternatives / do not do:\n' .. table.concat(rejected, '\n'))
+    end
+    if type(args.files) == 'table' and #args.files > 0 then
+      table.insert(parts, 'Files involved: ' .. table.concat(vim.tbl_map(tostring, args.files), ', '))
+    end
+    if type(args.done_when) == 'string' and vim.trim(args.done_when) ~= '' then
+      table.insert(parts, 'Done when: ' .. vim.trim(args.done_when))
+    end
   end
   if opts.plan_only then
     table.insert(parts, '[PLAN ONLY — read-only pass: inspect only the files needed, make NO edits and run NO commands. '
@@ -540,6 +596,8 @@ function M.run(ctrl, gen, args, item)
   local Harness = require('coagent.agent.harness')
   local Prompt = require('coagent.agent.prompt')
   local TaskBoard = require('coagent.agent.task_board')
+  local Consultation = require('coagent.agent.consultation')
+  local consult_on = Consultation.enabled(ctrl)
   local hfeatures = Harness.features(ctrl.config, ctrl.session)
   local prompt_opts = {
     root = ctrl.ws.root,
@@ -552,13 +610,22 @@ function M.run(ctrl, gen, args, item)
     terminal = ctrl:attached_terminal(),
   }
   local base_prompt = hfeatures.prompt_style == 'compact' and Prompt.build_minimal(prompt_opts) or Prompt.build(prompt_opts)
-  local system_parts = { base_prompt, M.worker_role(hfeatures) }
+  local system_parts = { base_prompt, M.worker_role(hfeatures, { consultation = consult_on }) }
   local ledger_digest = worker_ledger_digest(ctrl)
   if ledger_digest then
     table.insert(system_parts, ledger_digest)
   end
   local system = table.concat(system_parts, '\n\n')
   local t = ctrl.task
+  local AssignmentSpec = require('coagent.agent.assignment_spec')
+  local assignment_spec, assignment_structured = AssignmentSpec.from_worker_args(args)
+  local consults_before = (t and t.consultations and #t.consultations) or 0
+  local tokens_before = (t and t.usage and t.usage.tokens) or 0
+  if t and TaskBoard.enabled(ctrl.config) then
+    TaskBoard.sync_from_controller(ctrl, {
+      current_assignment = assignment_spec,
+    })
+  end
   local messages, notes, continued, fresh_why = nil, nil, false, nil
   local last_worker = t and t.last_worker
   local board_index = TaskBoard.enabled(ctrl.config) and TaskBoard.index(t) or nil
@@ -612,8 +679,10 @@ function M.run(ctrl, gen, args, item)
       messages = last_worker.messages
       notes = last_worker.notes
       continued = true
-      table.insert(messages, with_images({ role = 'user', content = 'Next assignment from the lead (you keep the context above: re-read a file only if it may '
-        .. 'have changed since, or for lines you have not seen):\n\n' .. assignment() }))
+      local resume_hdr = last_worker.escalated
+          and 'Lead response to your consultation (you keep the context above; do NOT re-apply edits that are already in place):\n\n'
+        or 'Next assignment from the lead (you keep the context above: re-read a file only if it may have changed since, or for lines you have not seen):\n\n'
+      table.insert(messages, with_images({ role = 'user', content = resume_hdr .. assignment() }))
     else
       fresh_why = why
     end
@@ -630,6 +699,8 @@ function M.run(ctrl, gen, args, item)
   local before = ctrl:_snapshot_files()
   local actions, report, steps, stopped, ended = {}, nil, 0, nil, nil
   local hit_limit, cmd_failed = false, false -- for the stronger worker: how it went
+  local escalated_info = nil
+  local qa_notes = {}
   local last_input
   local prev, prev_notes = ctrl.worker_item, ctrl.worker_notes
   ctrl.worker_item = item.id
@@ -688,6 +759,9 @@ function M.run(ctrl, gen, args, item)
       local content
       if stopped then
         content = 'NOT EXECUTED: the user stopped the task.'
+      elseif escalated_info then
+        -- Preserve tool_call / tool_result pairing across multi-tool-call batches
+        content = 'PAUSED: waiting for main lead response to consultation; remaining tool call was not executed.'
       elseif EXCLUDE[tc.name] then
         content = 'Error: ' .. tostring(tc.name) .. ' is not available to the worker.'
       elseif plan_only and ctrl.registry:get(tc.name) and ctrl.registry:get(tc.name).kind ~= 'read' then
@@ -705,6 +779,17 @@ function M.run(ctrl, gen, args, item)
         end
         table.insert(actions, string.format('- %s %s%s', STATUS[it.status] or '·', tostring(it.title or tc.name),
           (it.summary and it.summary ~= '') and (' — ' .. util.ellipsize((tostring(it.summary):gsub('\n', ' ')), 120)) or ''))
+        if tc.name == 'consult' and type(it.meta) == 'table' then
+          if it.meta.escalate == true then
+            escalated_info = it.meta.escalation or { question = 'Escalation requested by worker' }
+          elseif it.meta.consultation_mode == 'side_consultation' and it.meta.status == 'answer' then
+            local q_text = it.args and it.args.question or ''
+            table.insert(qa_notes, string.format('- Q: %s -> %s%s',
+              util.ellipsize(tostring(q_text), 120),
+              util.ellipsize(tostring(it.summary or 'answered'), 80),
+              it.meta.board_id and (' [' .. it.meta.board_id .. ']') or ''))
+          end
+        end
         if out.stop then
           stopped = out.stop
         end
@@ -712,13 +797,16 @@ function M.run(ctrl, gen, args, item)
       table.insert(messages, { role = 'tool', tool_call_id = tc.id, content = content or '(no result)' })
     end
     if stopped then
-      ended = 'stopped by the user'
+      ended = type(stopped) == 'string' and stopped or 'stopped by the user'
+      break
+    end
+    if escalated_info then
       break
     end
   end
   done()
   local size = last_input or require('coagent.agent.context').estimate(messages, system)
-  if t and report ~= nil and not stopped and not ended then
+  if t and (report ~= nil or escalated_info ~= nil) and not stopped and not ended then
     -- the lead may hand this worker the next assignment (continue_previous)
     t.last_worker = {
       messages = messages,
@@ -728,6 +816,8 @@ function M.run(ctrl, gen, args, item)
       tokens = size,
       plan_only = plan_only or nil,
       strong_why = strong_why,
+      escalated = escalated_info ~= nil or nil,
+      escalated_question = escalated_info and escalated_info.question or nil,
     }
   end
 
@@ -740,28 +830,73 @@ function M.run(ctrl, gen, args, item)
       table.insert(files, f)
     end
   end
+  if t and #files > 0 and TaskBoard.enabled(ctrl.config) then
+    TaskBoard.update_context(t, { applied_changes = files })
+  end
   local how = continued and 'continued the previous worker' or (fresh_why and ('a new worker: ' .. fresh_why) or nil)
   if plan_only then
     how = 'plan only (read-only)' .. (how and ('; ' .. how) or '')
   end
+  if escalated_info then
+    how = 'paused for lead decision' .. (how and ('; ' .. how) or '')
+  end
   if strong_why then
     how = 'the stronger worker, ' .. strong_why .. (how and ('; ' .. how) or '')
   end
-  local failed = report == nil or ended ~= nil or hit_limit or cmd_failed
-  -- A successful read-only plan_only pass must not reset worker_fails /
-  -- worker_after_critic before the real execution pass runs.
-  if not stopped and (not plan_only or failed) then
+  -- Escalation to Main Lead is NOT a worker execution failure.
+  local failed = (not escalated_info) and (report == nil or ended ~= nil or hit_limit or cmd_failed)
+  -- A successful read-only plan_only pass or a clean escalation must not
+  -- penalize worker_fails / worker_after_critic.
+  if not stopped and not escalated_info and (not plan_only or failed) then
     record(ctrl, model, not failed)
   end
+  local header = escalated_info
+      and string.format('Worker paused for Lead decision (%s, %d step%s%s):', model, steps, steps == 1 and '' or 's', how and ('; ' .. how) or '')
+    or string.format('Worker report (%s, %d step%s%s%s):', model, steps, steps == 1 and '' or 's', how and ('; ' .. how) or '', ended and ('; ' .. ended) or '')
+  local body_text
+  if escalated_info then
+    local elines = {
+      'Category: ' .. tostring(escalated_info.category or 'design_decision'),
+      'Question: ' .. tostring(escalated_info.question or ''),
+    }
+    if escalated_info.decision and escalated_info.decision ~= '' then
+      table.insert(elines, 'Consultant note: ' .. tostring(escalated_info.decision))
+    end
+    if escalated_info.rationale and escalated_info.rationale ~= '' then
+      table.insert(elines, 'Rationale: ' .. tostring(escalated_info.rationale))
+    end
+    if type(escalated_info.evidence) == 'table' and #escalated_info.evidence > 0 then
+      table.insert(elines, 'Evidence: ' .. table.concat(vim.tbl_map(tostring, escalated_info.evidence), '; '))
+    end
+    if type(escalated_info.attempted) == 'table' and #escalated_info.attempted > 0 then
+      table.insert(elines, 'Attempted: ' .. table.concat(vim.tbl_map(tostring, escalated_info.attempted), '; '))
+    end
+    if type(escalated_info.alternatives) == 'table' and #escalated_info.alternatives > 0 then
+      table.insert(elines, 'Alternatives: ' .. table.concat(vim.tbl_map(tostring, escalated_info.alternatives), '; '))
+    end
+    if escalated_info.recommendation and escalated_info.recommendation ~= '' then
+      table.insert(elines, 'Worker recommendation: ' .. tostring(escalated_info.recommendation))
+    end
+    body_text = table.concat(elines, '\n')
+  else
+    body_text = report and vim.trim(report) ~= '' and util.clip(vim.trim(report), opts.max_report_bytes) or '(no report)'
+  end
   local out = {
-    string.format('Worker report (%s, %d step%s%s%s):', model, steps, steps == 1 and '' or 's', how and ('; ' .. how) or '', ended and ('; ' .. ended) or ''),
-    report and vim.trim(report) ~= '' and util.clip(vim.trim(report), opts.max_report_bytes) or '(no report)',
+    header,
+    body_text,
     '',
     'Actions (recorded by coagent):',
     #actions > 0 and table.concat(actions, '\n') or '(none)',
     '',
     'Files changed by the worker: ' .. (#files > 0 and table.concat(files, ', ') or 'none'),
   }
+  if #qa_notes > 0 then
+    table.insert(out, '')
+    table.insert(out, 'Consultations resolved during this assignment:')
+    for _, line in ipairs(qa_notes) do
+      table.insert(out, line)
+    end
+  end
   local function numbers(list)
     return table.concat(vim.tbl_map(function(i)
       return string.format('%d (%s)', i.n, i.label)
@@ -801,13 +936,33 @@ function M.run(ctrl, gen, args, item)
         (after > 0 and ((ctrl.task or {}).worker_fails or 0) >= after) and ('; the next one runs on the stronger worker ' .. roles.worker_strong_model) or ''))
     end
   end
-  if plan_only and report ~= nil and not stopped and not ended then
+  if escalated_info and not stopped and not ended then
+    table.insert(out, '\nThis pause is NOT a worker failure. Answer the question or adjust direction, then call worker with continue_previous: true (or handle it yourself if needed). Already-applied edits shown above do NOT need to be re-applied.')
+  elseif plan_only and report ~= nil and not stopped and not ended then
     table.insert(out, '\nReview this plan; if approved (or with adjustments), call worker with continue_previous: true to execute it without re-reading files.')
   else
     table.insert(out, '\nVerify before going on (the diff above, read_file / git_diff, test output).')
   end
-  local summary = string.format('%d action%s, %d file%s', #actions, #actions == 1 and '' or 's', #files, #files == 1 and '' or 's')
-  return { ok = report ~= nil and not stopped, output = table.concat(out, '\n'), summary = summary, stop = stopped }
+  if t then
+    t.assignment_records = t.assignment_records or {}
+    local consults_after = (t.consultations and #t.consultations) or 0
+    local tokens_after = (t.usage and t.usage.tokens) or tokens_before
+    table.insert(t.assignment_records, {
+      spec = AssignmentSpec.telemetry(assignment_spec, assignment_structured),
+      model = model,
+      steps = steps,
+      continued = continued == true,
+      plan_only = plan_only == true,
+      escalated = escalated_info ~= nil,
+      failed = failed == true,
+      consultations = math.max(0, consults_after - consults_before),
+      files_changed = #files,
+      tokens_delta = math.max(0, tokens_after - tokens_before),
+      ts = os.time(),
+    })
+  end
+  local summary = escalated_info and 'paused: needs lead' or string.format('%d action%s, %d file%s', #actions, #actions == 1 and '' or 's', #files, #files == 1 and '' or 's')
+  return { ok = (report ~= nil or escalated_info ~= nil) and not stopped, output = table.concat(out, '\n'), summary = summary, stop = stopped }
 end
 
 M.tool = {
@@ -822,7 +977,24 @@ M.tool = {
     type = 'object',
     required = { 'task' },
     properties = {
-      task = { type = 'string', description = 'The assignment: goal, context, decisions, constraints.' },
+      task = { type = 'string', description = 'Concise assignment description (sufficient for simple tasks; or use `assignment_spec` for complex tasks).' },
+      assignment_spec = {
+        type = 'object',
+        description = 'Optional structured Assignment Spec for complex/multi-file tasks (stored in CTX-ASSIGNMENT across consultations and transitions).',
+        properties = {
+          objective = { type = 'string', description = 'What the assignment must achieve.' },
+          intent = { type = 'string', description = 'Why this direction was chosen.' },
+          scope = { type = 'array', items = { type = 'string' }, description = 'Files, modules, or areas in scope.' },
+          context_refs = { type = 'array', items = { type = 'string' }, description = 'Shared Task Context / board IDs (e.g. CTX-REQUEST, CTX-SPEC, B-1).' },
+          constraints = { type = 'array', items = { type = 'string' }, description = 'Hard constraints and invariants to preserve.' },
+          design_decisions = { type = 'array', items = { type = 'string' }, description = 'Decisions already settled by the Lead.' },
+          decision_boundaries = { type = 'array', items = { type = 'string' }, description = 'Areas where the Worker is free to decide autonomously.' },
+          dependencies = { type = 'array', items = { type = 'string' }, description = 'Upstream prerequisites or interfaces this work depends on.' },
+          acceptance_criteria = { type = 'array', items = { type = 'string' }, description = 'Concrete criteria that define completion.' },
+          verification_methods = { type = 'array', items = { type = 'string' }, description = 'Exact tests, commands, or checks to run.' },
+          expected_output = { type = 'string', description = 'Expected artifacts or report summary.' },
+        },
+      },
       intent = { type = 'string', description = 'Why this change/approach was chosen (keeps the worker aligned on details and edge cases).' },
       rejected = {
         type = 'array',
@@ -864,11 +1036,14 @@ M.tool = {
     },
   },
   title = function(args)
-    return 'Worker: ' .. util.ellipsize((tostring(args.task or ''):gsub('%s+', ' ')), 70)
+    local label = (type(args.assignment_spec) == 'table' and args.assignment_spec.objective) or args.task or ''
+    return 'Worker: ' .. util.ellipsize((tostring(label):gsub('%s+', ' ')), 70)
   end,
   prepare = function(args, ctx)
-    if type(args.task) ~= 'string' or vim.trim(args.task) == '' then
-      return nil, 'task is required'
+    local has_task = type(args.task) == 'string' and vim.trim(args.task) ~= ''
+    local has_obj = type(args.assignment_spec) == 'table' and type(args.assignment_spec.objective) == 'string' and vim.trim(args.assignment_spec.objective) ~= ''
+    if not has_task and not has_obj then
+      return nil, 'task (or assignment_spec.objective) is required'
     end
     if not ctx.worker then
       return nil, 'there is no worker (roles.preset = "lead")'

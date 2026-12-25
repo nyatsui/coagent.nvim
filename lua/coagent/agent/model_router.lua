@@ -69,6 +69,17 @@ function M.resolve_config(config, session)
       roi_halt_evals = 12,
       auto_branch = false, -- automatic post-task Method C branching (opt-in; Method B partial is light)
     },
+    execution = {
+      enabled = false,
+      objective = 'balanced',
+      profiles = {
+        single = true,
+        lead_worker = true,
+        consultative = true,
+      },
+      dynamic_transition = true,
+      model_initiated_consultation = true,
+    },
   }, c, s)
   if not M.valid_mode(out.mode) then
     out.mode = 'disabled'
@@ -263,12 +274,14 @@ function M.select(ctx)
       current_versions[id] = info.version
     end
   end
+  local rates = ctx.config and ctx.config.usage and ctx.config.usage.rates or nil
   local stats = ledger and ledger:model_stats({
     task_class = task_class,
     difficulty = difficulty,
     role = role,
     current_versions = current_versions,
     stale_weight = cfg.stale_version_weight,
+    current_rates = rates,
   }) or {}
 
   -- Fallback from (task_class, difficulty, role) -> (task_class, role) -> (role)
@@ -283,6 +296,7 @@ function M.select(ctx)
       role = role,
       current_versions = current_versions,
       stale_weight = cfg.stale_version_weight,
+      current_rates = rates,
     })
     stats_scope = 'task_class'
     for _, m in ipairs(candidates) do
@@ -294,6 +308,7 @@ function M.select(ctx)
       role = role,
       current_versions = current_versions,
       stale_weight = cfg.stale_version_weight,
+      current_rates = rates,
     })
     stats_scope = 'role_fallback'
     for _, m in ipairs(candidates) do
@@ -301,9 +316,10 @@ function M.select(ctx)
     end
   end
 
-  -- Choose a single consistent cost basis across candidates
-  local rates = ctx.config and ctx.config.usage and ctx.config.usage.rates or nil
-  local default_rank = ModelCritic.relative_cost_rank(default_model, { rates = rates, model_infos = ctx.model_infos })
+  -- Choose a single consistent cost basis across candidates (never mix USD
+  -- credits with legacy multipliers or dimensionless heuristics).
+  local uniform_ranks = ModelCritic.compare_cost_ranks(candidates, { rates = rates, model_infos = ctx.model_infos })
+  local default_rank = uniform_ranks[default_model] or 1.0
   local all_credits, all_mult, all_tokens = true, true, true
   for _, m in ipairs(candidates) do
     local s = stats[m]
@@ -331,7 +347,7 @@ function M.select(ctx)
     elseif cost_basis == 'tokens' then
       c = s.avg_tokens
     else
-      c = ModelCritic.relative_cost_rank(m, { rates = rates, model_infos = ctx.model_infos })
+      c = uniform_ranks[m]
     end
     raw_costs[m] = c or 1.0
     if raw_costs[m] > max_c then
@@ -388,7 +404,7 @@ function M.select(ctx)
     local q_post = (prior_n * prior_q + qsum) / (prior_n + qw)
     local u = RoutingLedger.utility(q_post, raw_costs[m], raw_ms[m], weights, ref_c, ref_t)
     local bonus = ucb_c * math.sqrt(math.log(total_emp + 2) / (w + 1))
-    local m_rank = ModelCritic.relative_cost_rank(m, { rates = rates, model_infos = ctx.model_infos })
+    local m_rank = uniform_ranks[m] or 1.0
     -- Cold-start safety: do not blindly downgrade to an unverified (w == 0) cheaper
     -- model before counterfactual/empirical observation confirms it meets quality floor.
     local unverified_downgrade = (w == 0) and (m ~= default_model) and (m_rank < default_rank)
@@ -516,7 +532,16 @@ function M.status_report(ctrl)
   }
   if last then
     table.insert(lines, string.format('- **Last decision**: `%s` (%s/%s, p=%.2f) — %s',
-      tostring(last.model), tostring(last.task_class), tostring(last.difficulty), tonumber(last.selection_prob) or 1.0, tostring(last.reason)))
+      tostring(last.profile and last.profile.label or last.model), tostring(last.task_class), tostring(last.difficulty), tonumber(last.selection_prob) or 1.0, tostring(last.reason)))
+  end
+  if cfg.execution and cfg.execution.enabled then
+    local ExecRouter = require('coagent.agent.execution_router')
+    table.insert(lines, string.format('- **Execution routing**: `enabled` (objective=`%s`, dynamic_transition=`%s`, consultation=`%s`)',
+      tostring(cfg.execution.objective or 'balanced'),
+      tostring(cfg.execution.dynamic_transition == true),
+      tostring(cfg.execution.model_initiated_consultation ~= false)))
+    table.insert(lines, '')
+    table.insert(lines, ExecRouter.format_execution_report(ctrl))
   end
   return table.concat(lines, '\n')
 end

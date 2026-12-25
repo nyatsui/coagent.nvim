@@ -45,18 +45,23 @@ if not out_dir or vim.trim(out_dir) == '' then
   out_dir = nil
 end
 
-local run_fn = suite == 'routing' and Eval.run_routing_comparison
-  or (suite == 'research' and Eval.run_research_comparison
-    or (suite == 'director' and Eval.run_director_comparison or Eval.run))
+local is_exec_routing = (suite == 'execution' or suite == 'execution_routing')
+local run_fn = is_exec_routing and Eval.run_execution_routing_comparison
+  or (suite == 'routing' and Eval.run_routing_comparison
+    or (suite == 'research' and Eval.run_research_comparison
+      or (suite == 'director' and Eval.run_director_comparison or Eval.run)))
 local report = run_fn({
   mode = mode,
   conditions = split_env('EVAL_CONDITIONS'),
   tasks = split_env('EVAL_TASKS'),
   out_dir = out_dir,
   model = vim.env.EVAL_MODEL,
+  strong_model = vim.env.EVAL_STRONG_MODEL,
+  cheap_model = vim.env.EVAL_CHEAP_MODEL,
 })
 
-local md = suite == 'routing' and require('coagent.eval.routing').format_markdown(report) or Eval.format_markdown(report)
+local md = is_exec_routing and require('coagent.eval.execution_routing').format_markdown(report)
+  or (suite == 'routing' and require('coagent.eval.routing').format_markdown(report) or Eval.format_markdown(report))
 io.stdout:write(md)
 if out_dir then
   io.stdout:write(string.format('\nWrote %s/results.json and %s/report.md\n', out_dir, out_dir))

@@ -342,3 +342,81 @@ Recording `selection_prob` is **necessary but NOT sufficient** for unbiased Off-
 - **CopilotChat foreground concurrency**: Live branching rollouts run via `headless = true` after primary completion to avoid aborting active foreground chats.
 - **Mid-task external/process state**: Arbitrary mid-shell-session memory/GPU-process restoration is marked `incomparable` or `approximate` rather than faked.
 - **Future extensions**: Doubly Robust OPE simulator over `stochastic_positive_support` records, contextual LinUCB once >100 empirical tasks accumulate per project, and automatic model-catalog drift alerts.
+
+---
+
+## Counterfactual Execution Routing (Topologies, Consultation & Dynamic Transitions)
+
+Extends Budget-Aware Counterfactual Model Routing beyond single-model selection so coagent optimizes **execution topology** and **mid-task cross-model collaboration** as first-class routing policies.
+
+### 1. Three Independent Concepts
+
+- **Execution Profile** (`lua/coagent/agent/execution_profile.lua`): Initial task-scoped topology (`single_cheap`, `single_strong`, `lead_worker`, `consultative`) with canonical deterministic `profile.id`, model roles, reasoning efforts, consultation toggle, and review policy. Overlaid onto `Controller:roles()` for the running task only — never mutating `session.roles` or `session.model`.
+- **Execution Action** (`lua/coagent/agent/execution_router.lua`): Mid-task decision (`continue`, `investigate_more`, `consult`, `delegate`, `escalate`, `switch_model`, `switch_topology`), proposed by the executing model at decision boundaries (never by an expensive per-step Router LLM) and evaluated via remaining-cost vs. terminal-quality utility including cache-invalidation and handoff overhead. Applied strictly at safe loop boundaries after all tool results commit.
+- **Execution Trajectory**: Ordered record of initial profile, consultations, and safe-boundary transitions stored in the Routing Ledger. Model-initiated transitions record `selection_prob = nil` rather than fabricating OPE propensities.
+
+### 2. Shared Task Context & Bidirectional Consultation
+
+- **Protected Read-Only Task Context (`task_board.lua`)**: Separates immutable `CTX-REQUEST` (untruncated original user request + chronological follow-ups), `CTX-SPEC` (Prompt Director Task Spec), `CTX-PLAN` (approved plan), `CTX-ASSIGNMENT`, `CTX-CHANGES`, and `CTX-RESULTS` from model-authored `B-*` notes. Models receive a compact index lazily and cannot overwrite `CTX-*` entries; follow-up user instructions bump `revision` and flag earlier `B-*` decisions as stale.
+- **General Consultation Engine (`consultation.lua`, `consult` tool)**: Usable by Workers (`lead_worker`) and primary models (`consultative`) with no arbitrary fixed per-assignment/per-task query count caps (bounded by existing task/session/monthly budgets and account limits):
+  1. **Local retrieval (0 LLM calls)**: Deduplicates identical queries under unchanged `(revision, edit_seq)` and resolves pure `missing_info` lookups from `CTX-*` / fresh `B-*` decisions.
+  2. **Side consultation (`role = 'consultation'`, `tools = {}`)**: Non-recursive bounded-context call returning structured JSON (`status`: `answer` | `needs_lead` | `needs_information`). Cannot alter the user request or established Lead decisions.
+  3. **Main Lead escalation / handover**: Pauses Worker cleanly preserving multi-tool-call pairing (`tool_call_id` integrity), without incrementing `worker_fails`, while preserving `continue_previous: true` and already-applied edits.
+
+### 3. Official Pricing Table, Lossless Tier Buckets & Unified Cost Engine
+
+- **Local Official Pricing Table (`lua/coagent/agent/pricing.lua`, `version = 2026-12-25.2`)**: Directly verified against GitHub Copilot's official pricing tables (`https://docs.github.com/ja/copilot/reference/copilot-billing/models-and-pricing` & `/en/...`, `fetched_at = 2026-12-25`). Registers **only** the 33 verified official text models (including `GPT-6 Luna`, `GPT-6 Sol`, `GPT-6.1 Sol`, `GPT-6.1 Terra`, `GPT-6.2 Sol`, `GPT-6.2 Astra`, `GPT-6.3 Astra`, Anthropic Claude, Google Gemini, Microsoft MAI Code, xAI Grok, Moonshot Kimi) and never fabricates unlisted models. Tracks uncached input, cached input, cache write, output, and **per-request long-context tiers** (`> 272,000` input tokens for GPT-6 family, evaluated strictly against each individual request's `input_tokens`, never cumulative task tokens). Normalizes display names and backend/provider/versioned model IDs, prioritizes user `usage.rates`, never double-counts `reasoning_tokens`, and makes zero web/LLM calls at runtime.
+- **Lossless `tier_buckets` Accumulation & Re-evaluation Precision (`usage.lua`, `pricing.lua`, `routing_ledger.lua`)**: Separates bounded per-request detail logs (`256` in `Usage`, `64` in `RoutingLedger`) from cost-accounting completeness via compact `tier_buckets` keyed by `(model_id, resolved_model_id, role, tier_threshold, pricing_tier)` plus `min_input_tokens`/`max_input_tokens`. Long tasks (e.g., 300–1,000+ requests) never undercount costs at runtime or on saved-ledger re-evaluation, while honestly distinguishing re-evaluation precision (`exact_any_threshold`, `exact_same_threshold`, `approximate_threshold_changed`, `approximate_aggregate`, `insufficient_tokens`) when long-context thresholds change.
+- **Single Cost Engine Across All Subsystems**: `Usage`, `RoutingLedger`, `ExecutionRouter`, `ModelRouter`, `Monthly`, Task/Session/Monthly Budgets, `EvalScheduler`, `Counterfactual`, `:CoagentUsage`, and Live/Mock Evaluation Reports all compute credits through `Pricing.estimate_usage()`, guaranteeing identical totals for the same request set and `sum(by_model) == sum(by_role) == total`.
+- **Price vs. Capability Separation (`model_critic.lua`, `execution_profile.lua`)**: `ModelCritic.relative_cost_rank()` and `compare_cost_ranks()` read monetary unit prices directly from `Pricing.unit_price_index()` on a single uniform scale (never tying `gpt-6-luna` and `gpt-6.2-sol` when `usage.rates` is unset and never mixing USD prices with legacy multipliers). Upgrade/alternative selection prefers empirical quality stats when available rather than assuming higher price implies higher quality.
+- **Honest Unknown/Incomplete Cost Handling & Pareto Guard (`pricing.lua`, `routing_ledger.lua`, `eval/execution_routing.lua`)**: Explicitly classifies costs into 5 states (`monetary_estimated`, `monetary_partial`, `token_proxy`, `incomplete`, `unavailable`). Unlisted models, unresolved `auto` model IDs, missing usage telemetry, and partial input/output breakdowns are never silently priced as `0` credits and are strictly excluded from monetary Pareto frontiers.
+- **Non-Destructive Historical Price Re-evaluation (`routing_ledger.lua`)**: Stored JSONL records retain execution-time estimated credits and `pricing_version` intact; `Ledger:execution_stats()` and `Ledger:model_stats()` non-destructively re-evaluate older-version records under current pricing before averaging, flagging `cost_uncertain_count` if legacy records lack sufficient token breakdown.
+- **Unified Monetary Cost Scale & Profile-Level Counterfactual Loop (`execution_router.lua`, `eval_scheduler.lua`, `controller.lua`)**: Candidate Execution Profiles are compared on a single unified scale (`credits` via Empirical-Bayes shrinkage blending cold-start role-token monetary priors with empirical `avg_credits`, or unified `token_proxy` when rates are missing). Method A and `EvalScheduler` evaluate full `ExecutionProfile` alternatives — including same-primary-model different topologies (`Sol single` vs. `Sol Lead + Luna Worker`, `Luna single` vs. `Luna + Sol Consult`) — feeding verified branch records back into `Ledger:execution_stats()`.
+
+### 4. Assignment Spec (`lua/coagent/agent/assignment_spec.lua`)
+
+- Positions Lead as an **Assignment Director** directly inside the `worker` tool call (zero extra LLM calls).
+- Supports structured `assignment_spec` (`objective`, `intent`, `scope`, `context_refs`, `constraints`, `design_decisions`, `decision_boundaries`, `dependencies`, `acceptance_criteria`, `verification_methods`, `expected_output`) for complex tasks while keeping concise `task` / `files` / `done_when` backward compatible for simple edits.
+- Stored in protected `CTX-ASSIGNMENT` so it survives consultations, Main Lead escalations (`continue_previous`), and topology transitions; linked to consultations, rework, quality, and monetary cost on `RoutingLedger` records (`assignment_specs`).
+
+### 5. Configuration & Migration
+
+```lua
+opts = {
+  usage = {
+    rates = {
+      -- USD per 1M tokens (example; configure for your active models)
+      ['your-strong-model'] = { input = 15.0, cached = 1.5, output = 75.0 },
+      ['your-cheap-model']  = { input = 0.5,  cached = 0.05, output = 2.0 },
+    },
+  },
+  routing = {
+    mode = 'adaptive',
+    candidates = { 'your-strong-model', 'your-cheap-model' },
+    execution = {
+      enabled = true,
+      objective = 'balanced', -- 'economy' | 'balanced' | 'quality'
+      profiles = {
+        single = true,
+        lead_worker = true,
+        consultative = true,
+      },
+      dynamic_transition = true,
+      model_initiated_consultation = true,
+    },
+  },
+}
+```
+
+- **Migrating from existing `roles.preset = 'lead'`**: Existing Lead/Worker configs automatically gain protected `CTX-*` Task Context and collaborative `consult` support (opt out via `roles.worker = { consultation = false }`). To let coagent pick between `single_cheap`, `single_strong`, `lead_worker`, and `consultative` automatically per task, set `routing.mode = 'adaptive'` and `routing.execution.enabled = true` (leaving `session.model` and `session.roles.preset` unpinned).
+- **Commands**: `/route exec [status|on|off|economy|balanced|quality]`, `/route profiles`, `/route eval last <topology|model> [branch|partial|control|rescue]`.
+
+### 6. Evaluation Suite & Known Limitations
+
+- **6-Policy x 7-Category Evaluation (`lua/coagent/eval/execution_routing.lua`, `EVAL_SUITE=execution make eval`)**: Compares `Fixed_Strong`, `Fixed_Cheap`, `Fixed_Lead`, `Bidirectional_Lead`, `Consultative`, and `Adaptive_Execution` across 7 task categories split strictly into `warmup` (4 tasks) and held-out `eval` (3 tasks), using executable Lua test suites, separate pristine unedited workspaces for counterfactual branches, actual final assistant verification for investigation tasks, and `skip_routing_telemetry = true` to prevent duplicate ledger records.
+- **Strict Mock vs. Live separation**: `EVAL_SUITE=execution make eval` runs deterministically in `mock` mode (`live_executed = false`); `EVAL_SUITE=execution EVAL_MODE=live make eval` invokes the real CopilotChat backend and errors cleanly if unavailable (never silently falling back to Mock).
+- **Unverified with live models**: Automated tests run exclusively in deterministic `mock` mode (zero paid API calls); real-model monetary savings, consultation quality gains, and Pareto rankings across real Copilot models remain to be measured in live usage (`EVAL_MODE=live`).
+- **Known limitations**:
+  - Mid-task counterfactual branching from arbitrary mid-execution states is not yet reconstructed; Method C branches start from `task_start` snapshots (and Method B covers single-turn `consultation` / `director` / `plan` / `review` boundaries).
+  - Model-initiated transitions lack known exploration propensities (`selection_prob = nil`), so strict IPS/DR Off-Policy Evaluation applies only to task-admission profile selection with positive `explore_rate`.
+  - Monetary optimization accuracy depends on configuring `usage.rates` for all candidate models; without rates, coagent falls back honestly to `token_proxy` / prior cost ranks.

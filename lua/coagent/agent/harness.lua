@@ -306,8 +306,17 @@ function M.allows_tool(name, kind, mode, config, ctx)
   end
 
   -- Orchestration tools follow their own explicit feature flags.
-  if name == 'worker' or name == 'task_board' then
+  if name == 'worker' then
     return ctx.lead == true
+  end
+  if name == 'task_board' then
+    return ctx.lead == true or ctx.consultation == true
+  end
+  if name == 'consult' then
+    return ctx.consultation == true
+  end
+  if name == 'execution_control' then
+    return ctx.dynamic_transition == true
   end
   if name == 'explore' then
     return ctx.explorer == true

@@ -69,6 +69,13 @@ function M.score_partial(boundary, content, opts)
     end
     return 0.2, 'invalid TaskSpec JSON: ' .. tostring(err)
   end
+  if boundary == 'consultation' then
+    local parsed = require('coagent.agent.consultation').parse_response(text)
+    if parsed and parsed.decision and parsed.decision ~= '' then
+      return parsed.rationale ~= '' and 0.9 or 0.78, 'structured consultation (' .. tostring(parsed.status) .. ')'
+    end
+    return 0.3, 'unstructured consultation reply'
+  end
   if boundary == 'review' then
     local low = text:lower()
     if low:find('lgtm', 1, true) or low:find('done', 1, true) or low:find('continue', 1, true) or low:find('issue', 1, true) or low:find('risk', 1, true) then
@@ -123,7 +130,7 @@ function M._run_partial_impl(backend, spec)
 
   local acc = Usage.new()
   if res then
-    Usage.add(acc, 'routing_eval', spec.alt_model, res)
+    Usage.add(acc, 'routing_eval', spec.alt_model, res, 'routing_evaluation', { rates = spec.rates })
   end
   local cost = RoutingLedger.build_cost(acc, {
     rates = spec.rates,
@@ -243,8 +250,16 @@ end
 
 function M._run_branch_impl(opts)
   opts = opts or {}
-  if not opts.root or not opts.backend or not opts.alt_model or not opts.prompt then
-    return nil, 'root, backend, alt_model, and prompt are required'
+  local ExecutionProfile = require('coagent.agent.execution_profile')
+  local alt_profile = nil
+  if type(opts.alternative_profile) == 'table' then
+    alt_profile = opts.alternative_profile.id and opts.alternative_profile or ExecutionProfile.new(opts.alternative_profile)
+  elseif opts.is_control == true and type(opts.primary_profile) == 'table' then
+    alt_profile = opts.primary_profile.id and opts.primary_profile or ExecutionProfile.new(opts.primary_profile)
+  end
+  local alt_model = opts.alt_model or (alt_profile and alt_profile.models and alt_profile.models.primary)
+  if not opts.root or not opts.backend or not alt_model or not opts.prompt then
+    return nil, 'root, backend, alt_model (or alternative_profile), and prompt are required'
   end
 
   local purpose = opts.purpose or 'eval_only'
@@ -263,7 +278,11 @@ function M._run_branch_impl(opts)
       role = opts.primary_record and opts.primary_record.role or 'builder',
       boundary = boundary,
       comparability = 'incomparable',
-      model_id = opts.alt_model,
+      model_id = alt_model,
+      profile_id = alt_profile and alt_profile.id or nil,
+      initial_profile_id = alt_profile and alt_profile.id or nil,
+      topology = alt_profile and alt_profile.topology or nil,
+      profile_label = alt_profile and alt_profile.label or nil,
       outcome = 'cancelled',
       quality = 0,
       reason = 'Skipped branching rollout: irreversible external side effects detected.',
@@ -287,8 +306,8 @@ function M._run_branch_impl(opts)
     local Agent = require('coagent.agent')
     local Config = require('coagent.config')
     local base_cfg = vim.deepcopy(opts.config or Config.defaults())
-    base_cfg.model = opts.alt_model
-    base_cfg.reasoning_effort = opts.effort
+    base_cfg.model = alt_model
+    base_cfg.reasoning_effort = opts.effort or (alt_profile and alt_profile.efforts and alt_profile.efforts.primary)
     base_cfg.mode = 'auto'
     -- Strict security confinement inside counterfactual worktree:
     -- NEVER inherit dangerous/external user allowed_commands or remote terminals!
@@ -301,7 +320,7 @@ function M._run_branch_impl(opts)
       sandbox_all = true,
     })
     base_cfg.commands = { target = 'local' }
-    -- Never recurse routing, auto-ledger updates, experiments, or session saves
+    -- Never recurse counterfactual routing, auto-ledger updates, experiments, or session saves
     base_cfg.routing = vim.tbl_deep_extend('force', base_cfg.routing or {}, { mode = 'disabled' })
     base_cfg.ledger = vim.tbl_deep_extend('force', base_cfg.ledger or {}, { enabled = false, auto_update = false })
     base_cfg.experiments = vim.tbl_deep_extend('force', base_cfg.experiments or {}, { enabled = false })
@@ -312,18 +331,22 @@ function M._run_branch_impl(opts)
     if not opts.keep_roles then
       base_cfg.roles = vim.tbl_deep_extend('force', base_cfg.roles or {}, {
         preset = 'single',
-        final_check = 'off',
-        supervisor = false,
-        prompt_director = { enabled = false },
+        final_check = opts.include_final_check and (base_cfg.roles and base_cfg.roles.final_check) or 'off',
+        supervisor = opts.include_supervisor == true and (base_cfg.roles and base_cfg.roles.supervisor) or false,
+        prompt_director = opts.include_director == true and (base_cfg.roles and base_cfg.roles.prompt_director) or { enabled = false },
       })
     end
 
-    -- Wrap backend to force headless = true so we never abort a live foreground CopilotChat request
+    -- Wrap backend to force headless = true so we never abort a live foreground CopilotChat request.
+    -- Preserve worker/consultation role tags when evaluating multi-model profiles.
     local branch_backend = setmetatable({
       ask = function(_, req)
         local r = vim.deepcopy(req)
         r.headless = true
-        r.role = is_control and 'routing_control' or 'routing_branch'
+        r.eval_branch = true
+        if not alt_profile or (req.role ~= 'worker' and req.role ~= 'consultation') then
+          r.role = is_control and 'routing_control' or 'routing_branch'
+        end
         return opts.backend:ask(r)
       end,
       cancel = function() end,
@@ -353,7 +376,11 @@ function M._run_branch_impl(opts)
     end)
 
     local t0 = uv.hrtime()
-    local ok_sub, serr = ctrl:submit(opts.prompt, { skip_director = true, skip_plan = true })
+    local ok_sub, serr = ctrl:submit(opts.prompt, {
+      skip_director = opts.include_director ~= true,
+      skip_plan = true,
+      execution_profile = alt_profile,
+    })
     local ok_wait, w_timeout = true, nil
     if ok_sub then
       ok_wait, w_timeout = wait_controller(ctrl, opts.timeout_ms or 120000)
@@ -376,6 +403,7 @@ function M._run_branch_impl(opts)
     local cost = RoutingLedger.build_cost(task_usage, {
       rates = opts.rates or (base_cfg.usage and base_cfg.usage.rates),
       multiplier = opts.multiplier,
+      model_multipliers = opts.model_multipliers,
       duration_ms = elapsed_ms,
       retries = retries,
       eval_requests = task_usage.requests or 0,
@@ -420,6 +448,7 @@ function M._run_branch_impl(opts)
       basis = RoutingLedger.select_cost_basis({ cost })
     end
 
+    local final_ep = (ctrl.task and ctrl.task.execution_profile) or alt_profile
     local rec = {
       kind = is_control and 'control' or 'branch',
       empirical = not is_control,
@@ -428,12 +457,19 @@ function M._run_branch_impl(opts)
       task_id = primary and primary.task_id or nil,
       task_class = primary and primary.task_class or 'general',
       difficulty = primary and primary.difficulty or 'medium',
-      role = primary and primary.role or 'builder',
+      role = primary and primary.role or (alt_profile and alt_profile.topology == 'lead_worker' and 'lead' or 'builder'),
       boundary = boundary,
       comparability = wt.comparability,
-      model_id = opts.alt_model,
-      effort = opts.effort,
-      candidate_models = primary and primary.candidate_models or { opts.alt_model },
+      model_id = alt_model,
+      effort = opts.effort or (alt_profile and alt_profile.efforts and alt_profile.efforts.primary),
+      profile_id = final_ep and final_ep.id or nil,
+      initial_profile_id = alt_profile and alt_profile.id or nil,
+      topology = final_ep and final_ep.topology or nil,
+      profile_label = final_ep and final_ep.label or nil,
+      execution_trajectory = ctrl.task and ctrl.task.execution_trajectory or nil,
+      consultations_count = ctrl.task and ctrl.task.consultations and #ctrl.task.consultations or 0,
+      transitions_count = ctrl.task and ctrl.task.execution_state and ctrl.task.execution_state.transitions or 0,
+      candidate_models = primary and primary.candidate_models or { alt_model },
       policy_version = primary and primary.policy_version or 1,
       outcome = outcome,
       quality = q,
@@ -443,10 +479,11 @@ function M._run_branch_impl(opts)
       savings_tokens = savings_tokens,
       savings_credits = savings_credits,
       reason = string.format(
-        'Method C %s rollout (%s, %s): outcome=%s, Q=%.2f (%s), changed=%d%s',
+        'Method C %s rollout (%s, %s%s): outcome=%s, Q=%.2f (%s), changed=%d%s',
         is_control and 'same-model control' or 'closed-loop branch',
         boundary,
         tostring(wt.comparability),
+        alt_profile and (', ' .. tostring(alt_profile.topology)) or '',
         outcome,
         q,
         q_scale,

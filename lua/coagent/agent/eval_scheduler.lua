@@ -44,6 +44,8 @@ function M.new(opts)
     tasks_since_eval = 999,
     branches_by_task = {},
     reserved_branches_by_task = {},
+    controls_by_task = {},
+    reserved_controls_by_task = {},
     reservations = {},
     _res_seq = 0,
     rng = opts.rng or math.random,
@@ -67,8 +69,10 @@ function Scheduler:record_eval(task_id, method, cost)
     self.eval_credits = self.eval_credits + tonumber(cost.credits)
   end
   self.tasks_since_eval = 0
-  if task_id and (method == 'branch' or method == 'control') then
+  if task_id and method == 'branch' then
     self.branches_by_task[task_id] = (self.branches_by_task[task_id] or 0) + 1
+  elseif task_id and method == 'control' then
+    self.controls_by_task[task_id] = (self.controls_by_task[task_id] or 0) + 1
   end
 end
 
@@ -81,9 +85,8 @@ end
 ---@return integer? res_id, string? reason
 function Scheduler:reserve(cfg, task_id, method, opts)
   opts = opts or {}
-  local check_method = method == 'control' and 'branch' or method
-  local ok, reason = self:check_budget(cfg, task_id, check_method, opts.session_tokens, {
-    add_calls = opts.est_calls or (check_method == 'branch' and 2 or 1),
+  local ok, reason = self:check_budget(cfg, task_id, method, opts.session_tokens, {
+    add_calls = opts.est_calls or ((method == 'branch' or method == 'control') and 2 or 1),
     add_tokens = opts.est_tokens or 0,
     add_credits = opts.est_credits or 0,
   })
@@ -92,10 +95,9 @@ function Scheduler:reserve(cfg, task_id, method, opts)
   end
   self._res_seq = self._res_seq + 1
   local id = self._res_seq
-  local est_calls = math.max(1, math.floor(tonumber(opts.est_calls) or (check_method == 'branch' and 2 or 1)))
+  local est_calls = math.max(1, math.floor(tonumber(opts.est_calls) or ((method == 'branch' or method == 'control') and 2 or 1)))
   local est_tokens = math.max(0, tonumber(opts.est_tokens) or 0)
   local est_credits = math.max(0, tonumber(opts.est_credits) or 0)
-  local is_branch = (method == 'branch' or method == 'control')
   self.reservations[id] = {
     id = id,
     task_id = task_id,
@@ -103,13 +105,16 @@ function Scheduler:reserve(cfg, task_id, method, opts)
     calls = est_calls,
     tokens = est_tokens,
     credits = est_credits,
-    is_branch = is_branch,
+    is_branch = method == 'branch',
+    is_control = method == 'control',
   }
   self.reserved_calls = self.reserved_calls + est_calls
   self.reserved_tokens = self.reserved_tokens + est_tokens
   self.reserved_credits = self.reserved_credits + est_credits
-  if is_branch and task_id then
+  if method == 'branch' and task_id then
     self.reserved_branches_by_task[task_id] = (self.reserved_branches_by_task[task_id] or 0) + 1
+  elseif method == 'control' and task_id then
+    self.reserved_controls_by_task[task_id] = (self.reserved_controls_by_task[task_id] or 0) + 1
   end
   self.tasks_since_eval = 0
   return id
@@ -129,6 +134,9 @@ function Scheduler:release(res_id)
   if r.is_branch and r.task_id then
     local cur = (self.reserved_branches_by_task[r.task_id] or 1) - 1
     self.reserved_branches_by_task[r.task_id] = cur > 0 and cur or nil
+  elseif r.is_control and r.task_id then
+    local cur = (self.reserved_controls_by_task[r.task_id] or 1) - 1
+    self.reserved_controls_by_task[r.task_id] = cur > 0 and cur or nil
   end
 end
 
@@ -242,15 +250,51 @@ function Scheduler:check_budget(cfg, task_id, method, session_tokens, pending)
     if max_branches <= 0 or used_b >= max_branches then
       return false, 'max_branches_per_task'
     end
+  elseif method == 'control' and task_id then
+    -- Paired same-profile control run has its own 1-per-branch slot (still subject
+    -- to all session call / token / credit / share caps above).
+    local max_branches = tonumber(eb.max_branches_per_task)
+    if max_branches == nil then
+      max_branches = 1
+    end
+    local used_c = (self.controls_by_task[task_id] or 0) + (self.reserved_controls_by_task[task_id] or 0)
+    if max_branches <= 0 or used_c >= max_branches then
+      return false, 'max_controls_per_task'
+    end
   end
   return true
 end
 
 --- Decide whether to run an automatic counterfactual evaluation for a task.
+--- Verify that every model across all roles of an Execution Profile is in
+--- the permitted / available candidate model set.
+---@param profile table?
+---@param permitted_set table<string, boolean>?
+---@return boolean
+local function profile_models_permitted(profile, permitted_set)
+  if type(profile) ~= 'table' or type(profile.models) ~= 'table' then
+    return false
+  end
+  if not permitted_set or next(permitted_set) == nil then
+    return true
+  end
+  for _, role_key in ipairs({ 'primary', 'lead', 'worker', 'consultant' }) do
+    local mid = profile.models[role_key]
+    if type(mid) == 'string' and mid ~= '' and not permitted_set[mid] then
+      return false
+    end
+  end
+  return true
+end
+
+--- Decide whether to run an automatic counterfactual evaluation for a task.
+--- Supports both model-level evaluation AND Execution Profile-level evaluation
+--- (including same-primary-model different topologies such as `Sol single` vs
+--- `Sol Lead + Luna Worker`, or `Luna single` vs `Luna + Sol Consult`).
 ---@param actual table realized 'actual' record
 ---@param estimate table Method A 'estimate' record
----@param ctx {config:table, ledger:Coagent.RoutingLedger?, session_tokens:number?, version_changed:boolean?, irreversible_side_effects:boolean?, allow_branch:boolean?}?
----@return {action:'skip'|'partial'|'branch', reason:string, voi:number, alt_model:string?, boundary:string?, random_audit:boolean?, run_control:boolean?, roi_throttled:boolean?}
+---@param ctx {config:table, ledger:Coagent.RoutingLedger?, session_tokens:number?, version_changed:boolean?, irreversible_side_effects:boolean?, allow_branch:boolean?, candidate_profiles:table[]?, primary_profile:table?, permitted_models:string[]?}?
+---@return {action:'skip'|'partial'|'branch', reason:string, voi:number, alt_model:string?, alt_profile:table?, primary_profile:table?, boundary:string?, random_audit:boolean?, run_control:boolean?, roi_throttled:boolean?}
 function Scheduler:decide(actual, estimate, ctx)
   ctx = ctx or {}
   local cfg = ctx.config or {}
@@ -262,22 +306,67 @@ function Scheduler:decide(actual, estimate, ctx)
     return { action = 'skip', reason = 'non_model_issue', voi = 0 }
   end
 
-  local alt = estimate.alternative_model
-  if not alt or alt == '' or alt == actual.model_id then
-    local cands = actual.candidate_models or {}
-    for _, c in ipairs(cands) do
-      if c ~= actual.model_id then
-        alt = c
-        break
+  local ledger = ctx.ledger
+  local permitted_set = nil
+  local perm_list = ctx.permitted_models or actual.candidate_models
+  if type(perm_list) == 'table' and #perm_list > 0 then
+    permitted_set = {}
+    for _, m in ipairs(perm_list) do
+      permitted_set[m] = true
+    end
+  end
+
+  -- 1. Execution Profile-level target resolution (allows same primary model with
+  -- a different topology, e.g., Sol single vs Sol Lead + Luna Worker!)
+  local cprofiles = type(ctx.candidate_profiles) == 'table' and ctx.candidate_profiles or nil
+  local primary_pid = (ctx.primary_profile and ctx.primary_profile.id) or actual.initial_profile_id or actual.profile_id
+  local alt_profile = nil
+  local estats = (cprofiles and #cprofiles > 1 and ledger)
+      and ledger:execution_stats({ task_class = actual.task_class, difficulty = actual.difficulty })
+    or {}
+
+  if cprofiles and #cprofiles > 1 then
+    -- Prefer Method A's suggested alternative_profile if permitted and distinct from primary_pid
+    if estimate.alternative_profile and estimate.alternative_profile ~= primary_pid then
+      for _, p in ipairs(cprofiles) do
+        if p.id == estimate.alternative_profile and profile_models_permitted(p, permitted_set) then
+          alt_profile = p
+          break
+        end
+      end
+    end
+    -- Fallback: pick least-observed permitted candidate profile distinct from primary_pid
+    if not alt_profile then
+      local best_p, best_n = nil, math.huge
+      for _, p in ipairs(cprofiles) do
+        if p.id ~= primary_pid and profile_models_permitted(p, permitted_set) then
+          local n = (estats[p.id] and estats[p.id].n_empirical) or 0
+          if n < best_n then
+            best_p, best_n = p, n
+          end
+        end
+      end
+      alt_profile = best_p
+    end
+  end
+
+  local alt = alt_profile and alt_profile.models and alt_profile.models.primary or estimate.alternative_model
+  if not alt_profile then
+    if not alt or alt == '' or alt == actual.model_id then
+      local cands = actual.candidate_models or {}
+      for _, c in ipairs(cands) do
+        if c ~= actual.model_id then
+          alt = c
+          break
+        end
       end
     end
   end
-  if not alt or alt == '' then
+  if not alt_profile and (not alt or alt == '') then
     return { action = 'skip', reason = 'no_alternative_candidate', voi = 0 }
   end
 
   local eb = cfg.eval_budget or {}
-  local ledger = ctx.ledger
   local roi = ledger and ledger:roi_summary() or nil
   local policy = ledger and ledger:load_policy() or nil
   if policy and policy.roi_paused then
@@ -313,22 +402,39 @@ function Scheduler:decide(actual, estimate, ctx)
     return { action = 'skip', reason = 'cooldown', voi = 0, roi_throttled = roi_throttled }
   end
 
-  -- Lightweight Value-of-Information (VoI) heuristic
-  local stats = ledger and ledger:model_stats({ task_class = actual.task_class, difficulty = actual.difficulty, role = actual.role }) or {}
-  local alt_n = (stats[alt] and stats[alt].n_empirical) or 0
+  -- Lightweight Value-of-Information (VoI) heuristic:
+  -- Uses Profile-level empirical stats when evaluating Execution Profiles,
+  -- or model-level stats otherwise.
+  local alt_n
+  if alt_profile then
+    alt_n = (estats[alt_profile.id] and estats[alt_profile.id].n_empirical) or 0
+  else
+    local stats = ledger and ledger:model_stats({ task_class = actual.task_class, difficulty = actual.difficulty, role = actual.role }) or {}
+    alt_n = (stats[alt] and stats[alt].n_empirical) or 0
+  end
   local uncertainty = tonumber(estimate.uncertainty) or 0.3
-  local savings = math.max(0.1, tonumber(estimate.estimated_savings_ratio) or 0.1)
+  if alt_profile and alt_n == 0 then
+    -- Cold-start epistemic uncertainty for unobserved Execution Profiles
+    uncertainty = math.max(uncertainty, 0.70)
+  end
+  local savings = math.max(0.1, tonumber(estimate.estimated_profile_savings_ratio) or tonumber(estimate.estimated_savings_ratio) or 0.1)
   local freq_w = 0.5 + (tonumber(estimate.likely_recurrence) or 0.25)
   local imp_w = actual.difficulty == 'high' and 1.3 or (actual.difficulty == 'medium' and 1.0 or 0.85)
-  local gap_w = 1.0 + 0.6 / (alt_n + 1)
+  local gap_w = 1.0 + (alt_profile and 0.8 or 0.6) / (alt_n + 1)
   local drift_w = ctx.version_changed and 1.4 or 1.0
   local voi = uncertainty * savings * freq_w * imp_w * gap_w * drift_w
   voi = math.floor(voi * 1000 + 0.5) / 1000
 
-  local method = estimate.recommended_method == 'partial' and 'partial' or 'branch'
+  -- Cross-topology Execution Profile comparisons require full-task Method C branching
+  local is_topology_diff = alt_profile ~= nil and (alt_profile.topology ~= actual.topology or alt_profile.id ~= primary_pid)
+  local method = (is_topology_diff and 'branch') or (estimate.recommended_method == 'partial' and 'partial' or 'branch')
   if method == 'branch' and (ctx.allow_branch == false or ctx.irreversible_side_effects == true) then
     if ctx.irreversible_side_effects == true then
       return { action = 'skip', reason = 'irreversible_side_effects', voi = voi }
+    end
+    if is_topology_diff and alt_profile.models and alt_profile.models.primary == actual.model_id then
+      -- Cannot test same-model different topology with single-turn Method B
+      return { action = 'skip', reason = 'branch_disabled_for_topology_eval', voi = voi }
     end
     method = 'partial'
   end
@@ -352,7 +458,7 @@ function Scheduler:decide(actual, estimate, ctx)
 
   local ok_b, b_reason = self:check_budget(cfg, actual.task_id, method, ctx.session_tokens)
   if not ok_b then
-    if method == 'branch' and b_reason == 'max_branches_per_task' and estimate.boundary ~= 'task_start' then
+    if method == 'branch' and not is_topology_diff and b_reason == 'max_branches_per_task' and estimate.boundary ~= 'task_start' then
       local ok_p = self:check_budget(cfg, actual.task_id, 'partial', ctx.session_tokens)
       if ok_p then
         method = 'partial'
@@ -372,9 +478,11 @@ function Scheduler:decide(actual, estimate, ctx)
 
   return {
     action = method,
-    reason = random_audit and 'random_audit' or ('voi:' .. tostring(estimate.root_cause)),
+    reason = random_audit and 'random_audit' or (alt_profile and ('voi_profile:' .. tostring(alt_profile.topology)) or ('voi:' .. tostring(estimate.root_cause))),
     voi = voi,
     alt_model = alt,
+    alt_profile = alt_profile,
+    primary_profile = ctx.primary_profile,
     boundary = estimate.boundary or (method == 'partial' and 'qa' or 'task_start'),
     random_audit = random_audit,
     run_control = run_control,

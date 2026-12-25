@@ -2000,8 +2000,9 @@ opts = {
 
 - **5 つの利用モード**: `disabled`（既定・オーバーヘッドゼロ）→ `observe`（OPE 対応の実測ログ記録のみ）→ `recommend`（LLM 消費ゼロの事後推定・方法 A）→ `evaluate`（VoI スケジューラ + 予算内の選択的比較評価・方法 B/C）→ `adaptive`（Empirical-Bayes + UCB による品質下限・コールドスタート保護・バージョン劣化減衰付き適応ルーティング）。
 - **閉ループ反実仮想評価（方法 B / C）**: 方法 B は副作用ゼロの単発境界（`director` / `plan` / `review` / `qa`）のみを再実行しタスク全体の成功率と混同しません。方法 C は Git worktree（非 Git は一時コピー）で完全隔離した閉ループ分岐再実行を行い、同一モデル対照再実行（`control`）や承認ゲート付きのタスク救済（`/route apply` / `/route discard`）にも対応します。
-- **安全性と透明性**: ユーザーによる明示的なモデル指定（`/model`、`/strong`）を常に優先。許可された候補モデルのみを対象とし、単位の異なるコスト（`credits` / `multiplier` / `tokens`）を混算しません。評価予算上限と ROI 自動ブレーキ、ポリシーの `/route rollback` / `/route reset` を備えます。
-- **操作**: `/route [status|mode <m>|models|recommend|eval [last|<id>] [model] [partial|branch|rescue|control]|budget|policy|rollback|reset|apply|discard]`、`:CoagentRoute`。
+- **Execution Routing（`routing.execution`・オプトイン）**: 単一モデルの選択にとどまらず、タスク単位で**実行構成（Execution Profile：`single_cheap` / `single_strong` / `lead_worker` / `consultative`）**と実行途中の安全境界遷移（`execution_control`）を最適化します（`session.roles` / `session.model` は汚染しません）。保護された読み取り専用 Task Context（`CTX-REQUEST` / `CTX-SPEC` / `CTX-PLAN`）、双方向相談ツール `consult`（ローカル解決 → 非再帰サイド相談 → Main Lead エスカレーション）、モデル別金銭コスト集計、構成単位の反実仮想分岐評価および 6 方策比較スイート（`lua/coagent/eval/execution_routing.lua`）を備えます。
+- **安全性と透明性**: ユーザーによる明示的なモデル・構成固定（`/model`、`/strong`、`:CoagentRoles`）を常に優先。許可された候補モデルのみを対象とし、モデル別の金銭コスト（`usage.rates`）・トークン代理評価・使用量欠損を厳格に区別します。評価予算上限と ROI 自動ブレーキ、ポリシーの `/route rollback` / `/route reset` を備えます。
+- **操作**: `/route [status|mode <m>|models|profiles|exec <status|on|off|economy|balanced|quality>|recommend|eval [last|<id>] [model|topology] [partial|branch|rescue|control]|budget|policy|rollback|reset|apply|discard]`、`:CoagentRoute`。
 
 ```lua
 opts = {
@@ -2009,6 +2010,13 @@ opts = {
     mode = 'disabled', -- 'disabled' | 'observe' | 'recommend' | 'evaluate' | 'adaptive'
     candidates = { 'claude-sonnet-4.6', 'gpt-5-mini' },
     min_quality = 0.70,
+    execution = {
+      enabled = false, -- オプトイン：Execution Profile 選択と動的遷移を有効化
+      objective = 'balanced', -- 'economy' | 'balanced' | 'quality'
+      profiles = { single = true, lead_worker = true, consultative = true },
+      dynamic_transition = true,
+      model_initiated_consultation = true,
+    },
     eval_budget = {
       max_share = 0.15,
       max_calls_per_session = 6,

@@ -1,12 +1,17 @@
---- Token usage accounting (per task, per session) and an optional credit estimate.
+--- Token usage accounting (per task, per session) and monetary credit estimate.
 ---
 --- CopilotChat itself only returns `total_tokens`; the adapter additionally
 --- reads the token breakdown the API reports (input / cached input / cache
 --- write / output / reasoning) when present. Copilot bills tokens in AI credits
---- (1 credit = $0.01) at per-model prices per 1M tokens; coagent does not know
---- those prices, so credits are only an ESTIMATE from user-configured
---- `usage.rates`. Exact numbers: GitHub's billing page (`:CoagentUsage billing`).
+--- (1 credit = $0.01) at per-model prices per 1M tokens. All credit estimates
+--- flow through the single `coagent.agent.pricing` engine (`usage.rates` takes
+--- precedence over the local official GitHub Copilot pricing table). Exact
+--- billing numbers: GitHub's billing page (`:CoagentUsage billing`).
+local Pricing = require('coagent.agent.pricing')
+
 local M = {}
+
+M.MAX_REQUEST_RECORDS = 256
 
 -- token breakdown fields summed per model / role / total
 M.FIELDS = { 'input_tokens', 'cached_tokens', 'cache_write_tokens', 'output_tokens', 'reasoning_tokens' }
@@ -43,25 +48,320 @@ function M.new()
   return { requests = 0, tokens = 0, models = {}, roles = {} }
 end
 
+--- Record one usage-bearing request into `acc.tier_buckets`.
+---@param acc table
+---@param key string
+---@param resolved_id string?
+---@param canon_role string?
+---@param inp_tok number?
+---@param cached_tok number?
+---@param write_tok number?
+---@param out_tok number?
+---@param reason_tok number?
+---@param tokens number
+---@param opts {rates:table?, use_catalog:boolean?}?
+---@return boolean partial_breakdown
+local function add_request_to_buckets(acc, key, resolved_id, canon_role, inp_tok, cached_tok, write_tok, out_tok, reason_tok, tokens, opts)
+  local rates = opts and opts.rates or nil
+  local use_cat = not opts or opts.use_catalog ~= false
+  local thresh = Pricing.active_threshold(key, rates, resolved_id, { use_catalog = use_cat })
+  local tier = (thresh and inp_tok and inp_tok > thresh) and 'long_context' or 'default'
+  acc.tier_buckets = acc.tier_buckets or {}
+  local bkey = table.concat({ key, tostring(resolved_id or ''), tostring(canon_role or 'builder'), tostring(thresh or 0), tier }, '|')
+  local b = acc.tier_buckets[bkey]
+  if not b then
+    b = {
+      model_id = key,
+      resolved_model_id = resolved_id,
+      role = canon_role or 'builder',
+      pricing_tier = tier,
+      tier_threshold = thresh,
+      requests = 0,
+      detailed_requests = 0,
+      partial_breakdown_requests = 0,
+      input_tokens = 0,
+      cached_tokens = 0,
+      cache_write_tokens = 0,
+      output_tokens = 0,
+      reasoning_tokens = 0,
+      total_tokens = 0,
+      detailed_tokens = 0,
+      min_input_tokens = nil,
+      max_input_tokens = nil,
+    }
+    acc.tier_buckets[bkey] = b
+  end
+  b.requests = b.requests + 1
+  b.total_tokens = b.total_tokens + tokens
+  local is_partial = false
+  if inp_tok ~= nil and out_tok ~= nil then
+    b.detailed_requests = b.detailed_requests + 1
+    b.detailed_tokens = b.detailed_tokens + tokens
+    b.input_tokens = b.input_tokens + inp_tok
+    b.cached_tokens = b.cached_tokens + (cached_tok or 0)
+    b.cache_write_tokens = b.cache_write_tokens + (write_tok or 0)
+    b.output_tokens = b.output_tokens + out_tok
+    b.reasoning_tokens = b.reasoning_tokens + (reason_tok or 0)
+  elseif inp_tok ~= nil or out_tok ~= nil then
+    b.detailed_requests = b.detailed_requests + 1
+    b.partial_breakdown_requests = b.partial_breakdown_requests + 1
+    b.detailed_tokens = b.detailed_tokens + ((inp_tok or 0) + (out_tok or 0))
+    b.input_tokens = b.input_tokens + (inp_tok or 0)
+    b.cached_tokens = b.cached_tokens + (cached_tok or 0)
+    b.cache_write_tokens = b.cache_write_tokens + (write_tok or 0)
+    b.output_tokens = b.output_tokens + (out_tok or 0)
+    b.reasoning_tokens = b.reasoning_tokens + (reason_tok or 0)
+    is_partial = true
+  else
+    b.partial_breakdown_requests = b.partial_breakdown_requests + 1
+    is_partial = true
+  end
+  if inp_tok ~= nil then
+    b.min_input_tokens = b.min_input_tokens and math.min(b.min_input_tokens, inp_tok) or inp_tok
+    b.max_input_tokens = b.max_input_tokens and math.max(b.max_input_tokens, inp_tok) or inp_tok
+  end
+  return is_partial
+end
+
+--- Migrate a legacy `UsageAcc` (without `tier_buckets`, e.g., restored from an
+--- older session file) into `tier_buckets` safely and idempotently before any
+--- new requests are added:
+---   1. If `acc.tier_buckets` already exists and is non-empty, normalizes array
+---      form to keyed map form if needed and returns without modifying totals.
+---   2. If complete `acc.request_records` exist (not truncated, count and token
+---      sums match prior totals), rebuilds exact per-request `tier_buckets`.
+---   3. Otherwise, preserves all historical usage from `acc.models` in clearly
+---      tagged `legacy_aggregate = true` buckets (disjoint keys from new live
+---      buckets so no double counting occurs, while flagging approximate tier
+---      precision honestly).
+---@param acc Coagent.UsageAcc?
+---@param opts {rates:table?, use_catalog:boolean?}?
+---@return Coagent.UsageAcc?
+function M.migrate(acc, opts)
+  if type(acc) ~= 'table' then
+    return acc
+  end
+
+  -- Normalize array-encoded tier_buckets (if ever deserialized as a list) into
+  -- a deterministic string-keyed map so repeated save/load + add never duplicates.
+  if type(acc.tier_buckets) == 'table' and next(acc.tier_buckets) ~= nil then
+    if #acc.tier_buckets > 0 and acc.tier_buckets[1] ~= nil then
+      local map = {}
+      for idx, b in ipairs(acc.tier_buckets) do
+        if type(b) == 'table' then
+          local k = b.legacy_aggregate
+              and table.concat({ 'legacy', tostring(b.model_id or '?'), tostring(b.resolved_model_id or ''), tostring(idx) }, '|')
+            or table.concat({
+              tostring(b.model_id or '?'),
+              tostring(b.resolved_model_id or ''),
+              tostring(b.role or 'builder'),
+              tostring(b.tier_threshold or 0),
+              tostring(b.pricing_tier or 'default'),
+            }, '|')
+          map[k] = b
+        end
+      end
+      acc.tier_buckets = map
+    end
+    return acc
+  end
+
+  local prior_reqs = tonumber(acc.requests) or 0
+  local has_models = type(acc.models) == 'table' and next(acc.models) ~= nil
+  if prior_reqs == 0 and not has_models then
+    return acc
+  end
+  if prior_reqs == 0 and has_models then
+    for _, m in pairs(acc.models) do
+      prior_reqs = prior_reqs + (tonumber(m.requests) or 0)
+    end
+  end
+
+  local missing = tonumber(acc.missing_usage_requests) or 0
+  if missing == 0 and type(acc.missing_usage_models) == 'table' then
+    for _, cnt in pairs(acc.missing_usage_models) do
+      missing = missing + (tonumber(cnt) or 0)
+    end
+  end
+  local expected_usage_reqs = math.max(0, prior_reqs - missing)
+  if expected_usage_reqs == 0 and (tonumber(acc.tokens) or 0) == 0 then
+    return acc
+  end
+
+  -- Path A: Complete, untruncated `request_records` -> exact bucket rebuild
+  local reqs = type(acc.request_records) == 'table' and acc.request_records or nil
+  local reqs_usable = false
+  if reqs and #reqs > 0 and acc.request_records_truncated ~= true and #reqs == expected_usage_reqs then
+    local sum_tok = 0
+    local per_model_reqs, per_model_tok = {}, {}
+    for _, r in ipairs(reqs) do
+      local rt = tonumber(r.total_tokens) or ((tonumber(r.input_tokens) or 0) + (tonumber(r.output_tokens) or 0))
+      sum_tok = sum_tok + rt
+      local mk = tostring(r.model or r.resolved or '?')
+      per_model_reqs[mk] = (per_model_reqs[mk] or 0) + 1
+      per_model_tok[mk] = (per_model_tok[mk] or 0) + rt
+    end
+    local tok_match = (tonumber(acc.tokens) == nil) or (sum_tok == tonumber(acc.tokens))
+    local models_match = true
+    if has_models then
+      for mname, m in pairs(acc.models) do
+        local mm = (acc.missing_usage_models and tonumber(acc.missing_usage_models[mname])) or tonumber(m.missing_usage_requests) or 0
+        local exp_mr = math.max(0, (tonumber(m.requests) or 0) - mm)
+        local exp_mt = tonumber(m.tokens) or 0
+        if (exp_mr > 0 or exp_mt > 0) and ((per_model_reqs[mname] or 0) ~= exp_mr or (per_model_tok[mname] or 0) ~= exp_mt) then
+          models_match = false
+          break
+        end
+      end
+    end
+    reqs_usable = tok_match and models_match
+  end
+
+  if reqs_usable then
+    acc.tier_buckets = {}
+    local partial_cnt = 0
+    for _, r in ipairs(reqs) do
+      local mk = tostring(r.model or r.resolved or '?')
+      local inp = tonumber(r.input_tokens)
+      local out = tonumber(r.output_tokens)
+      local tot = tonumber(r.total_tokens) or ((inp or 0) + (out or 0))
+      if add_request_to_buckets(acc, mk, r.resolved, r.role or 'builder', inp, tonumber(r.cached_tokens), tonumber(r.cache_write_tokens), out, tonumber(r.reasoning_tokens), tot, opts) then
+        partial_cnt = partial_cnt + 1
+      end
+    end
+    if partial_cnt > 0 and (tonumber(acc.partial_breakdown_requests) or 0) == 0 then
+      acc.partial_breakdown_requests = partial_cnt
+    end
+    return acc
+  end
+
+  -- Path B: Truncated or absent `request_records` -> preserve full historical
+  -- totals from `acc.models` in disjoint `legacy_aggregate = true` buckets so
+  -- NO past usage is dropped and NO double counting occurs on future adds,
+  -- while explicitly marking that exact per-request tiers cannot be verified.
+  acc.request_records_truncated = true
+  acc.legacy_migrated_aggregate = true
+  acc.tier_buckets = {}
+
+  -- Determine single role if unambiguous from acc.roles
+  local single_role = 'legacy_migrated'
+  local role_src = (type(acc.execution_roles) == 'table' and next(acc.execution_roles) ~= nil) and acc.execution_roles or (acc.roles or {})
+  local rnames = vim.tbl_keys(role_src)
+  if #rnames == 1 then
+    single_role = rnames[1]
+  end
+
+  if has_models then
+    local mnames = vim.tbl_keys(acc.models)
+    table.sort(mnames)
+    for _, mname in ipairs(mnames) do
+      local m = acc.models[mname]
+      local m_miss = (acc.missing_usage_models and tonumber(acc.missing_usage_models[mname])) or tonumber(m.missing_usage_requests) or 0
+      local m_reqs = math.max(0, (tonumber(m.requests) or 0) - m_miss)
+      local m_tok = tonumber(m.tokens) or ((tonumber(m.input_tokens) or 0) + (tonumber(m.output_tokens) or 0))
+      if m_reqs > 0 or m_tok > 0 then
+        local has_in = tonumber(m.input_tokens) ~= nil
+        local has_out = tonumber(m.output_tokens) ~= nil
+        local m_det_reqs = tonumber(m.detailed) or ((has_in or has_out) and m_reqs or 0)
+        local m_det_tok = tonumber(m.detailed_tokens)
+        if m_det_tok == nil then
+          m_det_tok = (has_in or has_out) and ((tonumber(m.input_tokens) or 0) + (tonumber(m.output_tokens) or 0)) or 0
+        end
+        local m_partial = math.max(0, m_reqs - m_det_reqs)
+        if (has_in ~= has_out) and m_det_reqs > 0 then
+          m_partial = m_reqs
+        end
+        local lkey = table.concat({ 'legacy', mname, tostring(m.resolved or '') }, '|')
+        acc.tier_buckets[lkey] = {
+          model_id = mname,
+          resolved_model_id = m.resolved,
+          role = single_role,
+          pricing_tier = 'default',
+          tier_threshold = nil,
+          legacy_aggregate = true,
+          requests = m_reqs,
+          detailed_requests = m_det_reqs,
+          partial_breakdown_requests = m_partial,
+          input_tokens = tonumber(m.input_tokens) or 0,
+          cached_tokens = tonumber(m.cached_tokens) or 0,
+          cache_write_tokens = tonumber(m.cache_write_tokens) or 0,
+          output_tokens = tonumber(m.output_tokens) or 0,
+          reasoning_tokens = tonumber(m.reasoning_tokens) or 0,
+          total_tokens = m_tok,
+          detailed_tokens = m_det_tok,
+          min_input_tokens = nil,
+          max_input_tokens = nil,
+        }
+      end
+    end
+  end
+  return acc
+end
+
 --- Count one request.
 ---@param acc Coagent.UsageAcc
 ---@param role string
 ---@param model string requested model id
 ---@param res table? backend response ({usage = {total_tokens}, model})
-function M.add(acc, role, model, res)
+---@param exec_role string? optional canonical execution role (lead|builder|worker|consultation|advisor|director|critic|supervisor|routing_evaluation)
+---@param opts {rates:table?, use_catalog:boolean?}?
+function M.add(acc, role, model, res, exec_role, opts)
+  -- Migrate legacy `UsageAcc` (loaded from older sessions without `tier_buckets`)
+  -- BEFORE adding the new request so prior usage is never dropped or double-counted.
+  M.migrate(acc, opts)
+
   local u = res and res.usage or nil
+  local inp_tok = u and tonumber(u.input_tokens) or nil
+  local out_tok = u and tonumber(u.output_tokens) or nil
+  local cached_tok = u and tonumber(u.cached_tokens) or nil
+  local write_tok = u and tonumber(u.cache_write_tokens) or nil
+  local reason_tok = u and tonumber(u.reasoning_tokens) or nil
+  local has_usage = type(u) == 'table' and (tonumber(u.total_tokens) ~= nil or inp_tok ~= nil or out_tok ~= nil)
   local tokens = (u and tonumber(u.total_tokens)) or 0
-  if tokens == 0 and u and (tonumber(u.input_tokens) or tonumber(u.output_tokens)) then
-    tokens = (tonumber(u.input_tokens) or 0) + (tonumber(u.output_tokens) or 0)
+  if tokens == 0 and (inp_tok or out_tok) then
+    tokens = (inp_tok or 0) + (out_tok or 0)
   end
   acc.requests = acc.requests + 1
   acc.tokens = acc.tokens + tokens
   acc.models = acc.models or {}
   local key = tostring(model or (res and res.model) or '?')
+  local resolved_id = res and res.model or nil
+  local canon_role = exec_role or role
   local m = acc.models[key] or { requests = 0, tokens = 0 }
   acc.models[key] = m
   m.requests = m.requests + 1
   m.tokens = m.tokens + tokens
+  if not has_usage then
+    acc.missing_usage_requests = (acc.missing_usage_requests or 0) + 1
+    acc.missing_usage_models = acc.missing_usage_models or {}
+    acc.missing_usage_models[key] = (acc.missing_usage_models[key] or 0) + 1
+  else
+    -- 1. Lossless tier-bucket aggregation: every single request is reflected
+    --    here regardless of history caps, preserving per-request long-context
+    --    tier classification and min/max input bounds for threshold checks.
+    if add_request_to_buckets(acc, key, resolved_id, canon_role, inp_tok, cached_tok, write_tok, out_tok, reason_tok, tokens, opts) then
+      acc.partial_breakdown_requests = (acc.partial_breakdown_requests or 0) + 1
+    end
+
+    -- 2. Bounded per-request detail log (allows exact re-evaluation even if
+    --    long-context thresholds change while under MAX_REQUEST_RECORDS).
+    acc.request_records = acc.request_records or {}
+    if not acc.request_records_truncated and #acc.request_records < M.MAX_REQUEST_RECORDS then
+      table.insert(acc.request_records, {
+        model = key,
+        resolved = resolved_id,
+        role = canon_role,
+        input_tokens = inp_tok,
+        cached_tokens = cached_tok,
+        cache_write_tokens = write_tok,
+        output_tokens = out_tok,
+        reasoning_tokens = reason_tok,
+        total_tokens = tokens,
+      })
+    else
+      acc.request_records_truncated = true
+    end
+  end
   add_breakdown(m, u)
   add_breakdown(acc, u)
   if res and res.model and res.model ~= key then
@@ -76,6 +376,14 @@ function M.add(acc, role, model, res)
   acc.roles[role] = r
   r.requests = r.requests + 1
   r.tokens = r.tokens + tokens
+  if exec_role then
+    acc.execution_roles = acc.execution_roles or {}
+    local er = acc.execution_roles[exec_role] or { requests = 0, tokens = 0, models = {} }
+    acc.execution_roles[exec_role] = er
+    er.requests = er.requests + 1
+    er.tokens = er.tokens + tokens
+    er.models[key] = (er.models[key] or 0) + 1
+  end
 end
 
 --- Tokens counted against a budget.
@@ -159,64 +467,45 @@ function M.rate_for(rates, name, resolved)
   return (resolved and rates[resolved]) or rates[name] or rates.default
 end
 
---- Credits for one model's accumulated usage.
---- Price-table rates (USD per 1M tokens, as on GitHub's models-and-pricing page):
----   { input = 3.00, cached = 0.30, cache_write = 3.75, output = 15.00 }
---- Legacy rates: { per_1k_tokens = credits } applied to total tokens.
----@param m table accumulated usage of one model
----@param r table|number
----@return number? credits, boolean rough (some tokens had no breakdown)
-local function credits_for(m, r)
-  if type(r) == 'number' then
-    return (m.tokens or 0) / 1000 * r, false
-  end
-  if type(r) ~= 'table' then
+--- Estimate credits for a single model entry from `acc.models[name]` via the
+--- unified `Pricing` engine (`usage.rates` > built-in official pricing table).
+---@param m table
+---@param name string
+---@param rates table?
+---@param opts {use_catalog:boolean?}?
+---@return number? credits, boolean rough
+function M.estimate_model(m, name, rates, opts)
+  if type(m) ~= 'table' then
     return nil, false
   end
-  if tonumber(r.per_1k_tokens) and not tonumber(r.input) then
-    return (m.tokens or 0) / 1000 * tonumber(r.per_1k_tokens), false
-  end
-  local input = tonumber(r.input)
-  if not input then
-    return nil, false
-  end
-  local cached = tonumber(r.cached) or input
-  local write = tonumber(r.cache_write) or input
-  local output = tonumber(r.output) or input
-  local c, w = m.cached_tokens or 0, m.cache_write_tokens or 0
-  local fresh = math.max(0, (m.input_tokens or 0) - c - w)
-  local usd = (fresh * input + c * cached + w * write + (m.output_tokens or 0) * output) / 1e6
-  -- requests without a breakdown: total tokens at the input price (rough)
-  local rest = math.max(0, (m.tokens or 0) - (m.detailed_tokens or 0))
-  usd = usd + rest * input / 1e6
-  return usd * 100, rest > 0
+  local use_catalog = not (opts and opts.use_catalog == false)
+  local est = Pricing.estimate_usage({
+    requests = m.requests or 1,
+    tokens = m.tokens or 0,
+    models = { [name] = m },
+  }, rates, { use_catalog = use_catalog })
+  return est.credits, est.rough == true
 end
 
---- Estimated credits from `usage.rates` (1 credit = $0.01).
+--- Estimated credits via the unified `Pricing` engine (1 credit = $0.01).
+--- User `usage.rates` always takes precedence over the built-in official
+--- GitHub Copilot pricing table (`opts.use_catalog ~= false` by default).
+--- Evaluates per-request long-context pricing tiers and lossless `tier_buckets`
+--- so long tasks never undercount past the 256-request detail buffer.
 ---@param acc Coagent.UsageAcc?
 ---@param rates table?
+---@param opts {use_catalog:boolean?}?
 ---@return number? credits nil when no rates apply
 ---@return integer unpriced tokens of models without a rate (and no default)
----@return boolean rough some tokens were priced without an input/output breakdown
-function M.estimate(acc, rates)
-  if not acc or type(rates) ~= 'table' or next(rates) == nil then
-    return nil, 0, false
+---@return boolean rough some tokens were priced without a complete breakdown
+---@return table? detail full Pricing.estimate_usage result
+function M.estimate(acc, rates, opts)
+  if type(acc) ~= 'table' then
+    return nil, 0, false, nil
   end
-  local total, priced, unpriced, rough = 0, false, 0, false
-  for name, m in pairs(acc.models or {}) do
-    local credits, r = credits_for(m, M.rate_for(rates, name, m.resolved))
-    if credits then
-      total = total + credits
-      priced = true
-      rough = rough or r
-    else
-      unpriced = unpriced + (m.tokens or 0)
-    end
-  end
-  if not priced then
-    return nil, unpriced, false
-  end
-  return total, unpriced, rough
+  local use_catalog = not (opts and opts.use_catalog == false)
+  local est = Pricing.estimate_usage(acc, rates, { use_catalog = use_catalog })
+  return est.credits, est.unpriced_tokens or 0, est.rough == true, est
 end
 
 --- Share of input tokens served from the prompt cache, or nil when the API

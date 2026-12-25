@@ -359,7 +359,7 @@ function M.deserialize(data)
   s.plotscope_enabled = type(data.plotscope_enabled) == 'boolean' and data.plotscope_enabled or nil
   s.routing = type(data.routing) == 'table' and data.routing or nil
   s.role_stats = data.role_stats
-  s.usage_totals = data.usage_totals
+  s.usage_totals = type(data.usage_totals) == 'table' and require('coagent.agent.usage').migrate(data.usage_totals) or data.usage_totals
   s.budget = data.budget
   s.budget_offset = data.budget_offset
   s.checkpoints = data.checkpoints or {}

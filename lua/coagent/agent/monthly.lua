@@ -88,7 +88,13 @@ local function empty(period)
     period = period.key,
     since = period.since,
     requests = 0,
-    credits = 0, -- estimated, priced requests only
+    priced_requests = 0,
+    builtin_priced_requests = 0,
+    partial_requests = 0,
+    unpriced_requests = 0,
+    missing_usage_requests = 0,
+    credits = 0, -- known monetary credits (complete + partial; check `cost_status` / `partial_credits`)
+    partial_credits = 0, -- portion of `credits` derived from `monetary_partial` requests
     tokens = 0, -- billed equivalent
     total_tokens = 0,
     unpriced_tokens = 0, -- tokens of requests without a rate (not in `credits`)
@@ -185,34 +191,86 @@ local function bump(t, key, e)
   s.credits = s.credits + (e.credits or 0)
   s.tokens = s.tokens + e.tokens
   s.total_tokens = s.total_tokens + e.total_tokens
-  if not e.credits then
+  if e.credits == nil then
     s.unpriced_tokens = (s.unpriced_tokens or 0) + e.total_tokens
+  elseif e.partial then
+    s.partial_requests = (s.partial_requests or 0) + 1
+  end
+  if e.missing_usage then
+    s.missing_usage_requests = (s.missing_usage_requests or 0) + 1
   end
 end
 
+--- Classify overall monthly cost completeness across the 5 canonical states:
+---   'monetary_estimated' | 'monetary_partial' | 'token_proxy' | 'incomplete' | 'unavailable'
+--- Ensures `monetary_partial` (or records with unpriced/missing requests) is
+--- NEVER treated as a complete monetary total merely because `credits` is numeric.
+---@param data table?
+---@return 'monetary_estimated'|'monetary_partial'|'token_proxy'|'incomplete'|'unavailable'
+function M.cost_status(data)
+  if type(data) ~= 'table' then
+    return 'unavailable'
+  end
+  local reqs = tonumber(data.requests) or 0
+  local total_tok = tonumber(data.total_tokens) or 0
+  local missing = tonumber(data.missing_usage_requests) or 0
+  local priced = tonumber(data.priced_requests) or 0
+  local partial = tonumber(data.partial_requests) or 0
+  local unpriced_reqs = tonumber(data.unpriced_requests) or 0
+  local unpriced_tok = tonumber(data.unpriced_tokens) or 0
+  local credits = tonumber(data.credits) or 0
+
+  if reqs == 0 or (total_tok == 0 and missing >= reqs and priced == 0) then
+    return 'unavailable'
+  end
+  -- Legacy monthly files saved before `priced_requests` existed still have credits > 0
+  local has_priced = priced > 0 or (credits > 0 and unpriced_tok < total_tok)
+  if has_priced then
+    if unpriced_tok == 0 and unpriced_reqs == 0 and partial == 0 and missing == 0 then
+      return 'monetary_estimated'
+    end
+    return 'monetary_partial'
+  end
+  if missing > 0 then
+    return 'incomplete'
+  end
+  if total_tok > 0 then
+    return 'token_proxy'
+  end
+  return 'unavailable'
+end
+
 --- Usage of one model response, ready for `M.add`.
+--- Uses the unified `Usage.estimate` / `Pricing` engine (`usage.rates` > official
+--- Copilot pricing table) with per-request long-context tier evaluation.
 ---@param role string
 ---@param model string
 ---@param res table? backend response
 ---@param rates table?
----@return {model:string, credits:number?, tokens:number, total_tokens:number}
+---@return {model:string, credits:number?, tokens:number, total_tokens:number, cost_status:string?, pricing_source:string?, partial:boolean?, missing_usage:boolean?}
 function M.entry(role, model, res, rates)
   local acc = Usage.new()
-  Usage.add(acc, role, model, res)
+  Usage.add(acc, role, model, res, nil, { rates = rates })
   local name = next(acc.models)
   local m = acc.models[name] or {}
+  local credits, _, _, detail = Usage.estimate(acc, rates)
+  local st = detail and detail.cost_status or nil
   return {
     model = m.resolved or name or '?',
-    credits = (Usage.estimate(acc, rates)),
+    credits = credits,
     tokens = Usage.budget_tokens(acc, 'billed_equivalent'),
     total_tokens = acc.tokens,
+    cost_status = st,
+    pricing_source = detail and detail.pricing_source or nil,
+    partial = (credits ~= nil and st ~= 'monetary_estimated') or nil,
+    missing_usage = ((acc.missing_usage_requests or 0) > 0) or nil,
   }
 end
 
 --- Add one response to the month file.
 ---@param dir string?
 ---@param period Coagent.MonthPeriod
----@param e {model:string, credits:number?, tokens:number, total_tokens:number}
+---@param e {model:string, credits:number?, tokens:number, total_tokens:number, pricing_source:string?, partial:boolean?, missing_usage:boolean?}
 ---@param project string? workspace root
 ---@return boolean ok, string? err
 function M.add(dir, period, e, project)
@@ -220,9 +278,21 @@ function M.add(dir, period, e, project)
     d.requests = d.requests + 1
     d.tokens = d.tokens + e.tokens
     d.total_tokens = d.total_tokens + e.total_tokens
-    if e.credits then
+    if e.missing_usage then
+      d.missing_usage_requests = (d.missing_usage_requests or 0) + 1
+    end
+    if e.credits ~= nil then
+      d.priced_requests = (d.priced_requests or 0) + 1
+      if e.pricing_source == 'builtin_table' or e.pricing_source == 'mixed' then
+        d.builtin_priced_requests = (d.builtin_priced_requests or 0) + 1
+      end
       d.credits = d.credits + e.credits
+      if e.partial then
+        d.partial_requests = (d.partial_requests or 0) + 1
+        d.partial_credits = (d.partial_credits or 0) + e.credits
+      end
     else
+      d.unpriced_requests = (d.unpriced_requests or 0) + 1
       d.unpriced_tokens = d.unpriced_tokens + e.total_tokens
     end
     bump(d.models, e.model or '?', e)

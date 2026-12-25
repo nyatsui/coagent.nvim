@@ -12,40 +12,108 @@
 --- IMPORTANT: Outputs are explicitly tagged `kind = 'estimate'` and NEVER
 --- treated as empirical ground truth for unexecuted models.
 local RoutingLedger = require('coagent.agent.routing_ledger')
+local Pricing = require('coagent.agent.pricing')
 
 local M = {}
 
---- Relative cost tier estimate for a candidate model when deciding upgrade vs
---- downgrade direction. Uses known rates > multiplier > name heuristics.
+--- Name-only fallback cost tier when NEITHER monetary rates (user `usage.rates`
+--- or built-in official Copilot pricing table) NOR backend multipliers exist.
+--- Strictly for cost ordering; NEVER infers model capability.
+local function heuristic_cost_rank(model_id)
+  local low = tostring(model_id or ''):lower()
+  if
+    low:find('luna', 1, true)
+    or low:find('mini', 1, true)
+    or low:find('nano', 1, true)
+    or low:find('haiku', 1, true)
+    or low:find('flash', 1, true)
+    or low:find('small', 1, true)
+  then
+    return 0.25
+  end
+  if
+    low:find('astra', 1, true)
+    or low:find('fable', 1, true)
+    or low:find('opus', 1, true)
+    or low:find('o1', 1, true)
+    or low:find('o3', 1, true)
+    or low:find('pro', 1, true)
+    or low:find('max', 1, true)
+  then
+    return 3.0
+  end
+  return 1.0
+end
+
+--- Monetary price rank for a single candidate model.
+--- Priority:
+---   1. Unified `Pricing.unit_price_index()` (`usage.rates` > built-in official
+---      Copilot pricing table) -> USD/1M blended price (`basis = 'monetary'`)
+---   2. Backend `model_infos[id].multiplier` ONLY when monetary price is unknown
+---      (`basis = 'multiplier'`)
+---   3. Name heuristic fallback (`basis = 'heuristic'`)
+--- NOTE: Price is strictly a cost measure and NEVER implies higher capability.
 ---@param model_id string
----@param opts {rates:table?, model_infos:table<string,table>?}?
----@return number score (lower = cheaper), string basis
+---@param opts {rates:table?, model_infos:table<string,table>?, use_catalog:boolean?}?
+---@return number score (lower = cheaper), 'monetary'|'multiplier'|'heuristic' basis
 function M.relative_cost_rank(model_id, opts)
   opts = opts or {}
-  local rates = opts.rates
-  if type(rates) == 'table' then
-    local r = rates[model_id]
-    if type(r) == 'table' and tonumber(r.input) then
-      return tonumber(r.input) + (tonumber(r.output) or tonumber(r.input)) * 0.3, 'credits'
-    elseif type(r) == 'number' then
-      return r, 'credits'
-    end
+  local idx = Pricing.unit_price_index(model_id, opts.rates, { use_catalog = opts.use_catalog ~= false })
+  if idx ~= nil then
+    return idx, 'monetary'
   end
   local infos = opts.model_infos
   if type(infos) == 'table' and infos[model_id] and tonumber(infos[model_id].multiplier) then
     return tonumber(infos[model_id].multiplier), 'multiplier'
   end
-  local low = tostring(model_id or ''):lower()
-  if low:find('mini', 1, true) or low:find('haiku', 1, true) or low:find('flash', 1, true) or low:find('small', 1, true) or low:find('4o%-mini', 1, false) then
-    return 0.33, 'heuristic'
-  end
-  if low:find('opus', 1, true) or low:find('o1', 1, true) or low:find('o3', 1, true) or low:find('pro', 1, true) or low:find('max', 1, true) then
-    return 3.0, 'heuristic'
-  end
-  return 1.0, 'heuristic'
+  return heuristic_cost_rank(model_id), 'heuristic'
 end
 
---- Pick the best candidate for downgrade (cheaper), upgrade (stronger), or cross-family.
+--- Compute comparable cost ranks across a list of candidate models on ONE
+--- uniform scale so monetary USD prices and legacy multipliers/heuristics are
+--- NEVER mixed in the same comparison.
+---@param candidates string[]
+---@param opts {rates:table?, model_infos:table<string,table>?, use_catalog:boolean?}?
+---@return table<string, number> ranks, 'monetary'|'multiplier'|'heuristic' basis
+function M.compare_cost_ranks(candidates, opts)
+  opts = opts or {}
+  local ranks = {}
+  if type(candidates) ~= 'table' or #candidates == 0 then
+    return ranks, 'monetary'
+  end
+
+  local all_monetary, all_mult = true, true
+  local mon_vals, mult_vals = {}, {}
+  local infos = opts.model_infos
+  for _, mid in ipairs(candidates) do
+    local p = Pricing.unit_price_index(mid, opts.rates, { use_catalog = opts.use_catalog ~= false })
+    if p ~= nil then
+      mon_vals[mid] = p
+    else
+      all_monetary = false
+    end
+    if type(infos) == 'table' and infos[mid] and tonumber(infos[mid].multiplier) then
+      mult_vals[mid] = tonumber(infos[mid].multiplier)
+    else
+      all_mult = false
+    end
+  end
+
+  if all_monetary then
+    return mon_vals, 'monetary'
+  end
+  if all_mult then
+    return mult_vals, 'multiplier'
+  end
+  for _, mid in ipairs(candidates) do
+    ranks[mid] = heuristic_cost_rank(mid)
+  end
+  return ranks, 'heuristic'
+end
+
+--- Pick the best candidate for downgrade (cheaper), upgrade (higher empirical
+--- quality or untested alternative — NEVER assuming price == capability), or
+--- cross-family comparison.
 ---@param chosen string
 ---@param candidates string[]
 ---@param direction 'cheaper'|'stronger'|'cross_family'
@@ -56,26 +124,49 @@ local function pick_alternative(chosen, candidates, direction, opts)
   if type(candidates) ~= 'table' or #candidates == 0 then
     return nil, nil
   end
-  local chosen_rank = M.relative_cost_rank(chosen, opts)
+  local all_ids = { chosen }
+  for _, c in ipairs(candidates) do
+    if c ~= chosen then
+      table.insert(all_ids, c)
+    end
+  end
+  local ranks = M.compare_cost_ranks(all_ids, opts)
+  local chosen_rank = ranks[chosen] or 1.0
   local chosen_fam = RoutingLedger.model_family(chosen)
   local stats = opts.stats or {}
+  local chosen_q = stats[chosen] and stats[chosen].avg_quality or nil
 
   local best, best_score = nil, nil
   for _, c in ipairs(candidates) do
     if c ~= chosen then
-      local r = M.relative_cost_rank(c, opts)
+      local r = ranks[c] or 1.0
       local fam = RoutingLedger.model_family(c)
-      local n_emp = (stats[c] and stats[c].n_empirical) or 0
+      local st = stats[c]
+      local n_emp = (st and st.n_empirical) or 0
+      local c_q = st and st.avg_quality or nil
       if direction == 'cheaper' and r < chosen_rank then
         -- Prefer cheaper candidates with least data first, then cheapest
-        local sc = (chosen_rank - r) / math.max(0.1, chosen_rank) + 0.15 / (n_emp + 1)
+        local sc = (chosen_rank - r) / math.max(0.01, chosen_rank) + 0.15 / (n_emp + 1)
         if not best_score or sc > best_score then
           best, best_score = c, sc
         end
-      elseif direction == 'stronger' and r > chosen_rank then
-        local sc = (r - chosen_rank) / math.max(0.1, chosen_rank) + 0.15 / (n_emp + 1)
-        if not best_score or sc > best_score then
-          best, best_score = c, sc
+      elseif direction == 'stronger' then
+        -- Separate capability from price:
+        --   1. If empirical quality exists and is higher than chosen's quality,
+        --      prefer empirically stronger candidates regardless of price!
+        --   2. If empirical quality is KNOWN to be worse, do NOT recommend it
+        --      just because it is expensive.
+        --   3. Only when empirical evidence is absent (n_emp == 0), allow
+        --      higher-priced/other candidates as unverified hypotheses.
+        local emp_better = (c_q ~= nil and chosen_q ~= nil and c_q > chosen_q + 0.02)
+        local emp_worse = (n_emp >= 2 and c_q ~= nil and chosen_q ~= nil and c_q <= chosen_q)
+        if not emp_worse and (emp_better or (n_emp == 0 and r > chosen_rank) or (c_q ~= nil and chosen_q == nil and c_q >= 0.80)) then
+          local q_bonus = emp_better and ((c_q - chosen_q) * 2.0) or 0
+          local explore_bonus = 0.20 / (n_emp + 1)
+          local sc = q_bonus + explore_bonus + (r > chosen_rank and 0.05 or 0)
+          if not best_score or sc > best_score then
+            best, best_score = c, sc
+          end
         end
       elseif direction == 'cross_family' and fam ~= chosen_fam then
         -- Prefer complementary family with fewest observations
@@ -89,7 +180,7 @@ local function pick_alternative(chosen, candidates, direction, opts)
   if not best then
     return nil, nil
   end
-  local alt_rank = M.relative_cost_rank(best, opts)
+  local alt_rank = ranks[best] or 1.0
   local ratio = chosen_rank > 0 and math.max(0, (chosen_rank - alt_rank) / chosen_rank) or 0
   return best, ratio
 end
@@ -125,7 +216,7 @@ function M.evaluate(actual, ctx)
   ctx = ctx or {}
   local candidates = ctx.candidates or actual.candidate_models or {}
   local ledger = ctx.ledger
-  local stats = ledger and ledger:model_stats({ task_class = actual.task_class, role = actual.role }) or {}
+  local stats = ledger and ledger:model_stats({ task_class = actual.task_class, role = actual.role, current_rates = ctx.rates }) or {}
   local freq_n, freq_total = 1, 1
   if ledger then
     freq_n, freq_total = ledger:task_class_frequency(actual.task_class or 'general')
@@ -137,7 +228,6 @@ function M.evaluate(actual, ctx)
   local steps = tonumber(ctx.steps) or tonumber(cost.requests) or 1
   local q = tonumber(actual.quality) or 0.5
   local chosen = actual.model_id or ''
-  local chosen_rank = M.relative_cost_rank(chosen, ctx)
   local chosen_stats = stats[chosen] or { n_empirical = 0 }
 
   local root_cause = 'well_matched'
@@ -208,7 +298,7 @@ function M.evaluate(actual, ctx)
         model_infos = ctx.model_infos,
         stats = stats,
       })
-      if easy_clean and down_alt and chosen_rank >= 1.0 then
+      if easy_clean and down_alt and (down_ratio or 0) > 0.10 then
         root_cause = 'overprovisioned_suspect'
         alt = down_alt
         savings_ratio = down_ratio or 0.5
@@ -239,6 +329,127 @@ function M.evaluate(actual, ctx)
   end
 
   local boundary, rec_method = pick_boundary(actual, ctx)
+
+  -- Zero-LLM Execution Topology diagnostics (Method A estimates ONLY; never empirical ground truth)
+  local topo = (ctx.execution_profile and ctx.execution_profile.topology) or actual.topology
+  local alt_profile = nil
+  local alt_profile_savings = nil
+  local topology_hints = {}
+  local cprofiles = type(ctx.candidate_profiles) == 'table' and ctx.candidate_profiles or {}
+  local estats = ledger and ledger:execution_stats({ task_class = actual.task_class, difficulty = actual.difficulty, current_rates = ctx.rates }) or {}
+  local Pricing = require('coagent.agent.pricing')
+  local cur_pid = actual.initial_profile_id or actual.profile_id
+  local function profile_obs(p)
+    return (p and estats[p.id] and estats[p.id].n_empirical) or 0
+  end
+  local function find_profile(want_topo, prefer_unobserved)
+    local best = nil
+    for _, p in ipairs(cprofiles) do
+      if (not want_topo or p.topology == want_topo) and (not cur_pid or p.id ~= cur_pid) then
+        if not best then
+          best = p
+        elseif prefer_unobserved and profile_obs(p) < profile_obs(best) then
+          best = p
+        end
+      end
+    end
+    return best
+  end
+  if topo and root_cause ~= 'non_model_issue' and #cprofiles > 1 then
+    local w_reqs = tonumber(ctx.worker_requests) or 0
+    local lead_reads = tonumber(ctx.lead_read_bytes) or 0
+    local consults = type(ctx.consultations) == 'table' and #ctx.consultations or (tonumber(actual.consultations_count) or 0)
+    local chosen_alt_p = nil
+    if topo == 'lead_worker' then
+      if actual.outcome == 'completed' and q >= 0.85 and steps <= 2 and w_reqs <= 2 and (tonumber(ctx.tool_calls) or 0) <= 3 then
+        chosen_alt_p = find_profile('single_cheap', true) or find_profile('consultative', true) or find_profile('single_strong', true)
+        table.insert(topology_hints, 'lead_overhead_suspect')
+        table.insert(reasons, 'Small/short task on lead_worker may be cheaper directly in single execution.')
+      end
+      if lead_reads >= 16000 and w_reqs > 0 then
+        table.insert(topology_hints, 'duplicate_investigation_suspect')
+        table.insert(reasons, string.format('Lead read %dKB while also delegating to worker; possible duplicate codebase investigation.', math.floor(lead_reads / 1024)))
+      end
+      if steps >= 5 and w_reqs > 0 and w_reqs <= steps then
+        table.insert(topology_hints, 'over_fragmented_delegation_suspect')
+        table.insert(reasons, 'High lead step count relative to worker steps suggests overly fine-grained delegation.')
+      end
+      if not chosen_alt_p then
+        chosen_alt_p = find_profile('consultative', true) or find_profile('single_strong', true)
+      end
+    elseif topo == 'single_strong' then
+      if root_cause == 'overprovisioned_suspect' then
+        chosen_alt_p = find_profile('single_cheap', true) or find_profile('consultative', true) or find_profile('lead_worker', true)
+        table.insert(topology_hints, 'strong_single_overprovisioned')
+      else
+        -- Even on medium/high tasks where Sol single succeeded, check unobserved
+        -- lower-cost topologies (lead_worker = Sol Lead + Luna Worker, or consultative = Luna + Sol)
+        -- so cold-start profiles get counterfactually verified!
+        local lw = find_profile('lead_worker', true)
+        local cs = find_profile('consultative', true)
+        local sc = find_profile('single_cheap', true)
+        if lw and profile_obs(lw) == 0 then
+          chosen_alt_p = lw
+          table.insert(topology_hints, 'unverified_lead_worker_candidate')
+          table.insert(reasons, 'Alternative topology lead_worker has 0 empirical observations for this task class/difficulty; counterfactual branch can verify cost savings vs single_strong.')
+        elseif cs and profile_obs(cs) == 0 then
+          chosen_alt_p = cs
+          table.insert(topology_hints, 'unverified_consultative_candidate')
+          table.insert(reasons, 'Alternative topology consultative has 0 empirical observations for this task class/difficulty; counterfactual branch can verify cost savings vs single_strong.')
+        elseif sc and actual.difficulty == 'low' and profile_obs(sc) == 0 then
+          chosen_alt_p = sc
+          table.insert(topology_hints, 'unverified_single_cheap_candidate')
+        else
+          chosen_alt_p = lw or cs or sc
+        end
+      end
+    elseif topo == 'single_cheap' then
+      if root_cause == 'underprovisioned_suspect' then
+        chosen_alt_p = find_profile('consultative', true) or find_profile('lead_worker', true) or find_profile('single_strong', true)
+        table.insert(topology_hints, 'consultation_could_reduce_rework')
+        table.insert(reasons, 'Struggled on single_cheap; consultative execution (on-demand strong consultation) may avoid rework at lower cost than full strong single.')
+      else
+        local cs = find_profile('consultative', true)
+        if cs and profile_obs(cs) == 0 then
+          chosen_alt_p = cs
+          table.insert(topology_hints, 'unverified_consultative_candidate')
+        end
+      end
+    elseif topo == 'consultative' then
+      if consults == 0 and actual.outcome == 'completed' and q >= 0.85 then
+        chosen_alt_p = find_profile('single_cheap', true)
+        table.insert(topology_hints, 'zero_consultation_completed')
+      elseif actual.outcome ~= 'completed' or q < 0.70 then
+        chosen_alt_p = find_profile('lead_worker', true) or find_profile('single_strong', true)
+      else
+        local lw = find_profile('lead_worker', true)
+        if lw and profile_obs(lw) == 0 then
+          chosen_alt_p = lw
+        end
+      end
+    end
+
+    if chosen_alt_p then
+      alt_profile = chosen_alt_p.id
+      local cur_cr = (actual.cost and tonumber(actual.cost.credits))
+        or (ctx.execution_profile and Pricing.estimate_profile_prior_cost(ctx.execution_profile, { difficulty = actual.difficulty, user_rates = ctx.rates }).credits)
+      local alt_s = estats[chosen_alt_p.id]
+      local alt_cr = (alt_s and alt_s.avg_credits)
+        or Pricing.estimate_profile_prior_cost(chosen_alt_p, { difficulty = actual.difficulty, user_rates = ctx.rates }).credits
+      if cur_cr and cur_cr > 0 and alt_cr then
+        alt_profile_savings = math.max(0.15, math.min(0.95, math.abs(cur_cr - alt_cr) / cur_cr))
+      else
+        alt_profile_savings = 0.35
+      end
+      -- Cold-start profile exploration: ensure unobserved candidate profiles carry
+      -- genuine epistemic uncertainty so EvalScheduler can evaluate them!
+      if profile_obs(chosen_alt_p) == 0 then
+        uncertainty = math.max(uncertainty, 0.70)
+        savings_ratio = math.max(savings_ratio or 0, alt_profile_savings)
+      end
+    end
+  end
+
   return {
     kind = 'estimate',
     empirical = false,
@@ -251,6 +462,12 @@ function M.evaluate(actual, ctx)
     model_id = chosen,
     resolved_model = actual.resolved_model,
     model_family = actual.model_family or RoutingLedger.model_family(chosen),
+    profile_id = actual.profile_id,
+    initial_profile_id = actual.initial_profile_id,
+    topology = topo,
+    alternative_profile = alt_profile,
+    estimated_profile_savings_ratio = alt_profile_savings and (math.floor(alt_profile_savings * 1000 + 0.5) / 1000) or nil,
+    topology_hints = #topology_hints > 0 and topology_hints or nil,
     candidate_models = candidates,
     policy_version = actual.policy_version,
     routing_mode = actual.routing_mode,
