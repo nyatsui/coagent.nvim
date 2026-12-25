@@ -403,16 +403,53 @@ describe('#clipboard', function()
 end)
 
 describe('#reference completion', function()
-  it('offers reference names after # at a word start', function()
-    local start, items = slash.complete_reference('see #u')
-    assert.are.equal(4, start)
-    assert.are.same({ '#url:' }, vim.tbl_map(function(i)
+  local PlotScope = require('coagent.agent.plotscope')
+  local config = require('coagent.config')
+
+  local function words(items)
+    return vim.tbl_map(function(i)
       return i.word
-    end, items))
-    local _, all = slash.complete_reference('#')
-    -- #docimage only with documents.enabled (off by default)
-    assert.are.equal(vim.tbl_count(context.REFERENCES) - 1, #all)
-    assert.is_nil((slash.complete_reference('issue#1')))
-    assert.is_nil((slash.complete_reference('a#b')))
+    end, items)
+  end
+
+  it('offers reference names after # at a word start and gates #viz on PlotScope', function()
+    local orig_plugin = PlotScope._plugin
+    local orig_enabled = config.options.plotscope and config.options.plotscope.enabled
+    local orig_docs = config.options.documents and config.options.documents.enabled
+    PlotScope._plugin = function()
+      return nil
+    end
+
+    local ok, err = pcall(function()
+      local start, items = slash.complete_reference('see #u')
+      assert.are.equal(4, start)
+      assert.are.same({ '#url:' }, words(items))
+
+      -- Both #docimage (documents.enabled = false) and #viz (PlotScope disabled) are omitted
+      config.options.documents.enabled = false
+      config.options.plotscope.enabled = false
+      local _, all_off = slash.complete_reference('#')
+      assert.are.equal(vim.tbl_count(context.REFERENCES) - 2, #all_off)
+      assert.is_false(vim.tbl_contains(words(all_off), '#viz'))
+      assert.is_false(vim.tbl_contains(words(all_off), '#docimage:'))
+
+      -- Enabling PlotScope exposes #viz in completion
+      config.options.plotscope.enabled = true
+      local _, all_on = slash.complete_reference('#')
+      assert.are.equal(vim.tbl_count(context.REFERENCES) - 1, #all_on)
+      assert.is_true(vim.tbl_contains(words(all_on), '#viz'))
+
+      assert.is_nil((slash.complete_reference('issue#1')))
+      assert.is_nil((slash.complete_reference('a#b')))
+    end)
+
+    PlotScope._plugin = orig_plugin
+    if config.options.plotscope then
+      config.options.plotscope.enabled = orig_enabled
+    end
+    if config.options.documents then
+      config.options.documents.enabled = orig_docs
+    end
+    assert(ok, err)
   end)
 end)
