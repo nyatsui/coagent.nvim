@@ -43,6 +43,32 @@ function M.check_documents(h)
   end
 end
 
+--- plotscope.*: optional local interactive visualization server integration.
+function M.check_plotscope(h)
+  local PlotScope = require('coagent.agent.plotscope')
+  local o = PlotScope.options()
+  local root = vim.fn.getcwd()
+  local on = PlotScope.enabled(o, nil, root)
+  local disc = PlotScope.discover(o, root)
+  if o.enabled == false then
+    h.info('plotscope.enabled = false: PlotScope tools are off (/viz on enables per session)')
+    return
+  end
+  if not on then
+    h.info("plotscope.enabled = 'auto': inactive (install nyatsui/plotscope or start a PlotScope server to activate automatically)")
+    return
+  end
+  local plug = PlotScope.plugin()
+  local cli = PlotScope.resolve_cli(o)
+  if plug then
+    h.ok('plotscope.nvim plugin found; server URL: ' .. disc.url)
+  elseif cli then
+    h.ok('plotscope CLI found (' .. cli .. '); server URL: ' .. disc.url)
+  else
+    h.warn('plotscope is enabled but neither plotscope.nvim nor the plotscope CLI was found on PATH; server URL: ' .. disc.url)
+  end
+end
+
 function M.check()
   local h = vim.health
   h.start('coagent.nvim')
@@ -107,6 +133,7 @@ function M.check()
   end
 
   M.check_documents(h)
+  M.check_plotscope(h)
 
   local cfg = require('coagent.config').options
   local templates, warnings = require('coagent.agent.templates').all(cfg.prompts)

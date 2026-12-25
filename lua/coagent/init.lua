@@ -2918,6 +2918,7 @@ function M._carry(c)
     harness_profile = c.session.harness_profile,
     harness_features = hfeat and next(hfeat) and vim.deepcopy(hfeat) or nil,
     research = c.session.research and next(c.session.research) and vim.deepcopy(c.session.research) or nil,
+    plotscope_enabled = c.session.plotscope_enabled,
     routing = c.session.routing and next(c.session.routing) and vim.deepcopy(c.session.routing) or nil,
     root = c.ws.root,
     auto_enabled = c.permissions.auto_enabled,
@@ -3011,6 +3012,10 @@ function M._apply_carry(n, keep)
     n:set_research(keep.research)
     local r = n:research()
     table.insert(kept, 'research ' .. (r.enabled and ('on (' .. r.granularity .. ')') or 'off'))
+  end
+  if type(keep.plotscope_enabled) == 'boolean' then
+    n.session.plotscope_enabled = keep.plotscope_enabled
+    table.insert(kept, 'plotscope ' .. (keep.plotscope_enabled and 'on' or 'off'))
   end
   if keep.routing and next(keep.routing) then
     n:set_routing(keep.routing)
@@ -4734,6 +4739,14 @@ function M.winbar()
   return state.view and state.view:bar() or ''
 end
 
+--- `/viz [status|on|off|default|start|stop|open [path]|list|selection [plot_id]]`:
+--- PlotScope interactive visualization server controls (zero LLM requests).
+---@param arg string?
+---@return boolean ok
+function M.viz(arg)
+  return require('coagent.agent.plotscope').command(M.controller(), arg)
+end
+
 --- Register an extra tool (see lua/coagent/tools/init.lua for the shape).
 function M.register_tool(tool)
   table.insert(state.extra_tools, tool)
@@ -4762,6 +4775,7 @@ function M._reset()
   end
   require('coagent.agent.ledger')._reset()
   require('coagent.agent.archive')._reset()
+  require('coagent.agent.plotscope')._reset()
   state.view, state.controller, state.backend, state.store = nil, nil, nil, nil
   state.selection, state.extra_tools = nil, {}
 end

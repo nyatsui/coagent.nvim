@@ -134,6 +134,18 @@ end, {
     return { 'show', 'diff', 'note', 'compare', 'run', 'watch', 'unwatch' }
   end,
 })
+cmd('CoagentViz', function(a)
+  agent().viz(a.args)
+end, {
+  nargs = '*',
+  desc = 'PlotScope visualization server: status | on | off | default | start | stop | open [path] | list | selection [plot_id]',
+  complete = function(_, line)
+    if line:match('^%S+%s+%S+%s') then
+      return {}
+    end
+    return { 'status', 'on', 'off', 'default', 'start', 'stop', 'open', 'list', 'selection' }
+  end,
+})
 cmd('CoagentLedger', function(a)
   agent().ledger(a.args)
 end, {

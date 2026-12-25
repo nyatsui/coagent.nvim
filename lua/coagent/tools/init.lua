@@ -21,6 +21,8 @@ local builtin = {
   fs.read_file,
   require('coagent.tools.symbols').read_symbol,
   require('coagent.agent.documents').tool,
+  require('coagent.agent.plotscope').tool,
+  require('coagent.agent.plotscope').export_tool,
   require('coagent.agent.subagent').tool,
   require('coagent.agent.worker').tool,
   require('coagent.agent.worker').read_tool,
@@ -127,7 +129,7 @@ function Registry:schemas(offers, config, ctx)
   config = config or require('coagent.config').options
   for _, name in ipairs(self.order) do
     local t = self.tools[name]
-    if offers(t.kind) and (type(t.available) ~= 'function' or t.available(config) ~= false) then
+    if offers(t.kind) and (type(t.available) ~= 'function' or t.available(config, ctx) ~= false) then
       local desc = type(t.describe) == 'function' and t.describe(config, ctx) or t.description
       table.insert(out, { name = t.name, description = desc, schema = normalize_schema(t.schema) })
     end

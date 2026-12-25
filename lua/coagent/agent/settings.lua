@@ -16,7 +16,7 @@ local FILE_MODE = tonumber('600', 8)
 
 --- Settings that change what the agent may do without asking.
 --- (documents: names the Python / LibreOffice programs that convert documents)
-M.SENSITIVE = { 'mode', 'auto', 'judge', 'commands', 'terminal', 'delegate', 'instruction_files', 'instructions', 'skills', 'references', 'documents' }
+M.SENSITIVE = { 'mode', 'auto', 'judge', 'commands', 'terminal', 'delegate', 'instruction_files', 'instructions', 'skills', 'references', 'documents', 'plotscope' }
 --- Applied after a restart only.
 M.RESTART = { 'keymaps', 'hide_copilotchat_ui', 'session.dir', 'usage.dir', 'settings_file' }
 --- Never set from here.

@@ -20,6 +20,7 @@ M.REFERENCES = {
   clipboard = 'The system clipboard (+ register, else the unnamed register; an image when it holds no text)',
   image = 'An image for the model: #image:path/shot.png, or #image alone for the clipboard image',
   docimage = 'An image embedded in a document: #docimage:slides/deck.pptx:3 (image 3 as read_document lists it; documents.enabled)',
+  viz = 'PlotScope active plots & user selections: #viz or #viz:<plot_id>',
 }
 
 ------------------------------------------------------------------------------
@@ -405,6 +406,23 @@ function M.resolve_references(text, env)
         body = body .. '\n[... clipped]'
       end
       table.insert(atts, attachment('clipboard', 'clipboard', 'text', body))
+    end,
+    viz = function(arg)
+      local PlotScope = require('coagent.agent.plotscope')
+      local text, label, err = PlotScope.attachment(arg, {
+        ws = env.ws,
+        plotscope = env.plotscope or require('coagent.config').options.plotscope,
+        session = env.session,
+        set_cancel = env.set_cancel,
+      })
+      async.main()
+      if err then
+        table.insert(errors, err)
+        return
+      end
+      if text and text ~= '' then
+        table.insert(atts, attachment('plotscope', label or 'plotscope', 'json', text))
+      end
     end,
   }
 

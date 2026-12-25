@@ -1187,6 +1187,8 @@ function Controller:submit(text, opts)
       references = self.config.references,
       image_base = self:_image_count(),
       documents = self.config.documents,
+      plotscope = self.config.plotscope,
+      session = self.session,
       -- /stop kills a document conversion (@report.pdf)
       set_cancel = function(fn)
         self.cancel_fn = fn
@@ -2067,6 +2069,8 @@ function Controller:_deliver_queue(gen)
       references = self.config.references,
       image_base = self:_image_count() + #batch_images,
       documents = self.config.documents,
+      plotscope = self.config.plotscope,
+      session = self.session,
       set_cancel = function(fn)
         self.cancel_fn = fn
       end,
@@ -4174,7 +4178,7 @@ function Controller:_request(gen)
     return not (forced and tool and tool.kind ~= 'read' and not forced[t.name])
   end, self.registry:schemas(function(kind)
     return self.permissions:offers(kind)
-  end, self.config, { session = self.session }))
+  end, self.config, { session = self.session, root = self.ws and self.ws.root }))
   local budget = self:_budget(model)
   async.main()
   local info = self.model_cache[model]

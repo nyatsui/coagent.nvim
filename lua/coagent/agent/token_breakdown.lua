@@ -95,7 +95,7 @@ local function active_harness_payload(ctrl)
 
   local raw_schemas = ctrl.registry:schemas(function(kind)
     return ctrl.permissions:offers(kind)
-  end, ctrl.config, { session = ctrl.session })
+  end, ctrl.config, { session = ctrl.session, root = ctrl.ws and ctrl.ws.root })
 
   local active_schemas = {}
   for _, s in ipairs(raw_schemas) do

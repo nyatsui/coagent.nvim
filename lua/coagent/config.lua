@@ -751,6 +751,26 @@ local defaults = {
     },
   },
 
+  -- PlotScope (https://github.com/nyatsui/plotscope): local-first interactive
+  -- visualization server integration.
+  --   'auto' (default): enabled automatically when the `plotscope` Neovim
+  --     plugin is installed or `<workspace>/.plotscope/server.json` exists.
+  --   true: always expose `plotscope` (read/visualize), `plotscope_export`
+  --     (write), `/viz` commands, and `#viz[:<plot_id>]` references.
+  --   false: disabled (zero tool schema overhead; `/viz on` still overrides
+  --     per session).
+  plotscope = {
+    enabled = 'auto', -- 'auto' | true | false
+    server_url = nil, -- nil = auto-discover (.plotscope/server.json, plotscope.nvim, $PLOTSCOPE_URL, or host:port)
+    token = nil, -- nil = auto-discover (.plotscope/server.json, plotscope.nvim, or $PLOTSCOPE_TOKEN)
+    cli_cmd = nil, -- nil = auto-resolve via plotscope.nvim or 'plotscope' on PATH
+    auto_start = true, -- auto-start PlotScope daemon if server is unreachable
+    host = '127.0.0.1',
+    port = 8765,
+    timeout_ms = 30 * 1000,
+    default_selection_limit = 200,
+  },
+
   -- Repository instruction files injected as *untrusted, lower-priority* project notes.
   instruction_files = { 'AGENTS.md', '.github/copilot-instructions.md', 'CLAUDE.md' },
   instructions = {

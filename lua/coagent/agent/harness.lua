@@ -354,7 +354,7 @@ function M.allows_tool(name, kind, mode, config, ctx)
     if f._minimal_extra_tools and f._minimal_extra_tools[name] then
       return true
     end
-    if name == 'read_images' or name == 'read_document' then
+    if name == 'read_images' or name == 'read_document' or name == 'plotscope' or name == 'plotscope_export' then
       return false
     end
   end

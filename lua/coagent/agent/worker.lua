@@ -232,7 +232,7 @@ local function tools_for(ctrl, plan_only)
         return false
       end
       return ctrl.permissions:offers(kind)
-    end, ctrl.config, { session = ctrl.session }))
+    end, ctrl.config, { session = ctrl.session, root = ctrl.ws and ctrl.ws.root }))
   do
     local tool = ctrl.registry:get(s.name)
     if

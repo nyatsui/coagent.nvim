@@ -161,6 +161,15 @@ M.COMMANDS = {
     end,
   },
   {
+    name = 'viz',
+    args = '[status|on|off|default|start|stop|open [path]|list|selection [plot_id]]',
+    desc = 'PlotScope interactive visualization server (local, no request): status, toggle tools, start/stop, open file, list, inspect selection',
+    complete = { 'status', 'on', 'off', 'default', 'start', 'stop', 'open', 'list', 'selection' },
+    run = function(arg)
+      return app().viz(arg)
+    end,
+  },
+  {
     name = 'ledger',
     args = '[init|audit|exclude|search|consolidate|check|refresh|note|decision|update|review|log|open|bundle|info ...]',
     desc = 'Project ledger & repository intelligence: open, init [--audit], audit [--local], exclude, search, consolidate, check, refresh',
@@ -652,9 +661,11 @@ function M.complete_reference(before)
   table.sort(names)
   local items = {}
   local docs = require('coagent.agent.documents').enabled()
+  local ok_c, ctrl = pcall(app().controller)
+  local viz = require('coagent.agent.plotscope').enabled(nil, ok_c and ctrl and ctrl.session or nil, ok_c and ctrl and ctrl.ws and ctrl.ws.root or nil)
   for _, n in ipairs(names) do
-    if vim.startswith(n, base) and (n ~= 'docimage' or docs) then
-      local takes_arg = n == 'file' or n == 'url' or n == 'gitdiff' or n == 'image' or n == 'docimage'
+    if vim.startswith(n, base) and (n ~= 'docimage' or docs) and (n ~= 'viz' or viz) then
+      local takes_arg = n == 'file' or n == 'url' or n == 'gitdiff' or n == 'image' or n == 'docimage' or n == 'viz'
       local colon = n == 'file' or n == 'url' or n == 'docimage'
       table.insert(items, { word = '#' .. n .. (colon and ':' or ''), abbr = '#' .. n .. (takes_arg and ':' or ''), menu = refs[n] })
     end
