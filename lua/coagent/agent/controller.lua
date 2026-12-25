@@ -1780,6 +1780,8 @@ function Controller:plan_approve(opts)
     plan_approved = { reviewed = plan.reviewed, start = plan.start, text = item and item.text or nil },
     extra = extra,
     generated = true, -- not typed by the user: summaries do not keep it as theirs
+    execution_profile = opts and opts.execution_profile or nil,
+    skip_routing_telemetry = opts and opts.skip_routing_telemetry or nil,
   })
   if not ok then
     return false, err

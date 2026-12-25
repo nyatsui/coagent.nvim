@@ -336,15 +336,28 @@ function M._run_branch_impl(opts)
         prompt_director = opts.include_director == true and (base_cfg.roles and base_cfg.roles.prompt_director) or { enabled = false },
       })
     end
+    base_cfg.plan = vim.tbl_deep_extend('force', base_cfg.plan or {}, {
+      default = opts.include_plan == true,
+    })
 
     -- Wrap backend to force headless = true so we never abort a live foreground CopilotChat request.
-    -- Preserve worker/consultation role tags when evaluating multi-model profiles.
+    -- Preserve worker/consultation/director/critic/gate/supervisor role tags so multi-model
+    -- profiles and workflow stages behave identically to primary runs.
+    local PRESERVED_ROLES = {
+      worker = true,
+      consultation = true,
+      director = true,
+      critic = true,
+      gate = true,
+      supervisor = true,
+      review_gate = true,
+    }
     local branch_backend = setmetatable({
       ask = function(_, req)
         local r = vim.deepcopy(req)
         r.headless = true
         r.eval_branch = true
-        if not alt_profile or (req.role ~= 'worker' and req.role ~= 'consultation') then
+        if not PRESERVED_ROLES[req.role] then
           r.role = is_control and 'routing_control' or 'routing_branch'
         end
         return opts.backend:ask(r)
@@ -369,6 +382,14 @@ function M._run_branch_impl(opts)
         ctrl:approve(item.id, 'deny')
       end
     end)
+    -- Auto-stop if branch hits budget/limit pause so headless eval never hangs
+    ctrl.events:on('state', function(ev)
+      if ev and ev.to == 'PAUSED' then
+        vim.schedule(function()
+          pcall(ctrl.stop, ctrl, 'branch budget/limit reached')
+        end)
+      end
+    end)
 
     local done_info = nil
     ctrl.events:on('done', function(info)
@@ -378,12 +399,26 @@ function M._run_branch_impl(opts)
     local t0 = uv.hrtime()
     local ok_sub, serr = ctrl:submit(opts.prompt, {
       skip_director = opts.include_director ~= true,
-      skip_plan = true,
+      skip_plan = opts.include_plan ~= true,
       execution_profile = alt_profile,
+      skip_routing_telemetry = true,
     })
     local ok_wait, w_timeout = true, nil
     if ok_sub then
       ok_wait, w_timeout = wait_controller(ctrl, opts.timeout_ms or 120000)
+    end
+    -- When workflow plan stage is active, auto-approve the ready plan and run execution
+    if opts.include_plan == true and ok_sub and ok_wait and ctrl.session and ctrl.session.plan and ctrl.session.plan.phase == 'ready' then
+      done_info = nil
+      local ok_ap, aerr = ctrl:plan_approve({
+        execution_profile = alt_profile,
+        skip_routing_telemetry = true,
+      })
+      if ok_ap then
+        ok_wait, w_timeout = wait_controller(ctrl, opts.timeout_ms or 120000)
+      else
+        ok_sub, serr = false, aerr
+      end
     end
     local elapsed_ms = math.floor((uv.hrtime() - t0) / 1e6)
 
@@ -397,8 +432,10 @@ function M._run_branch_impl(opts)
       end
     end
 
-    -- Always read raw UsageAcc from ctrl.task.usage (done_info.usage is a formatted summary)
-    local task_usage = (ctrl.task and ctrl.task.usage) or Usage.new()
+    -- Read full UsageAcc across all executed stages (including Director + Plan + Execution + Review)
+    local task_usage = (opts.include_plan == true and ctrl.session and ctrl.session.usage_totals)
+      or (ctrl.task and ctrl.task.usage)
+      or Usage.new()
     local retries = (ctrl.task and ctrl.task.tool_errors) or 0
     local cost = RoutingLedger.build_cost(task_usage, {
       rates = opts.rates or (base_cfg.usage and base_cfg.usage.rates),
@@ -449,9 +486,25 @@ function M._run_branch_impl(opts)
     end
 
     local final_ep = (ctrl.task and ctrl.task.execution_profile) or alt_profile
+    local branch_workflow_mode = opts.workflow_mode
+      or ((opts.include_director or opts.include_plan or opts.include_final_check) and 'workflow' or 'isolated')
+    local branch_stages = {
+      director = opts.include_director == true,
+      plan = opts.include_plan == true,
+      final_check = base_cfg.roles and base_cfg.roles.final_check or 'off',
+      supervisor = base_cfg.roles and base_cfg.roles.supervisor == true or false,
+    }
+    -- Prevent mixing lightweight branches (omitting Director/Plan/Review) with
+    -- full-workflow primary measurements on the same empirical cost/quality scale!
+    local workflow_mismatch = false
+    if primary and primary.workflow_mode and primary.workflow_mode ~= branch_workflow_mode then
+      workflow_mismatch = true
+    end
+    local effective_comparability = workflow_mismatch and 'incomparable' or wt.comparability
+    local effective_q_scale = workflow_mismatch and 'lightweight_branch_eval' or q_scale
     local rec = {
       kind = is_control and 'control' or 'branch',
-      empirical = not is_control,
+      empirical = (not is_control) and (not workflow_mismatch),
       purpose = purpose,
       parent_record_id = primary and primary.id or nil,
       task_id = primary and primary.task_id or nil,
@@ -459,7 +512,10 @@ function M._run_branch_impl(opts)
       difficulty = primary and primary.difficulty or 'medium',
       role = primary and primary.role or (alt_profile and alt_profile.topology == 'lead_worker' and 'lead' or 'builder'),
       boundary = boundary,
-      comparability = wt.comparability,
+      comparability = effective_comparability,
+      workflow_mode = branch_workflow_mode,
+      workflow_stages = branch_stages,
+      workflow_mismatch = workflow_mismatch or nil,
       model_id = alt_model,
       effort = opts.effort or (alt_profile and alt_profile.efforts and alt_profile.efforts.primary),
       profile_id = final_ep and final_ep.id or nil,
@@ -473,7 +529,7 @@ function M._run_branch_impl(opts)
       policy_version = primary and primary.policy_version or 1,
       outcome = outcome,
       quality = q,
-      quality_scale = q_scale,
+      quality_scale = effective_q_scale,
       cost = cost,
       cost_basis = basis,
       savings_tokens = savings_tokens,

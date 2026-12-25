@@ -1181,5 +1181,252 @@ describe('Counterfactual Execution Routing', function()
       -- Built-in official pricing table priced claude-sonnet-4.6 even without custom rates!
       assert.is_true(live_report.policies[1].total_monetary_credits > 0)
     end)
+
+    it('filters tasks by EVAL_TASKS string IDs, supports workflow_mode=workflow, enforces global max_credits (incl. counterfactuals), and records full breakdowns', function()
+      -- 1. String task ID list (as passed by scripts/eval.lua from EVAL_TASKS) & comma-separated string
+      local resolved = ExecEval.resolve_tasks({ 't1_simple_edit', 't3_ambiguous_spec' })
+      assert.are.equal(2, #resolved)
+      assert.are.equal('t1_simple_edit', resolved[1].id)
+      assert.are.equal('t3_ambiguous_spec', resolved[2].id)
+      local resolved_csv = ExecEval.resolve_tasks('t4_complex_bug, t7_codebase_investigation')
+      assert.are.equal(2, #resolved_csv)
+      assert.are.equal('t4_complex_bug', resolved_csv[1].id)
+      -- Unknown task ID raises clear error listing valid IDs
+      local ok_bad, err_bad = pcall(ExecEval.resolve_tasks, { 'no_such_task' })
+      assert.is_false(ok_bad)
+      assert.is_truthy(tostring(err_bad):find('Unknown EVAL_TASKS', 1, true), tostring(err_bad))
+
+      -- 2. Run isolated mode with string task IDs (reproduces previously crashing EVAL_TASKS path!)
+      local rep_iso = ExecEval.run({
+        mode = 'mock',
+        workflow_mode = 'isolated',
+        tasks = { 't1_simple_edit', 't3_ambiguous_spec' },
+        conditions = { 'Fixed_Strong', 'Consultative', 'Bidirectional_Lead' },
+      })
+      assert.are.equal('isolated', rep_iso.workflow_mode)
+      assert.are.same({ 't1_simple_edit', 't3_ambiguous_spec' }, rep_iso.selected_tasks)
+      assert.are.equal(3, #rep_iso.policies)
+      for _, p in ipairs(rep_iso.policies) do
+        assert.are.equal(2, p.tasks_total)
+        assert.is_table(p.by_model)
+        assert.is_table(p.by_role)
+        assert.is_table(p.by_stage)
+        assert.is_table(p.effects)
+        -- Stage credit sum matches total_with_eval_credits!
+        local stage_sum = 0
+        for _, sv in pairs(p.by_stage) do
+          stage_sum = stage_sum + (sv.credits or 0)
+        end
+        assert.is_true(math.abs(stage_sum - p.total_with_eval_credits) < 0.01,
+          string.format('%s stage_sum=%.4f vs total=%.4f', p.policy_id, stage_sum, p.total_with_eval_credits))
+      end
+
+      -- 3. Run full `workflow` mode: Prompt Director + Plan + Assignment Spec + Consultation + Critic Review + Retries
+      local rep_wf = ExecEval.run({
+        mode = 'mock',
+        workflow_mode = 'workflow',
+        tasks = { 't3_ambiguous_spec' },
+        conditions = { 'Fixed_Cheap', 'Bidirectional_Lead', 'Consultative' },
+      })
+      assert.are.equal('workflow', rep_wf.workflow_mode)
+      local wf_by_id = {}
+      for _, p in ipairs(rep_wf.policies) do
+        wf_by_id[p.policy_id] = p
+        -- Every policy ran Director, Planning, Execution, and Critic Review stages
+        assert.is_truthy(p.by_stage.director and p.by_stage.director.requests >= 1, p.policy_id .. ' missing director stage')
+        assert.is_truthy(p.by_stage.planning and p.by_stage.planning.requests >= 1, p.policy_id .. ' missing planning stage')
+        assert.is_truthy(p.by_stage.execution and p.by_stage.execution.requests >= 1, p.policy_id .. ' missing execution stage')
+        assert.is_truthy(p.by_stage.review and p.by_stage.review.requests >= 1, p.policy_id .. ' missing review stage')
+        -- Stage sum equals total_with_eval_credits cleanly (no double-counting between plan & exec!)
+        local stage_sum = 0
+        for _, sv in pairs(p.by_stage) do
+          stage_sum = stage_sum + (sv.credits or 0)
+        end
+        assert.is_true(math.abs(stage_sum - p.total_with_eval_credits) < 0.01,
+          string.format('workflow %s stage_sum=%.4f vs total=%.4f', p.policy_id, stage_sum, p.total_with_eval_credits))
+      end
+      -- Bidirectional_Lead recorded Assignment Spec + Worker delegation + Consultation
+      assert.is_true(wf_by_id.Bidirectional_Lead.effects.delegation.assignment_specs >= 1)
+      assert.is_true(wf_by_id.Bidirectional_Lead.effects.delegation.worker_requests >= 1)
+      assert.is_true(wf_by_id.Bidirectional_Lead.effects.consultation.count >= 1)
+      assert.is_true(wf_by_id.Bidirectional_Lead.by_stage.consultation.credits > 0)
+      -- Fixed_Cheap triggered Critic REVISE retry on ambiguous spec; Bidirectional_Lead passed LGTM with 0 retries
+      assert.is_true(wf_by_id.Fixed_Cheap.effects.retries.count >= 1)
+      assert.are.equal(0, wf_by_id.Bidirectional_Lead.effects.retries.count)
+
+      -- Markdown report includes budget, stage breakdown, mechanism effects, and model/role breakdown
+      local md = ExecEval.format_markdown(rep_wf)
+      assert.is_truthy(md:find('workflow_mode = workflow', 1, true), md)
+      assert.is_truthy(md:find('## Stage Breakdown', 1, true), md)
+      assert.is_truthy(md:find('## Mechanism Cost & Effect', 1, true), md)
+      assert.is_truthy(md:find('## Model & Role Breakdown', 1, true), md)
+
+      -- 4. Global soft max_credits pre-call gate prevents 10.399-credit overshoot on a 5.0-credit budget
+      local rep_cap = ExecEval.run({
+        mode = 'mock',
+        workflow_mode = 'isolated',
+        tasks = { 't1_simple_edit', 't2_multi_file', 't3_ambiguous_spec' },
+        conditions = { 'Fixed_Strong', 'Adaptive_Execution' },
+        max_credits = 5.0,
+      })
+      assert.are.equal('soft_budget_pre_call_gated', rep_cap.budget.budget_type)
+      assert.is_true(rep_cap.budget.stopped_by_budget)
+      assert.is_true(rep_cap.budget.spent_credits <= 5.0, 'pre-call gate must not blow past 5.0 cr, got ' .. tostring(rep_cap.budget.spent_credits))
+      assert.are.equal(0, rep_cap.budget.overshoot_credits)
+      assert.is_true(rep_cap.budget.pre_call_blocked_requests >= 1)
+      assert.is_true(rep_cap.budget.tasks_skipped >= 1)
+      -- Neither policy completed all 3 target tasks, so official Pareto must exclude both!
+      assert.are.equal(0, #rep_cap.pareto_frontier)
+      assert.are.equal(2, #rep_cap.excluded_incomplete_taskset_policies)
+      assert.are.equal('partial_budget_stopped', rep_cap.comparison_status)
+    end)
+
+    it('aborts budgeted eval on usage loss or unknown model rate, records overshoot honestly, separates mismatched task sets, and enforces workflow branch parity', function()
+      -- 1. Usage loss mid-run under max_credits aborts immediately (never runs blind)
+      local usage_loss_calls = 0
+      local usage_loss_backend = {
+        ask = function(_, req)
+          usage_loss_calls = usage_loss_calls + 1
+          return {
+            content = 'completed without usage telemetry',
+            usage = {}, -- missing usage!
+            model = req.model,
+          }
+        end,
+        models = function()
+          return { { id = 'gpt-6.2-sol', name = 'Sol' }, { id = 'gpt-6-luna', name = 'Luna' } }
+        end,
+      }
+      local rep_loss = ExecEval.run({
+        mode = 'live', -- exercises live backend path with scripted probe (0 paid API calls!)
+        backend = usage_loss_backend,
+        strong_model = 'gpt-6.2-sol',
+        cheap_model = 'gpt-6-luna',
+        tasks = { 't1_simple_edit', 't2_multi_file' },
+        conditions = { 'Fixed_Strong', 'Fixed_Cheap' },
+        max_credits = 50.0,
+      })
+      assert.are.equal(1, usage_loss_calls) -- Aborted after 1st response lacking usage!
+      assert.is_true(rep_loss.budget.stopped_by_budget)
+      assert.is_true(rep_loss.budget.stopped_by_untracked_cost)
+      assert.are.equal('aborted_untracked_cost', rep_loss.comparison_status)
+      assert.are.equal(0, #rep_loss.pareto_frontier)
+
+      -- 2. Unknown/unpriced model under max_credits aborts BEFORE even 1 backend call!
+      local unpriced_calls = 0
+      local unpriced_backend = {
+        ask = function(_, req)
+          unpriced_calls = unpriced_calls + 1
+          return { content = 'should never run', usage = { input_tokens = 100, output_tokens = 50, total_tokens = 150 }, model = req.model }
+        end,
+        models = function()
+          return { { id = 'unlisted-mystery-model', name = 'Mystery' } }
+        end,
+      }
+      local rep_unpriced = ExecEval.run({
+        mode = 'live',
+        backend = unpriced_backend,
+        strong_model = 'unlisted-mystery-model',
+        cheap_model = 'unlisted-mystery-model',
+        tasks = { 't1_simple_edit' },
+        conditions = { 'Fixed_Strong' },
+        max_credits = 10.0,
+      })
+      assert.are.equal(0, unpriced_calls)
+      assert.is_true(rep_unpriced.budget.stopped_by_untracked_cost)
+      assert.is_true(rep_unpriced.budget.pre_call_blocked_requests >= 1)
+
+      -- 3. Soft budget overshoot recorded honestly when a single allowed call returns huge output
+      local huge_calls = 0
+      local huge_backend = {
+        ask = function(_, req)
+          huge_calls = huge_calls + 1
+          return {
+            content = 'huge response',
+            -- 1M output on gpt-6.2-sol = $10 = 1000 credits (overshoots 5.0 cr soft budget!)
+            usage = { input_tokens = 1000, cached_tokens = 0, output_tokens = 1000000, total_tokens = 1001000 },
+            model = req.model,
+          }
+        end,
+        models = function()
+          return { { id = 'gpt-6.2-sol', name = 'Sol' }, { id = 'gpt-6-luna', name = 'Luna' } }
+        end,
+      }
+      local rep_over = ExecEval.run({
+        mode = 'live',
+        backend = huge_backend,
+        strong_model = 'gpt-6.2-sol',
+        cheap_model = 'gpt-6-luna',
+        tasks = { 't1_simple_edit', 't2_multi_file' },
+        conditions = { 'Fixed_Strong' },
+        max_credits = 5.0,
+      })
+      assert.are.equal(1, huge_calls)
+      assert.is_true(rep_over.budget.overshoot_credits > 990)
+      assert.is_true(rep_over.budget.stopped_by_budget)
+
+      -- 4. Different task sets are refused in official Pareto; shared completed tasks get provisional comparison
+      local pf_diff, _, excl_ts = ExecEval.pareto_frontier({
+        { policy_id = 'PolA', avg_quality = 0.90, total_with_eval_credits = 10.0, cost_status = 'monetary_estimated', monetary_comparable = true, completed_task_ids = { 't1_simple_edit', 't2_multi_file' }, task_set_complete = true },
+        { policy_id = 'PolB', avg_quality = 1.00, total_with_eval_credits = 4.0, cost_status = 'monetary_estimated', monetary_comparable = true, completed_task_ids = { 't1_simple_edit' }, task_set_complete = false },
+      }, 'avg_quality', 'total_with_eval_credits', { required_task_ids = { 't1_simple_edit', 't2_multi_file' } })
+      assert.are.same({ 'PolA' }, pf_diff)
+      assert.are.same({ 'PolB' }, excl_ts)
+
+      -- Mid-run budget stop where Fixed_Cheap finishes both tasks and Fixed_Strong finishes 1 shared task:
+      -- Provisional common-task comparison compares both strictly on t1_simple_edit!
+      local rep_prov = ExecEval.run({
+        mode = 'mock',
+        workflow_mode = 'isolated',
+        tasks = { 't1_simple_edit', 't2_multi_file' },
+        conditions = { 'Fixed_Cheap', 'Fixed_Strong' },
+        max_credits = 35.0,
+      })
+      assert.are.equal('partial_budget_stopped', rep_prov.comparison_status)
+      assert.is_truthy(rep_prov.provisional_common_comparison)
+      assert.is_true(rep_prov.provisional_common_comparison.provisional)
+      assert.are.same({ 't1_simple_edit' }, rep_prov.provisional_common_comparison.task_ids)
+      assert.are.equal(2, #rep_prov.provisional_common_comparison.policies)
+      local md_prov = ExecEval.format_markdown(rep_prov)
+      assert.is_truthy(md_prov:find('soft_budget_pre_call_gated', 1, true), md_prov)
+      assert.is_truthy(md_prov:find('Provisional Comparison on Shared Completed Tasks Only', 1, true), md_prov)
+
+      -- 5. Workflow Counterfactual branch parity (default `match` vs explicit `lightweight` separation)
+      local rep_wf_match = ExecEval.run({
+        mode = 'mock',
+        workflow_mode = 'workflow',
+        branch_workflow_mode = 'match',
+        tasks = { 't1_simple_edit' },
+        conditions = { 'Adaptive_Execution' },
+      })
+      local ad_match = rep_wf_match.policies[1]
+      assert.is_truthy(ad_match.counterfactual_branches and #ad_match.counterfactual_branches >= 1, 'expected warmup counterfactual branch')
+      local b_match = ad_match.counterfactual_branches[1]
+      assert.are.equal('workflow', b_match.workflow_mode)
+      assert.is_true(b_match.workflow_stages.director)
+      assert.is_true(b_match.workflow_stages.plan)
+      assert.are.equal('critic', b_match.workflow_stages.final_check)
+      assert.is_false(b_match.workflow_mismatch)
+      assert.are.equal('exact', b_match.comparability)
+      assert.are.equal(0, ad_match.lightweight_eval_branches)
+
+      local rep_wf_light = ExecEval.run({
+        mode = 'mock',
+        workflow_mode = 'workflow',
+        branch_workflow_mode = 'lightweight',
+        tasks = { 't1_simple_edit' },
+        conditions = { 'Adaptive_Execution' },
+      })
+      local ad_light = rep_wf_light.policies[1]
+      assert.is_truthy(ad_light.counterfactual_branches and #ad_light.counterfactual_branches >= 1)
+      local b_light = ad_light.counterfactual_branches[1]
+      assert.are.equal('lightweight_branch', b_light.workflow_mode)
+      assert.is_false(b_light.workflow_stages.director)
+      assert.is_false(b_light.workflow_stages.plan)
+      assert.is_true(b_light.workflow_mismatch)
+      assert.are.equal('incomparable', b_light.comparability)
+      assert.are.equal('lightweight_branch_eval', b_light.quality_scale)
+      assert.is_true(ad_light.lightweight_eval_branches >= 1)
+    end)
   end)
 end)

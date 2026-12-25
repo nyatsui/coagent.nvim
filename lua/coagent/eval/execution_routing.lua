@@ -28,6 +28,7 @@
 ---     Controller and the evaluation harness.
 local util = require('coagent.core.util')
 local Config = require('coagent.config')
+local Context = require('coagent.agent.context')
 local Mock = require('coagent.backend.mock')
 local Agent = require('coagent.agent')
 local Usage = require('coagent.agent.usage')
@@ -93,6 +94,68 @@ local function extract_last_assistant(ctrl)
     end
   end
   return ''
+end
+
+M.WORKFLOW_MODES = { 'isolated', 'workflow' }
+
+--- Resolve `opts.tasks` cleanly whether callers pass:
+---   * nil / empty table -> all `M.TASKS`
+---   * comma-separated string (`"t1_simple_edit,t3_ambiguous_spec"`)
+---   * string[] of task IDs (`{ "t1_simple_edit", "t3_ambiguous_spec" }`, as from `EVAL_TASKS`)
+---   * table[] of custom task definition objects
+--- Raises a clear error listing valid task IDs if an unknown ID is requested.
+---@param tasks_opt string|string[]|table[]?
+---@return table[]
+function M.resolve_tasks(tasks_opt)
+  if tasks_opt == nil then
+    return M.TASKS
+  end
+  local items = tasks_opt
+  if type(items) == 'string' then
+    local parts = {}
+    for part in items:gmatch('[^,]+') do
+      part = vim.trim(part)
+      if part ~= '' then
+        table.insert(parts, part)
+      end
+    end
+    items = parts
+  end
+  if type(items) ~= 'table' or #items == 0 then
+    return M.TASKS
+  end
+
+  local by_id = {}
+  local valid_ids = {}
+  for _, t in ipairs(M.TASKS) do
+    by_id[t.id] = t
+    table.insert(valid_ids, t.id)
+  end
+
+  local out, seen = {}, {}
+  local unknown = {}
+  for _, entry in ipairs(items) do
+    if type(entry) == 'string' then
+      local id = vim.trim(entry)
+      local found = by_id[id]
+      if found then
+        if not seen[id] then
+          seen[id] = true
+          table.insert(out, found)
+        end
+      else
+        table.insert(unknown, id)
+      end
+    elseif type(entry) == 'table' and entry.id then
+      table.insert(out, entry)
+    else
+      error('Invalid task entry in opts.tasks: expected task ID string or task table, got ' .. type(entry))
+    end
+  end
+  if #unknown > 0 then
+    error(string.format('Unknown EVAL_TASKS id(s): %s (valid IDs: %s)', table.concat(unknown, ', '), table.concat(valid_ids, ', ')))
+  end
+  return out
 end
 
 -- 7-category task benchmark split strictly into warmup (1..4) and held-out eval (5..7)
@@ -343,21 +406,40 @@ M.DEFAULT_MOCK_RATES = {
   ['cheap-model'] = { input = 0.5, cached = 0.05, output = 2.0 },
 }
 
+local function canonical_task_set_key(ids)
+  if type(ids) ~= 'table' or #ids == 0 then
+    return ''
+  end
+  local copy = vim.deepcopy(ids)
+  table.sort(copy)
+  return table.concat(copy, ',')
+end
+
 --- Compute non-dominated Pareto frontier on (avg_quality ↑, total_cost ↓).
---- Policies with incomplete, partial, or unavailable monetary costs are NEVER
---- treated as 0 cost and are strictly EXCLUDED from monetary Pareto frontiers.
+--- Enforces TWO strict scientific fairness guards:
+---   1. Monetary completeness: policies with incomplete, partial, or unavailable
+---      monetary costs are NEVER treated as 0 cost and are strictly EXCLUDED.
+---   2. Identical task-set fairness: policies that executed different or
+---      incomplete task subsets (e.g. due to budget stop) are NEVER compared
+---      directly on the official Pareto frontier.
 ---@param results table[]
 ---@param field_q string?
 ---@param field_c string?
----@return string[] frontier_ids, string[] excluded_incomplete_ids
-function M.pareto_frontier(results, field_q, field_c)
+---@param opts {required_task_ids:string[]?, task_ids_field:string?}?
+---@return string[] frontier_ids, string[] excluded_incomplete_cost_ids, string[] excluded_incomplete_taskset_ids
+function M.pareto_frontier(results, field_q, field_c, opts)
+  opts = opts or {}
   field_q = field_q or 'avg_quality'
   field_c = field_c or 'total_with_eval_credits'
   local is_monetary_field = field_c:find('credit', 1, true) ~= nil
-  local eligible, excluded = {}, {}
+  local required_key = opts.required_task_ids and canonical_task_set_key(opts.required_task_ids) or nil
+  local tids_field = opts.task_ids_field or (field_c == 'eval_total_credits' and 'completed_eval_task_ids' or 'completed_task_ids')
+
+  local eligible, excluded_cost, excluded_taskset = {}, {}, {}
+  local seen_keys = {}
   for _, item in ipairs(results or {}) do
     local c_val = tonumber(item[field_c])
-    local incomplete = (c_val == nil)
+    local cost_incomplete = (c_val == nil)
     if is_monetary_field then
       local st
       local cmp_flag
@@ -369,14 +451,40 @@ function M.pareto_frontier(results, field_q, field_c)
         cmp_flag = item.monetary_comparable
       end
       if cmp_flag == false or (st ~= nil and st ~= 'monetary_estimated') then
-        incomplete = true
+        cost_incomplete = true
       end
     end
-    if incomplete then
-      table.insert(excluded, item.policy_id)
+
+    local taskset_incomplete = false
+    local item_tids = item[tids_field]
+    if required_key ~= nil then
+      if required_key == '' then
+        taskset_incomplete = true
+      elseif type(item_tids) ~= 'table' or canonical_task_set_key(item_tids) ~= required_key then
+        taskset_incomplete = true
+      end
+    elseif item.task_set_complete == false then
+      taskset_incomplete = true
+    elseif type(item_tids) == 'table' then
+      seen_keys[canonical_task_set_key(item_tids)] = true
+    end
+
+    if taskset_incomplete then
+      table.insert(excluded_taskset, item.policy_id)
+    elseif cost_incomplete then
+      table.insert(excluded_cost, item.policy_id)
     else
       table.insert(eligible, item)
     end
+  end
+
+  -- Even without explicit required_task_ids, refuse to compute an official
+  -- Pareto frontier across policies whose completed_task_ids disagree!
+  if required_key == nil and #vim.tbl_keys(seen_keys) > 1 then
+    for _, item in ipairs(eligible) do
+      table.insert(excluded_taskset, item.policy_id)
+    end
+    return {}, excluded_cost, excluded_taskset
   end
 
   local frontier = {}
@@ -396,7 +504,7 @@ function M.pareto_frontier(results, field_q, field_c)
       table.insert(frontier, a.policy_id)
     end
   end
-  return frontier, excluded
+  return frontier, excluded_cost, excluded_taskset
 end
 
 local function make_workspace(task)
@@ -431,11 +539,13 @@ end
 local function make_mock_backend(task, opts)
   local strong_id = opts.strong_model
   local cheap_id = opts.cheap_model
+  local workflow = opts.workflow_mode == 'workflow'
   local state = {
     lead_steps = 0,
     worker_steps = 0,
     cheap_steps = 0,
     strong_steps = 0,
+    critic_calls = 0,
     consulted = false,
     duplicate_reads = 0,
   }
@@ -475,6 +585,21 @@ local function make_mock_backend(task, opts)
     return { { name = 'write_file', arguments = { path = task.target_file, content = task.fixed_content } } }
   end
 
+  local function is_plan_prompt(messages)
+    for i = #messages, 1, -1 do
+      local m = messages[i]
+      if m.role == 'user' and type(m.content) == 'string' then
+        if m.content:find('[Plan mode:', 1, true) then
+          return true
+        end
+        if m.content:find('Plan approved. Execute it now.', 1, true) then
+          return false
+        end
+      end
+    end
+    return false
+  end
+
   local backend = Mock.new(function(messages, _, req)
     local model = req.model
     local role = req.role
@@ -487,6 +612,48 @@ local function make_mock_backend(task, opts)
       elseif t.name == 'execution_control' then
         has_exec_ctrl = true
       end
+    end
+
+    -- Prompt Director stage (active in `workflow` mode)
+    if role == 'director' then
+      return {
+        content = vim.json.encode({
+          version = 1,
+          action = 'enhance',
+          intent = 'execution',
+          objective = 'Complete task accurately: ' .. tostring(task.id),
+          execution_prompt = task.prompt,
+          constraints = { 'Keep edits minimal and preserve existing APIs' },
+          acceptance_criteria = { 'All verification checks pass' },
+          verification_methods = { 'Run verification checks on target files' },
+        }),
+        usage = mk_usage(1400, 0, 120),
+      }
+    end
+
+    -- Final Check Critic review stage (active in `workflow` mode)
+    if role == 'critic' then
+      state.critic_calls = state.critic_calls + 1
+      -- Simulate realistic 1-time revision on complex tasks when cheap single missed edge cases
+      if workflow and state.critic_calls == 1 and task.needs_consult and model == strong_id and state.cheap_steps > 0 and not state.consulted then
+        return {
+          content = 'VERDICT: REVISE\nEdge-case handling is incomplete; verify boundary conditions and update the implementation.',
+          usage = mk_usage(2200, 0, 90),
+        }
+      end
+      return {
+        content = 'LGTM',
+        usage = mk_usage(2000, 0, 60),
+      }
+    end
+
+    -- Plan stage (active in `workflow` mode before plan approval)
+    if workflow and role ~= 'worker' and role ~= 'consultation' and is_plan_prompt(messages) then
+      return {
+        content = string.format('Plan for %s:\n1. Inspect `%s`.\n2. Apply minimal fix matching edge cases.\n3. Verify behavior.',
+          tostring(task.id), tostring(task.target_file or 'src/index.lua')),
+        usage = mk_usage(2200, 0, 110),
+      }
     end
 
     if role == 'consultation' then
@@ -544,6 +711,17 @@ local function make_mock_backend(task, opts)
 
     if has_worker_tool then
       state.lead_steps = state.lead_steps + 1
+      local worker_args = { task = task.prompt, files = task.target_file and { task.target_file } or nil }
+      if workflow then
+        worker_args.assignment_spec = {
+          version = 1,
+          objective = 'Complete ' .. tostring(task.id),
+          intent = task.read_only and 'analysis' or 'implementation',
+          scope = task.target_file and { task.target_file } or { 'src/index.lua' },
+          constraints = { 'Minimal targeted change' },
+          acceptance_criteria = { 'Pass all edge-case checks' },
+        }
+      end
       if state.lead_steps == 1 then
         if not has_consult_tool and not task.read_only and opts.simulate_lead_preread then
           state.duplicate_reads = state.duplicate_reads + 1
@@ -553,12 +731,12 @@ local function make_mock_backend(task, opts)
           }
         end
         return {
-          tool_calls = { { name = 'worker', arguments = { task = task.prompt, files = task.target_file and { task.target_file } or nil } } },
+          tool_calls = { { name = 'worker', arguments = worker_args } },
           usage = mk_usage(4000, 1500, 180),
         }
       elseif state.lead_steps == 2 and opts.simulate_lead_preread and not has_consult_tool and not task.read_only then
         return {
-          tool_calls = { { name = 'worker', arguments = { task = task.prompt, files = { task.target_file } } } },
+          tool_calls = { { name = 'worker', arguments = worker_args } },
           usage = mk_usage(4800, 3200, 180),
         }
       end
@@ -667,13 +845,377 @@ local function resolve_live_backend(opts)
   return b
 end
 
+--- Map an execution role to a disjoint canonical processing stage.
+---@param role_name string
+---@param in_plan_phase boolean?
+---@return 'director'|'planning'|'execution'|'consultation'|'review'|'counterfactual_eval'
+local function stage_for_role(role_name, in_plan_phase)
+  if role_name == 'director' then
+    return 'director'
+  end
+  if role_name == 'consultation' then
+    return 'consultation'
+  end
+  if role_name == 'critic' or role_name == 'gate' or role_name == 'advisor' or role_name == 'supervisor' or role_name == 'review_gate' or role_name == 'judge' or role_name == 'judge_review' then
+    return 'review'
+  end
+  if role_name == 'routing_evaluation' or role_name == 'routing_eval' or role_name == 'routing_branch' or role_name == 'routing_control' then
+    return 'counterfactual_eval'
+  end
+  if in_plan_phase or role_name == 'plan' then
+    return 'planning'
+  end
+  return 'execution'
+end
+
+local function add_breakdown_entry(dst, key, reqs, tokens, credits)
+  local e = dst[key]
+  if not e then
+    e = { requests = 0, tokens = 0, credits = 0, has_credits = true }
+    dst[key] = e
+  end
+  e.requests = e.requests + (tonumber(reqs) or 0)
+  e.tokens = e.tokens + (tonumber(tokens) or 0)
+  if credits ~= nil then
+    e.credits = e.credits + credits
+  elseif (tonumber(reqs) or 0) > 0 or (tonumber(tokens) or 0) > 0 then
+    e.has_credits = false
+  end
+end
+
+local function merge_breakdown_map(dst, src)
+  for k, v in pairs(src or {}) do
+    add_breakdown_entry(dst, k, v.requests, v.tokens, v.has_credits ~= false and v.credits or nil)
+  end
+end
+
+local function finalize_breakdown_map(src)
+  local out = {}
+  for k, v in pairs(src or {}) do
+    out[k] = {
+      requests = v.requests,
+      tokens = v.tokens,
+      credits = v.has_credits and (math.floor(v.credits * 10000 + 0.5) / 10000) or nil,
+    }
+  end
+  return out
+end
+
+--- Build disjoint per-stage breakdown across optional planning phase usage,
+--- execution phase usage, and counterfactual evaluation usage.
+local function build_stage_breakdown(plan_cost, exec_cost, eval_cost_list)
+  local stages = {}
+  if plan_cost and type(plan_cost.by_role) == 'table' then
+    for rname, rs in pairs(plan_cost.by_role) do
+      local st = stage_for_role(rname, true)
+      add_breakdown_entry(stages, st, rs.requests, rs.tokens, rs.credits)
+    end
+  end
+  if exec_cost and type(exec_cost.by_role) == 'table' then
+    for rname, rs in pairs(exec_cost.by_role) do
+      local st = stage_for_role(rname, false)
+      add_breakdown_entry(stages, st, rs.requests, rs.tokens, rs.credits)
+    end
+  end
+  for _, ec in ipairs(eval_cost_list or {}) do
+    if type(ec) == 'table' then
+      add_breakdown_entry(stages, 'counterfactual_eval', ec.requests, ec.tokens_total, ec.credits)
+    end
+  end
+  return stages
+end
+
+--- Pre-call Soft Budget Guard wrapping every backend call across primary runs,
+--- Director, Plan, Worker, Consultation, Critic, and Counterfactual branches.
+---
+--- Behavior when `max_credits` is set:
+---   1. Before EVERY `ask(req)`, estimates request credit cost from input tokens
+---      (`Context.estimate` + tool schema bytes), expected/max output tokens, and
+---      `Pricing.price_request`.
+---   2. If the model's monetary rate is unknown, aborts immediately before call
+---      (`untracked_cost = true`) so budgeted evaluation NEVER runs blind.
+---   3. If `remaining <= 0` or `est_req_credits > remaining`, blocks the call
+---      BEFORE dispatch (`pre_call_blocked_requests += 1`).
+---   4. After `ask(req)` returns, prices the actual response immediately; if
+---      usage telemetry is missing/partial or the resolved model is unpriced,
+---      stops further budgeted execution (`untracked_cost = true`).
+---   5. Because an already-dispatched provider call can return more output
+---      tokens than estimated, this is explicitly a **soft budget** and records
+---      any `overshoot_credits = max(0, spent_credits - max_credits)` honestly.
+---@param max_credits number?
+---@param rates table?
+---@param est_output_tokens integer?
+---@return table guard
+local function new_budget_guard(max_credits, rates, est_output_tokens)
+  return {
+    max_credits = max_credits,
+    rates = rates,
+    est_output_tokens = tonumber(est_output_tokens) or 512,
+    spent_credits = 0,
+    spent_tokens_billed_eq = 0,
+    stopped = false,
+    stopped_by_untracked_cost = false,
+    stop_reason = nil,
+    blocked_calls = 0,
+    calls_made = 0,
+    last_trial_aborted = false,
+  }
+end
+
+local function estimate_request_credits(req, rates, default_out_tokens)
+  local rate = Pricing.resolve(req.model, rates, nil, { use_catalog = true })
+  if not rate then
+    return nil, 'unknown_model_rate:' .. tostring(req.model)
+  end
+  local est_in = Context.estimate(req.messages or {}, req.system_prompt or '')
+  if type(req.tools) == 'table' and #req.tools > 0 then
+    local ok_j, enc = pcall(vim.json.encode, req.tools)
+    if ok_j and type(enc) == 'string' then
+      est_in = est_in + math.ceil(#enc / 3.5)
+    end
+  end
+  local est_out = tonumber(req.max_output_tokens) or tonumber(req.max_tokens) or default_out_tokens or 512
+  local pr = Pricing.price_request({
+    model = req.model,
+    input_tokens = est_in,
+    cached_tokens = 0,
+    output_tokens = est_out,
+    total_tokens = est_in + est_out,
+  }, rates, { use_catalog = true })
+  if not pr or pr.credits == nil then
+    return nil, 'unpriceable_request:' .. tostring(req.model)
+  end
+  return pr.credits, nil, est_in, est_out
+end
+
+--- Wrap a backend so EVERY LLM call passes through the shared `guard`.
+local function wrap_budget_backend(inner, guard, context_label)
+  return setmetatable({
+    ask = function(_, req)
+      local role_tag = tostring(req and req.role or 'builder')
+      local model_tag = tostring(req and req.model or '?')
+      if guard.max_credits ~= nil then
+        if guard.stopped then
+          guard.blocked_calls = guard.blocked_calls + 1
+          guard.last_trial_aborted = true
+          return nil, 'eval_budget_stopped: ' .. tostring(guard.stop_reason or 'budget limit reached')
+        end
+        local remaining = guard.max_credits - guard.spent_credits
+        if remaining <= 0 then
+          guard.stopped = true
+          guard.blocked_calls = guard.blocked_calls + 1
+          guard.last_trial_aborted = true
+          guard.stop_reason = string.format('Soft budget exhausted before %s [%s/%s] (spent=%.4f / %.4f cr)',
+            tostring(context_label), role_tag, model_tag, guard.spent_credits, guard.max_credits)
+          return nil, 'eval_budget_stopped: ' .. guard.stop_reason
+        end
+        local est_cr, est_err = estimate_request_credits(req or {}, guard.rates, guard.est_output_tokens)
+        if est_cr == nil then
+          guard.stopped = true
+          guard.stopped_by_untracked_cost = true
+          guard.blocked_calls = guard.blocked_calls + 1
+          guard.last_trial_aborted = true
+          guard.stop_reason = string.format('Aborted budgeted eval before %s [%s/%s]: %s (cannot track monetary spend)',
+            tostring(context_label), role_tag, model_tag, tostring(est_err))
+          return nil, 'eval_untracked_cost: ' .. guard.stop_reason
+        end
+        if est_cr > remaining then
+          guard.stopped = true
+          guard.blocked_calls = guard.blocked_calls + 1
+          guard.last_trial_aborted = true
+          guard.stop_reason = string.format('Pre-call soft budget gate blocked %s [%s/%s] (est=%.4f cr > remaining=%.4f cr)',
+            tostring(context_label), role_tag, model_tag, est_cr, remaining)
+          return nil, 'eval_budget_stopped: ' .. guard.stop_reason
+        end
+      end
+
+      guard.calls_made = guard.calls_made + 1
+      local res, err = inner:ask(req)
+      if err or not res or res.cancelled then
+        return res, err
+      end
+
+      local u = res.usage
+      local pr, perr = Pricing.price_request({
+        model = model_tag,
+        resolved = res.model,
+        input_tokens = u and tonumber(u.input_tokens) or nil,
+        cached_tokens = u and tonumber(u.cached_tokens) or nil,
+        cache_write_tokens = u and tonumber(u.cache_write_tokens) or nil,
+        output_tokens = u and tonumber(u.output_tokens) or nil,
+        total_tokens = u and tonumber(u.total_tokens) or nil,
+      }, guard.rates, { use_catalog = true })
+
+      if type(u) == 'table' then
+        guard.spent_tokens_billed_eq = guard.spent_tokens_billed_eq + Usage.budget_tokens({
+          tokens = tonumber(u.total_tokens) or ((tonumber(u.input_tokens) or 0) + (tonumber(u.output_tokens) or 0)),
+          input_tokens = tonumber(u.input_tokens),
+          cached_tokens = tonumber(u.cached_tokens),
+          cache_write_tokens = tonumber(u.cache_write_tokens),
+          output_tokens = tonumber(u.output_tokens),
+          detailed_tokens = (tonumber(u.input_tokens) or tonumber(u.output_tokens)) and (tonumber(u.total_tokens) or ((tonumber(u.input_tokens) or 0) + (tonumber(u.output_tokens) or 0))) or 0,
+        }, 'billed_equivalent')
+      end
+
+      if pr and pr.credits ~= nil then
+        guard.spent_credits = guard.spent_credits + pr.credits
+      end
+
+      if guard.max_credits ~= nil then
+        if (not pr) or pr.partial_breakdown == true then
+          guard.stopped = true
+          guard.stopped_by_untracked_cost = true
+          guard.last_trial_aborted = true
+          guard.stop_reason = string.format('Aborted budgeted eval after %s [%s/%s]: %s (cannot track monetary spend reliably)',
+            tostring(context_label), role_tag, tostring(res.model or model_tag), tostring(perr or 'partial_usage_breakdown'))
+        elseif guard.spent_credits >= guard.max_credits then
+          guard.stopped = true
+          guard.stop_reason = string.format('Soft budget reached after %s [%s/%s] (spent=%.4f / %.4f cr)',
+            tostring(context_label), role_tag, tostring(res.model or model_tag), guard.spent_credits, guard.max_credits)
+        end
+      end
+      return res, err
+    end,
+    cancel = function()
+      if inner.cancel then
+        return inner:cancel()
+      end
+    end,
+    models = function()
+      return inner.models and inner:models() or {}
+    end,
+    model_info = function(_, id)
+      return inner.model_info and inner:model_info(id) or nil
+    end,
+    is_retryable = function(err)
+      local s = tostring(err or '')
+      if s:find('eval_budget_stopped:', 1, true) or s:find('eval_untracked_cost:', 1, true) then
+        return false
+      end
+      return inner.is_retryable and inner.is_retryable(err) or false
+    end,
+  }, { __index = inner })
+end
+
+--- Compute a provisional comparison strictly over the shared intersection of
+--- completed tasks across policies when a run ended early (e.g. budget stop).
+--- Preserves `warmup` vs `eval` split separation for Adaptive_Execution.
+local function build_provisional_common_comparison(policy_results, selected_tasks)
+  local with_completed = {}
+  for _, p in ipairs(policy_results) do
+    if type(p.completed_task_ids) == 'table' and #p.completed_task_ids > 0 then
+      table.insert(with_completed, p)
+    end
+  end
+  if #with_completed < 2 then
+    return nil
+  end
+  local common_ids = {}
+  for _, tid in ipairs(selected_tasks) do
+    local all_have = true
+    for _, p in ipairs(with_completed) do
+      if not vim.tbl_contains(p.completed_task_ids, tid) then
+        all_have = false
+        break
+      end
+    end
+    if all_have then
+      table.insert(common_ids, tid)
+    end
+  end
+  if #common_ids == 0 then
+    return nil
+  end
+
+  local common_set = {}
+  for _, tid in ipairs(common_ids) do
+    common_set[tid] = true
+  end
+
+  local function round4(v)
+    return math.floor(v * 10000 + 0.5) / 10000
+  end
+
+  local prov_policies = {}
+  for _, p in ipairs(with_completed) do
+    local function agg_split(want_split)
+      local n, passed, qsum = 0, 0, 0
+      local p_cr, e_cr, tok = 0, 0, 0
+      local complete = true
+      local tids = {}
+      for _, pt in ipairs(p.per_task or {}) do
+        if common_set[pt.task_id] and pt.completed_fully and (not want_split or pt.split == want_split) then
+          n = n + 1
+          table.insert(tids, pt.task_id)
+          if pt.passed then
+            passed = passed + 1
+          end
+          qsum = qsum + (tonumber(pt.quality) or 0)
+          tok = tok + (tonumber(pt.tokens_billed_eq) or 0) + (tonumber(pt.eval_tokens_billed_eq) or 0)
+          if pt.cost_status == 'monetary_estimated' and tonumber(pt.credits) ~= nil and tonumber(pt.eval_credits) ~= nil then
+            p_cr = p_cr + tonumber(pt.credits)
+            e_cr = e_cr + tonumber(pt.eval_credits)
+          else
+            complete = false
+          end
+        end
+      end
+      local tot = (n > 0 and complete) and (p_cr + e_cr) or nil
+      return {
+        tasks_total = n,
+        tasks_passed = passed,
+        success_rate = n > 0 and (passed / n) or 0,
+        avg_quality = n > 0 and (qsum / n) or 0,
+        cost_status = n == 0 and 'unavailable' or (complete and 'monetary_estimated' or 'monetary_partial'),
+        monetary_comparable = (n > 0 and complete),
+        total_monetary_credits = (n > 0 and complete) and round4(p_cr) or nil,
+        eval_credits = (n > 0 and complete) and round4(e_cr) or nil,
+        total_with_eval_credits = tot and round4(tot) or nil,
+        cost_per_success_credits = (tot and passed > 0) and round4(tot / passed) or nil,
+        total_with_eval_tokens = math.floor(tok + 0.5),
+        completed_task_ids = tids,
+      }
+    end
+    local all_a = agg_split(nil)
+    local warm_a = agg_split('warmup')
+    local eval_a = agg_split('eval')
+    table.insert(prov_policies, vim.tbl_extend('force', all_a, {
+      policy_id = p.policy_id,
+      warmup = warm_a,
+      eval = eval_a,
+      task_set_complete = true,
+    }))
+  end
+
+  local pf = M.pareto_frontier(prov_policies, 'avg_quality', 'total_with_eval_credits', { required_task_ids = common_ids })
+  return {
+    provisional = true,
+    task_ids = common_ids,
+    policies = prov_policies,
+    pareto_frontier = pf,
+    note = string.format('Provisional comparison over %d shared completed task(s) ONLY (%s); excluded from official full-benchmark Pareto.',
+      #common_ids, table.concat(common_ids, ', ')),
+  }
+end
+
 --- Run the 6-policy Execution Routing comparison suite.
----@param opts {mode:'mock'|'live'?, backend:table?, strong_model:string?, cheap_model:string?, rates:table?, tasks:table[]?, conditions:string[]?, timeout_ms:integer?, out_dir:string?}?
+---@param opts {mode:'mock'|'live'?, workflow_mode:'isolated'|'workflow'?, branch_workflow_mode:'match'|'lightweight'?, backend:table?, strong_model:string?, cheap_model:string?, rates:table?, tasks:string|string[]|table[]?, conditions:string[]?, max_credits:number?, est_output_tokens:integer?, timeout_ms:integer?, out_dir:string?}?
 ---@return table report
 function M.run(opts)
   opts = opts or {}
   local mode = opts.mode or 'mock'
   assert(mode == 'mock' or mode == 'live', 'mode must be mock or live')
+
+  local workflow_mode = (opts.workflow_mode or 'isolated'):lower()
+  assert(workflow_mode == 'isolated' or workflow_mode == 'workflow', 'workflow_mode must be isolated or workflow')
+
+  local branch_workflow_mode = (opts.branch_workflow_mode or 'match'):lower()
+  assert(branch_workflow_mode == 'match' or branch_workflow_mode == 'lightweight', 'branch_workflow_mode must be match or lightweight')
+
+  local max_credits = tonumber(opts.max_credits)
+  if max_credits ~= nil then
+    assert(max_credits > 0, 'max_credits must be a positive number')
+  end
 
   local live_backend = nil
   if mode == 'live' then
@@ -687,27 +1229,43 @@ function M.run(opts)
   local strong_id = opts.strong_model or (mode == 'live' and (opts.model or vim.env.EVAL_STRONG_MODEL or 'gpt-6.2-sol') or 'strong-model')
   local cheap_id = opts.cheap_model or (mode == 'live' and (vim.env.EVAL_CHEAP_MODEL or 'gpt-6-luna') or 'cheap-model')
   local rates = opts.rates or (mode == 'mock' and M.DEFAULT_MOCK_RATES or nil)
-  local tasks = opts.tasks or M.TASKS
+  local tasks = M.resolve_tasks(opts.tasks)
   local timeout_ms = tonumber(opts.timeout_ms) or (mode == 'live' and 120000 or 10000)
 
   local policies = M.POLICIES
   if type(opts.conditions) == 'table' and #opts.conditions > 0 then
-    local want = {}
-    for _, id in ipairs(opts.conditions) do
-      want[id] = true
+    local by_pol_id = {}
+    for _, p in ipairs(M.POLICIES) do
+      by_pol_id[p.id] = p
     end
-    policies = vim.tbl_filter(function(p)
-      return want[p.id] == true
-    end, M.POLICIES)
+    local ordered, seen_p, unknown_pols = {}, {}, {}
+    for _, id in ipairs(opts.conditions) do
+      local found = by_pol_id[id]
+      if found then
+        if not seen_p[id] then
+          seen_p[id] = true
+          table.insert(ordered, found)
+        end
+      else
+        table.insert(unknown_pols, tostring(id))
+      end
+    end
+    if #unknown_pols > 0 then
+      error('Unknown EVAL_CONDITIONS policy id(s): ' .. table.concat(unknown_pols, ', '))
+    end
+    policies = ordered
   end
 
-  local p_strong = ExecutionProfile.new({ topology = 'single_strong', models = { primary = strong_id }, consultation_enabled = false })
-  local p_cheap = ExecutionProfile.new({ topology = 'single_cheap', models = { primary = cheap_id }, consultation_enabled = false })
-  local p_lead_fixed = ExecutionProfile.new({ topology = 'lead_worker', models = { primary = strong_id, lead = strong_id, worker = cheap_id }, consultation_enabled = false })
-  local p_lead_bi = ExecutionProfile.new({ topology = 'lead_worker', models = { primary = strong_id, lead = strong_id, worker = cheap_id, consultant = strong_id }, consultation_enabled = true })
-  local p_consult = ExecutionProfile.new({ topology = 'consultative', models = { primary = cheap_id, consultant = strong_id }, consultation_enabled = true })
+  local review_policy = workflow_mode == 'workflow' and 'critic' or 'off'
+  local p_strong = ExecutionProfile.new({ topology = 'single_strong', models = { primary = strong_id }, consultation_enabled = false, review_policy = review_policy })
+  local p_cheap = ExecutionProfile.new({ topology = 'single_cheap', models = { primary = cheap_id }, consultation_enabled = false, review_policy = review_policy })
+  local p_lead_fixed = ExecutionProfile.new({ topology = 'lead_worker', models = { primary = strong_id, lead = strong_id, worker = cheap_id }, consultation_enabled = false, review_policy = review_policy })
+  local p_lead_bi = ExecutionProfile.new({ topology = 'lead_worker', models = { primary = strong_id, lead = strong_id, worker = cheap_id, consultant = strong_id }, consultation_enabled = true, review_policy = review_policy })
+  local p_consult = ExecutionProfile.new({ topology = 'consultative', models = { primary = cheap_id, consultant = strong_id }, consultation_enabled = true, review_policy = review_policy })
 
+  local guard = new_budget_guard(max_credits, rates, opts.est_output_tokens)
   local policy_results = {}
+  local run_tasks_skipped = 0
 
   for _, pol in ipairs(policies) do
     local state_dir = vim.fn.tempname()
@@ -730,252 +1288,517 @@ function M.run(opts)
         incomplete_tasks = 0,
         unavailable_tasks = 0,
         eval_monetary_incomplete = 0,
+        eval_branches_run = 0,
+        lightweight_eval_branches = 0,
+        eval_skipped_budget = 0,
         retries = 0,
+        retry_tasks = 0,
+        retry_tasks_passed = 0,
+        retry_credits = 0,
         duration_ms = 0,
         duplicate_reads = 0,
         consultations = 0,
+        consultation_tasks = 0,
         consultation_ok = 0,
         consultation_credits = 0,
+        consultation_tokens = 0,
+        delegation_worker_calls = 0,
+        delegation_tasks = 0,
+        delegation_tasks_passed = 0,
+        delegation_assignment_specs = 0,
+        delegation_worker_credits = 0,
+        delegation_lead_credits = 0,
+        transitions = 0,
+        transition_tasks = 0,
+        transition_tasks_passed = 0,
+        transition_cache_invalidations = 0,
+        by_model = {},
+        by_role = {},
+        by_stage = {},
       }
     end
     local buckets = { all = empty_bucket(), warmup = empty_bucket(), eval = empty_bucket() }
     local per_task = {}
+    local executed_task_ids = {}
+    local completed_task_ids = {}
+    local completed_eval_task_ids = {}
+    local partial_task_ids = {}
+    local skipped_task_ids = {}
+    local policy_stopped_by_budget = false
+    local branch_records_summary = {}
 
     for _, task in ipairs(tasks) do
-      -- Fresh pristine workspace for THIS policy's primary run
-      local primary_root, clean_primary = make_workspace(task)
-      -- Separate pristine unedited workspace for counterfactual branching (NEVER reuse modified primary_root!)
-      local branch_root, clean_branch = make_workspace(task)
-
-      local backend, mstate
-      if mode == 'live' then
-        backend, mstate = live_backend, { duplicate_reads = 0 }
+      -- Global soft-budget guard BEFORE launching each trial
+      if max_credits and (guard.stopped or guard.spent_credits >= max_credits) then
+        guard.stopped = true
+        guard.stop_reason = guard.stop_reason
+          or string.format('Reached global soft budget (%.4f / %.4f credits) before %s/%s',
+            guard.spent_credits, max_credits, pol.id, task.id)
+        run_tasks_skipped = run_tasks_skipped + 1
+        policy_stopped_by_budget = true
+        table.insert(skipped_task_ids, task.id)
       else
-        backend, mstate = make_mock_backend(task, {
-          strong_model = strong_id,
-          cheap_model = cheap_id,
-          simulate_lead_preread = (pol.id == 'Fixed_Lead'),
-        })
-      end
+        -- Fresh pristine workspace for THIS policy's primary run
+        local primary_root, clean_primary = make_workspace(task)
+        -- Separate pristine unedited workspace for counterfactual branching (NEVER reuse modified primary_root!)
+        local branch_root, clean_branch = make_workspace(task)
 
-      local cfg = vim.tbl_deep_extend('force', Config.defaults(), {
-        model = strong_id,
-        mode = 'auto',
-        auto = { workspaces = { primary_root }, allow_edit = true, allow_write = true },
-        session = { persist = false },
-        ledger = { enabled = false, auto_update = false },
-        usage = { rates = rates or {} },
-        routing = {
-          mode = pol.id == 'Adaptive_Execution' and 'adaptive' or 'observe',
-          candidates = { strong_id, cheap_id },
-          dir = state_dir .. '/rt',
-          explore_rate = 0,
-          eval_budget = { auto_branch = false, max_calls_per_session = 6, cooldown_tasks = 0, min_voi = 0.15 },
-          execution = {
-            enabled = pol.id == 'Adaptive_Execution',
-            objective = 'balanced',
-            profiles = { single = true, lead_worker = true, consultative = true },
-            dynamic_transition = pol.id == 'Adaptive_Execution',
-            model_initiated_consultation = pol.id ~= 'Fixed_Lead',
+        local raw_backend, mstate
+        if mode == 'live' then
+          raw_backend, mstate = live_backend, { duplicate_reads = 0 }
+        else
+          raw_backend, mstate = make_mock_backend(task, {
+            strong_model = strong_id,
+            cheap_model = cheap_id,
+            workflow_mode = workflow_mode,
+            simulate_lead_preread = (pol.id == 'Fixed_Lead'),
+          })
+        end
+        guard.last_trial_aborted = false
+        local backend = wrap_budget_backend(raw_backend, guard, pol.id .. '/' .. task.id)
+
+        local remaining_for_task = max_credits and math.max(0.0001, max_credits - guard.spent_credits) or nil
+        local cfg = vim.tbl_deep_extend('force', Config.defaults(), {
+          model = strong_id,
+          mode = 'auto',
+          auto = { workspaces = { primary_root }, allow_edit = true, allow_write = true },
+          session = { persist = false },
+          ledger = { enabled = false, auto_update = false },
+          plan = { default = (workflow_mode == 'workflow') },
+          roles = workflow_mode == 'workflow' and {
+            prompt_director = { enabled = true, mode = 'auto', model = cheap_id, max_tool_calls = 3 },
+            final_check = 'critic',
+            critic_model = strong_id,
+          } or {},
+          limits = remaining_for_task and { max_task_credits = remaining_for_task } or {},
+          usage = { rates = rates or {} },
+          routing = {
+            mode = pol.id == 'Adaptive_Execution' and 'adaptive' or 'observe',
+            candidates = { strong_id, cheap_id },
+            dir = state_dir .. '/rt',
+            explore_rate = 0,
+            eval_budget = { auto_branch = false, max_calls_per_session = 6, cooldown_tasks = 0, min_voi = 0.15 },
+            execution = {
+              enabled = pol.id == 'Adaptive_Execution',
+              objective = 'balanced',
+              profiles = { single = true, lead_worker = true, consultative = true },
+              dynamic_transition = pol.id == 'Adaptive_Execution',
+              model_initiated_consultation = pol.id ~= 'Fixed_Lead',
+            },
           },
-        },
-      })
-
-      local ctrl = Agent.build({ root = primary_root, config = cfg, backend = backend })
-      ctrl.routing_ledger = ledger
-      ctrl.eval_scheduler = sched
-
-      local explicit_profile = ({
-        Fixed_Strong = p_strong,
-        Fixed_Cheap = p_cheap,
-        Fixed_Lead = p_lead_fixed,
-        Bidirectional_Lead = p_lead_bi,
-        Consultative = p_consult,
-      })[pol.id]
-
-      local t0 = uv.hrtime()
-      -- skip_routing_telemetry = true prevents duplicate ledger records between
-      -- Controller's heuristic telemetry and the eval harness's objective-verified record.
-      local ok_sub, serr = ctrl:submit(task.prompt, {
-        skip_director = true,
-        skip_plan = true,
-        execution_profile = explicit_profile,
-        skip_routing_telemetry = true,
-      })
-      assert(ok_sub, 'submit failed for ' .. task.id .. ': ' .. tostring(serr))
-      local done = vim.wait(timeout_ms, function()
-        return not ctrl:busy()
-      end, 15)
-      assert(done, 'timeout on ' .. pol.id .. '/' .. task.id)
-      local dur_ms = math.floor((uv.hrtime() - t0) / 1e6)
-
-      local last_ans = extract_last_assistant(ctrl)
-      local passed, q, q_scale, verify_note = verify_task(primary_root, task, last_ans)
-      local task_u = (ctrl.task and ctrl.task.usage) or Usage.new()
-      local cost = RoutingLedger.build_cost(task_u, { rates = rates, duration_ms = dur_ms })
-      local task_cost_status = cost.cost_status or 'unavailable'
-      local cr = tonumber(cost.credits) -- NEVER default nil to 0!
-      local task_tokens_eq = tonumber(cost.tokens_billed_eq) or tonumber(cost.tokens_total) or 0
-
-      local active_ep = (ctrl.task and (ctrl.task.initial_execution_profile or ctrl.task.execution_profile)) or explicit_profile or p_strong
-      local decision = (ctrl.task and ctrl.task.routing_decision) or {}
-      local c_list = (ctrl.task and ctrl.task.consultations) or {}
-      local consult_cr_task = (cost.by_role and cost.by_role.consultation and tonumber(cost.by_role.consultation.credits)) or 0
-
-      -- Record single objective-verified actual record (no duplicates!)
-      local actual = ledger:append({
-        kind = 'actual',
-        empirical = true,
-        purpose = 'primary',
-        task_id = string.format('%s-%s', pol.id, task.id),
-        task_class = task.task_class,
-        difficulty = task.difficulty,
-        role = active_ep.topology == 'lead_worker' and 'lead' or 'builder',
-        model_id = active_ep.models.primary,
-        profile_id = active_ep.id,
-        initial_profile_id = active_ep.id,
-        topology = active_ep.topology,
-        profile_label = active_ep.label,
-        candidate_models = { strong_id, cheap_id },
-        candidate_profiles = decision.candidate_profile_ids,
-        execution_trajectory = ctrl.task and ctrl.task.execution_trajectory or nil,
-        consultations_count = #c_list,
-        transitions_count = ctrl.task and ctrl.task.execution_state and ctrl.task.execution_state.transitions or 0,
-        outcome = passed and 'completed' or 'failed',
-        quality = q,
-        quality_scale = q_scale,
-        cost = cost,
-        reason = verify_note,
-      })
-      sched:on_task_complete()
-
-      -- Adaptive_Execution: run profile-level Method A + Scheduler + isolated Method C
-      -- ONLY on warmup split using the SEPARATE pristine unedited `branch_root`!
-      local task_eval_cr = 0
-      local task_eval_tokens = 0
-      local task_eval_incomplete = false
-      if pol.id == 'Adaptive_Execution' and task.split == 'warmup' then
-        local cand_profiles = decision.candidate_profiles or { p_strong, p_cheap, p_lead_bi, p_consult }
-        local est = ModelCritic.evaluate(actual, {
-          candidates = { strong_id, cheap_id },
-          candidate_profiles = cand_profiles,
-          execution_profile = active_ep,
-          rates = rates,
-          ledger = ledger,
-          steps = task_u.requests or 1,
-          tool_calls = ctrl.task and ctrl.task.tool_calls or 0,
         })
-        ledger:append(est)
-        local sd = sched:decide(actual, est, {
-          config = cfg.routing,
-          ledger = ledger,
-          session_tokens = task_u.tokens or 0,
-          allow_branch = true,
-          candidate_profiles = cand_profiles,
-          primary_profile = active_ep,
-          permitted_models = { strong_id, cheap_id },
+
+        local ctrl = Agent.build({ root = primary_root, config = cfg, backend = backend })
+        ctrl.routing_ledger = ledger
+        ctrl.eval_scheduler = sched
+
+        -- Auto-stop if a trial pauses on budget/limit so headless eval never hangs waiting for /resume
+        local hit_task_budget = false
+        ctrl.events:on('state', function(ev)
+          if ev and ev.to == 'PAUSED' then
+            if ev.info and ev.info.reason == 'limit' then
+              hit_task_budget = true
+            end
+            vim.schedule(function()
+              pcall(ctrl.stop, ctrl, 'eval budget limit reached')
+            end)
+          end
+        end)
+
+        local explicit_profile = ({
+          Fixed_Strong = p_strong,
+          Fixed_Cheap = p_cheap,
+          Fixed_Lead = p_lead_fixed,
+          Bidirectional_Lead = p_lead_bi,
+          Consultative = p_consult,
+        })[pol.id]
+
+        local t0 = uv.hrtime()
+        local plan_phase_usage = nil
+        -- skip_routing_telemetry = true prevents duplicate ledger records between
+        -- Controller's heuristic telemetry and the eval harness's objective-verified record.
+        local ok_sub, serr = ctrl:submit(task.prompt, {
+          skip_director = (workflow_mode ~= 'workflow'),
+          skip_plan = (workflow_mode ~= 'workflow'),
+          execution_profile = explicit_profile,
+          skip_routing_telemetry = true,
         })
-        if sd.action == 'branch' and sd.alt_profile then
-          local res_id = sched:reserve(cfg.routing, actual.task_id, 'branch', { est_calls = 2 })
-          if res_id then
-            local b_backend = mode == 'live' and live_backend or make_mock_backend(task, { strong_model = strong_id, cheap_model = cheap_id })
-            local bres = Counterfactual.run_branch({
-              root = branch_root, -- ALWAYS pristine unedited workspace!
-              prompt = task.prompt,
-              alternative_profile = sd.alt_profile,
-              primary_profile = active_ep,
-              config = cfg,
-              backend = b_backend,
-              rates = rates,
-              ledger = ledger,
-              scheduler = sched,
-              reservation_id = res_id,
-              primary_record = actual,
-              timeout_ms = timeout_ms,
-              verify_fn = function(wt_dir, bctrl)
-                -- Read the branch's ACTUAL final assistant text (never inject expected answers!)
-                local branch_ans = extract_last_assistant(bctrl)
-                local okv, _, _, vnote = verify_task(wt_dir, task, branch_ans)
-                return okv, vnote
-              end,
+        assert(ok_sub, 'submit failed for ' .. task.id .. ': ' .. tostring(serr))
+        local done = vim.wait(timeout_ms, function()
+          return not ctrl:busy()
+        end, 15)
+        assert(done, 'timeout on ' .. pol.id .. '/' .. task.id)
+
+        -- In `workflow` mode, if planning finished cleanly (`session.plan.phase == 'ready'`),
+        -- snapshot plan-stage usage and approve execution within remaining credit budget!
+        if workflow_mode == 'workflow' and not hit_task_budget and not guard.stopped and ctrl.session and ctrl.session.plan and ctrl.session.plan.phase == 'ready' then
+          plan_phase_usage = ctrl.task and vim.deepcopy(ctrl.task.usage) or nil
+          if max_credits and guard.spent_credits >= max_credits then
+            hit_task_budget = true
+            guard.stopped = true
+            guard.stop_reason = guard.stop_reason
+              or string.format('Soft budget reached after planning on %s/%s (%.4f / %.4f cr)', pol.id, task.id, guard.spent_credits, max_credits)
+          else
+            if max_credits then
+              ctrl.config.limits.max_task_credits = math.max(0.0001, max_credits - guard.spent_credits)
+            end
+            local ok_ap, aerr = ctrl:plan_approve({
+              execution_profile = explicit_profile,
+              skip_routing_telemetry = true,
             })
-            if bres and bres.record and bres.record.cost then
-              local bc = bres.record.cost
-              task_eval_tokens = task_eval_tokens + (tonumber(bc.tokens_billed_eq) or tonumber(bc.tokens_total) or 0)
-              if bc.cost_status == 'monetary_estimated' and tonumber(bc.credits) ~= nil then
-                task_eval_cr = task_eval_cr + tonumber(bc.credits)
-              else
-                task_eval_incomplete = true
+            assert(ok_ap, 'plan_approve failed for ' .. task.id .. ': ' .. tostring(aerr))
+            local done2 = vim.wait(timeout_ms, function()
+              return not ctrl:busy()
+            end, 15)
+            assert(done2, 'timeout during post-plan execution on ' .. pol.id .. '/' .. task.id)
+          end
+        end
+
+        local dur_ms = math.floor((uv.hrtime() - t0) / 1e6)
+        local aborted_by_budget = hit_task_budget or guard.last_trial_aborted == true or (ctrl:state() ~= 'COMPLETED' and guard.stopped)
+        if aborted_by_budget then
+          policy_stopped_by_budget = true
+          guard.stopped = true
+        end
+
+        local last_ans = extract_last_assistant(ctrl)
+        local passed, q, q_scale, verify_note = verify_task(primary_root, task, last_ans)
+        -- Combined usage across Director + Plan + Execution + Review lives on `ctrl.session.usage_totals`!
+        local combined_u = (ctrl.session and ctrl.session.usage_totals) or (ctrl.task and ctrl.task.usage) or Usage.new()
+        local exec_u = (plan_phase_usage and ctrl.task and ctrl.task.usage) or combined_u
+        local plan_cost = plan_phase_usage and RoutingLedger.build_cost(plan_phase_usage, { rates = rates }) or nil
+        local exec_cost = plan_phase_usage and RoutingLedger.build_cost(exec_u, { rates = rates }) or nil
+        local cost = RoutingLedger.build_cost(combined_u, { rates = rates, duration_ms = dur_ms })
+
+        -- Retry count (tool errors + escalations + critic/gate revisions + supervisor continuations)
+        local tool_errs = 0
+        for _, cnt in pairs((ctrl.task and ctrl.task.fail_counts) or {}) do
+          tool_errs = tool_errs + (tonumber(cnt) or 0)
+        end
+        local fc_res = tostring((ctrl.task and ctrl.task.final_check_result) or '')
+        local fc_revised = (fc_res:find('revised', 1, true) ~= nil or fc_res:find('repaired', 1, true) ~= nil or fc_res:find('escalated', 1, true) ~= nil) and 1 or 0
+        local sup_reqs = (cost.by_role and cost.by_role.supervisor and cost.by_role.supervisor.requests) or 0
+        local retries_n = tool_errs
+          + ((ctrl.task and ctrl.task.escalated) and 1 or 0)
+          + (sup_reqs > 1 and (sup_reqs - 1) or 0)
+          + fc_revised
+        cost.retries = retries_n
+
+        local task_cost_status = cost.cost_status or 'unavailable'
+        local cr = tonumber(cost.credits) -- NEVER default nil to 0!
+        local task_tokens_eq = tonumber(cost.tokens_billed_eq) or tonumber(cost.tokens_total) or 0
+
+        -- If pre-call gate blocked before the very first LLM call (0 requests, 0 spend),
+        -- classify cleanly as skipped rather than scoring an unexecuted workspace.
+        if aborted_by_budget and (combined_u.requests or 0) == 0 then
+          run_tasks_skipped = run_tasks_skipped + 1
+          table.insert(skipped_task_ids, task.id)
+          pcall(ctrl.dispose, ctrl)
+          clean_primary()
+          clean_branch()
+        else
+        -- Track task execution vs completion status for fair Pareto comparison
+        table.insert(executed_task_ids, task.id)
+        local completed_fully = not aborted_by_budget and (combined_u.requests or 0) > 0
+        if completed_fully then
+          table.insert(completed_task_ids, task.id)
+          if task.split == 'eval' then
+            table.insert(completed_eval_task_ids, task.id)
+          end
+        else
+          table.insert(partial_task_ids, task.id)
+        end
+
+        local active_ep = (ctrl.task and (ctrl.task.initial_execution_profile or ctrl.task.execution_profile)) or explicit_profile or p_strong
+        local decision = (ctrl.task and ctrl.task.routing_decision) or {}
+        local c_list = (ctrl.task and ctrl.task.consultations) or {}
+        local assign_recs = (ctrl.task and ctrl.task.assignment_records) or {}
+        local transitions_n = (ctrl.task and ctrl.task.execution_state and ctrl.task.execution_state.transitions) or 0
+        local cache_invs = (ctrl.task and ctrl.task.execution_state and ctrl.task.execution_state.cache_invalidations) or 0
+        local consult_cr_task = (cost.by_role and cost.by_role.consultation and tonumber(cost.by_role.consultation.credits)) or 0
+        local consult_tok_task = (cost.by_role and cost.by_role.consultation and tonumber(cost.by_role.consultation.tokens)) or 0
+        local worker_reqs_task = (cost.by_role and cost.by_role.worker and tonumber(cost.by_role.worker.requests)) or 0
+        local worker_cr_task = (cost.by_role and cost.by_role.worker and tonumber(cost.by_role.worker.credits)) or 0
+        local lead_cr_task = (cost.by_role and cost.by_role.lead and tonumber(cost.by_role.lead.credits)) or 0
+        local retry_cr_task = 0
+        if retries_n > 0 and cr ~= nil and (cost.requests or 0) > 0 then
+          retry_cr_task = cr * math.min(1, retries_n / cost.requests)
+        end
+
+        local primary_workflow_stages = {
+          director = (workflow_mode == 'workflow'),
+          plan = (workflow_mode == 'workflow'),
+          final_check = review_policy,
+          supervisor = false,
+        }
+
+        -- Record single objective-verified actual record (no duplicates!)
+        local actual = ledger:append({
+          kind = 'actual',
+          empirical = completed_fully,
+          purpose = 'primary',
+          task_id = string.format('%s-%s', pol.id, task.id),
+          task_class = task.task_class,
+          difficulty = task.difficulty,
+          workflow_mode = workflow_mode,
+          workflow_stages = primary_workflow_stages,
+          role = active_ep.topology == 'lead_worker' and 'lead' or 'builder',
+          model_id = active_ep.models.primary,
+          profile_id = active_ep.id,
+          initial_profile_id = active_ep.id,
+          topology = active_ep.topology,
+          profile_label = active_ep.label,
+          candidate_models = { strong_id, cheap_id },
+          candidate_profiles = decision.candidate_profile_ids,
+          execution_trajectory = ctrl.task and ctrl.task.execution_trajectory or nil,
+          consultations_count = #c_list,
+          transitions_count = transitions_n,
+          assignment_specs = #assign_recs > 0 and assign_recs or nil,
+          outcome = (completed_fully and passed) and 'completed' or (aborted_by_budget and 'cancelled' or 'failed'),
+          non_model_failure = aborted_by_budget or nil,
+          quality = q,
+          quality_scale = q_scale,
+          cost = cost,
+          reason = aborted_by_budget and ('aborted_by_budget: ' .. tostring(guard.stop_reason or 'limit')) or verify_note,
+        })
+        sched:on_task_complete()
+
+        -- Adaptive_Execution: run profile-level Method A + Scheduler + isolated Method C
+        -- ONLY on warmup split using the SEPARATE pristine unedited `branch_root`,
+        -- matching primary workflow stages in `workflow` mode (unless explicitly
+        -- requested as `lightweight`, which is tagged incomparable & stored separately!),
+        -- and strictly gated by the shared pre-call `BudgetGuard`!
+        local task_eval_cr = 0
+        local task_eval_tokens = 0
+        local task_eval_incomplete = false
+        local task_eval_branches = 0
+        local task_lightweight_branches = 0
+        local task_eval_skipped_budget = 0
+        local eval_cost_records = {}
+        if pol.id == 'Adaptive_Execution' and task.split == 'warmup' and completed_fully then
+          local cand_profiles = decision.candidate_profiles or { p_strong, p_cheap, p_lead_bi, p_consult }
+          local est = ModelCritic.evaluate(actual, {
+            candidates = { strong_id, cheap_id },
+            candidate_profiles = cand_profiles,
+            execution_profile = active_ep,
+            rates = rates,
+            ledger = ledger,
+            steps = combined_u.requests or 1,
+            tool_calls = ctrl.task and ctrl.task.tool_calls or 0,
+          })
+          ledger:append(est)
+          local sd = sched:decide(actual, est, {
+            config = cfg.routing,
+            ledger = ledger,
+            session_tokens = combined_u.tokens or 0,
+            allow_branch = true,
+            candidate_profiles = cand_profiles,
+            primary_profile = active_ep,
+            permitted_models = { strong_id, cheap_id },
+          })
+          if sd.action == 'branch' and sd.alt_profile then
+            if max_credits and (guard.stopped or guard.spent_credits >= max_credits) then
+              task_eval_skipped_budget = task_eval_skipped_budget + 1
+              guard.stopped = true
+            else
+              local res_id = sched:reserve(cfg.routing, actual.task_id, 'branch', { est_calls = 2 })
+              if res_id then
+                local b_cfg = vim.deepcopy(cfg)
+                if max_credits then
+                  b_cfg.limits = b_cfg.limits or {}
+                  b_cfg.limits.max_task_credits = math.max(0.0001, max_credits - guard.spent_credits)
+                end
+                local match_wf = (workflow_mode == 'workflow') and (branch_workflow_mode == 'match')
+                local b_wf_mode = (workflow_mode == 'workflow' and branch_workflow_mode == 'lightweight')
+                    and 'lightweight_branch'
+                  or workflow_mode
+                local raw_b_backend = mode == 'live' and live_backend or make_mock_backend(task, {
+                  strong_model = strong_id,
+                  cheap_model = cheap_id,
+                  workflow_mode = match_wf and 'workflow' or 'isolated',
+                })
+                local b_backend = wrap_budget_backend(raw_b_backend, guard, pol.id .. '/' .. task.id .. ':branch')
+                local bres = Counterfactual.run_branch({
+                  root = branch_root, -- ALWAYS pristine unedited workspace!
+                  prompt = task.prompt,
+                  alternative_profile = sd.alt_profile,
+                  primary_profile = active_ep,
+                  config = b_cfg,
+                  backend = b_backend,
+                  rates = rates,
+                  ledger = ledger,
+                  scheduler = sched,
+                  reservation_id = res_id,
+                  primary_record = actual,
+                  timeout_ms = timeout_ms,
+                  include_director = match_wf,
+                  include_plan = match_wf,
+                  include_final_check = match_wf,
+                  workflow_mode = b_wf_mode,
+                  verify_fn = function(wt_dir, bctrl)
+                    -- Read the branch's ACTUAL final assistant text (never inject expected answers!)
+                    local branch_ans = extract_last_assistant(bctrl)
+                    local okv, _, _, vnote = verify_task(wt_dir, task, branch_ans)
+                    return okv, vnote
+                  end,
+                })
+                if bres and bres.record and bres.record.cost then
+                  local bc = bres.record.cost
+                  task_eval_branches = task_eval_branches + 1
+                  if bres.record.workflow_mismatch then
+                    task_lightweight_branches = task_lightweight_branches + 1
+                  end
+                  table.insert(branch_records_summary, {
+                    task_id = task.id,
+                    profile_id = bres.record.profile_id,
+                    workflow_mode = bres.record.workflow_mode,
+                    workflow_stages = bres.record.workflow_stages,
+                    workflow_mismatch = bres.record.workflow_mismatch == true,
+                    comparability = bres.record.comparability,
+                    quality_scale = bres.record.quality_scale,
+                    credits = bc.credits,
+                  })
+                  table.insert(eval_cost_records, bc)
+                  local b_tok = tonumber(bc.tokens_billed_eq) or tonumber(bc.tokens_total) or 0
+                  task_eval_tokens = task_eval_tokens + b_tok
+                  if bc.cost_status == 'monetary_estimated' and tonumber(bc.credits) ~= nil then
+                    task_eval_cr = task_eval_cr + tonumber(bc.credits)
+                  else
+                    task_eval_incomplete = true
+                  end
+                elseif not (bres and bres.record) then
+                  sched:release(res_id)
+                end
               end
-            elseif not (bres and bres.record) then
-              sched:release(res_id)
             end
           end
         end
-      end
 
-      local function add_bucket(b)
-        b.tasks_total = b.tasks_total + 1
-        if passed then
-          b.tasks_passed = b.tasks_passed + 1
+        local task_stages = plan_cost and build_stage_breakdown(plan_cost, exec_cost, eval_cost_records)
+          or build_stage_breakdown(nil, cost, eval_cost_records)
+        local task_by_model = {}
+        for mid, m in pairs(cost.by_model or {}) do
+          add_breakdown_entry(task_by_model, mid, m.requests, m.tokens, m.credits)
         end
-        b.quality_sum = b.quality_sum + q
-        b.tokens_billed_eq = b.tokens_billed_eq + task_tokens_eq
-        b.eval_tokens_billed_eq = b.eval_tokens_billed_eq + task_eval_tokens
-        if task_cost_status == 'monetary_estimated' and cr ~= nil then
-          b.monetary_complete_tasks = b.monetary_complete_tasks + 1
-          b.monetary_credits = b.monetary_credits + cr
-        elseif task_cost_status == 'monetary_partial' then
-          b.monetary_partial_tasks = b.monetary_partial_tasks + 1
-          if cr ~= nil then
-            b.monetary_credits = b.monetary_credits + cr
+        for _, ec in ipairs(eval_cost_records) do
+          for mid, m in pairs(ec.by_model or {}) do
+            add_breakdown_entry(task_by_model, mid, m.requests, m.tokens, m.credits)
           end
-        elseif task_cost_status == 'token_proxy' then
-          b.token_proxy_tasks = b.token_proxy_tasks + 1
-        elseif task_cost_status == 'incomplete' then
-          b.incomplete_tasks = b.incomplete_tasks + 1
-        else
-          b.unavailable_tasks = b.unavailable_tasks + 1
         end
-        if task_eval_incomplete then
-          b.eval_monetary_incomplete = b.eval_monetary_incomplete + 1
-        else
-          b.eval_credits = b.eval_credits + task_eval_cr
+        local task_by_role = {}
+        for rname, rs in pairs(cost.by_role or {}) do
+          add_breakdown_entry(task_by_role, rname, rs.requests, rs.tokens, rs.credits)
         end
-        b.retries = b.retries + (tonumber(cost.retries) or 0)
-        b.duration_ms = b.duration_ms + dur_ms
-        b.duplicate_reads = b.duplicate_reads + (mstate.duplicate_reads or 0)
-        if #c_list > 0 then
-          b.consultations = b.consultations + #c_list
+        for _, ec in ipairs(eval_cost_records) do
+          add_breakdown_entry(task_by_role, 'routing_evaluation', ec.requests, ec.tokens_total, ec.credits)
+        end
+
+        local function add_bucket(b)
+          b.tasks_total = b.tasks_total + 1
           if passed then
-            b.consultation_ok = b.consultation_ok + 1
+            b.tasks_passed = b.tasks_passed + 1
           end
-          b.consultation_credits = b.consultation_credits + consult_cr_task
+          b.quality_sum = b.quality_sum + q
+          b.tokens_billed_eq = b.tokens_billed_eq + task_tokens_eq
+          b.eval_tokens_billed_eq = b.eval_tokens_billed_eq + task_eval_tokens
+          b.eval_branches_run = b.eval_branches_run + task_eval_branches
+          b.lightweight_eval_branches = b.lightweight_eval_branches + task_lightweight_branches
+          b.eval_skipped_budget = b.eval_skipped_budget + task_eval_skipped_budget
+          if task_cost_status == 'monetary_estimated' and cr ~= nil then
+            b.monetary_complete_tasks = b.monetary_complete_tasks + 1
+            b.monetary_credits = b.monetary_credits + cr
+          elseif task_cost_status == 'monetary_partial' then
+            b.monetary_partial_tasks = b.monetary_partial_tasks + 1
+            if cr ~= nil then
+              b.monetary_credits = b.monetary_credits + cr
+            end
+          elseif task_cost_status == 'token_proxy' then
+            b.token_proxy_tasks = b.token_proxy_tasks + 1
+          elseif task_cost_status == 'incomplete' then
+            b.incomplete_tasks = b.incomplete_tasks + 1
+          else
+            b.unavailable_tasks = b.unavailable_tasks + 1
+          end
+          if task_eval_incomplete then
+            b.eval_monetary_incomplete = b.eval_monetary_incomplete + 1
+          else
+            b.eval_credits = b.eval_credits + task_eval_cr
+          end
+          b.retries = b.retries + retries_n
+          if retries_n > 0 then
+            b.retry_tasks = b.retry_tasks + 1
+            if passed then
+              b.retry_tasks_passed = b.retry_tasks_passed + 1
+            end
+            b.retry_credits = b.retry_credits + retry_cr_task
+          end
+          b.duration_ms = b.duration_ms + dur_ms
+          b.duplicate_reads = b.duplicate_reads + (mstate.duplicate_reads or 0)
+          if #c_list > 0 then
+            b.consultations = b.consultations + #c_list
+            b.consultation_tasks = b.consultation_tasks + 1
+            if passed then
+              b.consultation_ok = b.consultation_ok + 1
+            end
+            b.consultation_credits = b.consultation_credits + consult_cr_task
+            b.consultation_tokens = b.consultation_tokens + consult_tok_task
+          end
+          if worker_reqs_task > 0 or #assign_recs > 0 then
+            b.delegation_worker_calls = b.delegation_worker_calls + worker_reqs_task
+            b.delegation_tasks = b.delegation_tasks + 1
+            if passed then
+              b.delegation_tasks_passed = b.delegation_tasks_passed + 1
+            end
+            b.delegation_assignment_specs = b.delegation_assignment_specs + #assign_recs
+            b.delegation_worker_credits = b.delegation_worker_credits + worker_cr_task
+            b.delegation_lead_credits = b.delegation_lead_credits + lead_cr_task
+          end
+          if transitions_n > 0 then
+            b.transitions = b.transitions + transitions_n
+            b.transition_tasks = b.transition_tasks + 1
+            if passed then
+              b.transition_tasks_passed = b.transition_tasks_passed + 1
+            end
+            b.transition_cache_invalidations = b.transition_cache_invalidations + cache_invs
+          end
+          merge_breakdown_map(b.by_model, task_by_model)
+          merge_breakdown_map(b.by_role, task_by_role)
+          merge_breakdown_map(b.by_stage, task_stages)
+        end
+        add_bucket(buckets.all)
+        add_bucket(task.split == 'eval' and buckets.eval or buckets.warmup)
+
+        table.insert(per_task, {
+          task_id = task.id,
+          split = task.split,
+          category = task.category,
+          profile_id = active_ep.id,
+          topology = active_ep.topology,
+          completed_fully = completed_fully,
+          passed = passed,
+          quality = q,
+          quality_scale = q_scale,
+          verify_note = verify_note,
+          cost_status = task_cost_status,
+          credits = cr,
+          tokens_billed_eq = task_tokens_eq,
+          eval_credits = task_eval_incomplete and nil or task_eval_cr,
+          eval_tokens_billed_eq = task_eval_tokens,
+          consultations = #c_list,
+          delegations = worker_reqs_task,
+          assignment_specs = #assign_recs,
+          transitions = transitions_n,
+          retries = retries_n,
+          stopped_by_budget = aborted_by_budget or nil,
+          by_model = finalize_breakdown_map(task_by_model),
+          by_role = finalize_breakdown_map(task_by_role),
+          by_stage = finalize_breakdown_map(task_stages),
+        })
+        pcall(ctrl.dispose, ctrl)
+        clean_primary()
+        clean_branch()
         end
       end
-      add_bucket(buckets.all)
-      add_bucket(task.split == 'eval' and buckets.eval or buckets.warmup)
-
-      table.insert(per_task, {
-        task_id = task.id,
-        split = task.split,
-        category = task.category,
-        profile_id = active_ep.id,
-        topology = active_ep.topology,
-        passed = passed,
-        quality = q,
-        quality_scale = q_scale,
-        verify_note = verify_note,
-        cost_status = task_cost_status,
-        credits = cr,
-        tokens_billed_eq = task_tokens_eq,
-        eval_credits = task_eval_incomplete and nil or task_eval_cr,
-        eval_tokens_billed_eq = task_eval_tokens,
-        consultations = #c_list,
-      })
-      pcall(ctrl.dispose, ctrl)
-      clean_primary()
-      clean_branch()
     end
 
     local actual_count_in_ledger = #ledger:list({ kind = 'actual' })
@@ -1003,6 +1826,9 @@ function M.run(opts)
 
       local tot = monetary_complete and (b.monetary_credits + b.eval_credits) or nil
       local tot_tok = b.tokens_billed_eq + b.eval_tokens_billed_eq
+      local function round4(v)
+        return math.floor(v * 10000 + 0.5) / 10000
+      end
       return {
         tasks_total = n,
         tasks_passed = b.tasks_passed,
@@ -1011,59 +1837,185 @@ function M.run(opts)
         cost_status = bucket_status,
         monetary_comparable = monetary_complete,
         incomplete_cost_tasks = n - b.monetary_complete_tasks,
-        total_monetary_credits = monetary_complete and (math.floor(b.monetary_credits * 10000 + 0.5) / 10000) or nil,
-        eval_credits = monetary_complete and (math.floor(b.eval_credits * 10000 + 0.5) / 10000) or nil,
-        total_with_eval_credits = tot and (math.floor(tot * 10000 + 0.5) / 10000) or nil,
+        total_monetary_credits = monetary_complete and round4(b.monetary_credits) or nil,
+        eval_credits = monetary_complete and round4(b.eval_credits) or nil,
+        total_with_eval_credits = tot and round4(tot) or nil,
         observed_partial_credits = (not monetary_complete and (b.monetary_complete_tasks > 0 or b.monetary_partial_tasks > 0))
-            and (math.floor((b.monetary_credits + b.eval_credits) * 10000 + 0.5) / 10000)
+            and round4(b.monetary_credits + b.eval_credits)
           or nil,
         total_tokens_billed_eq = math.floor(b.tokens_billed_eq + 0.5),
         eval_tokens_billed_eq = math.floor(b.eval_tokens_billed_eq + 0.5),
         total_with_eval_tokens = math.floor(tot_tok + 0.5),
-        cost_per_success_credits = (tot and b.tasks_passed > 0) and (math.floor((tot / b.tasks_passed) * 10000 + 0.5) / 10000) or nil,
+        eval_branches_run = b.eval_branches_run,
+        lightweight_eval_branches = b.lightweight_eval_branches,
+        eval_skipped_budget = b.eval_skipped_budget,
+        cost_per_success_credits = (tot and b.tasks_passed > 0) and round4(tot / b.tasks_passed) or nil,
         total_retries = b.retries,
         total_duration_ms = b.duration_ms,
         duplicate_reads = b.duplicate_reads,
         consultations = b.consultations,
-        consultation_credits = monetary_complete and (math.floor(b.consultation_credits * 10000 + 0.5) / 10000) or nil,
-        consultation_success_rate = b.consultations > 0 and (b.consultation_ok / b.consultations) or nil,
+        consultation_credits = monetary_complete and round4(b.consultation_credits) or nil,
+        consultation_success_rate = b.consultation_tasks > 0 and (b.consultation_ok / b.consultation_tasks) or nil,
+        by_model = finalize_breakdown_map(b.by_model),
+        by_role = finalize_breakdown_map(b.by_role),
+        by_stage = finalize_breakdown_map(b.by_stage),
+        effects = {
+          consultation = {
+            count = b.consultations,
+            tasks = b.consultation_tasks,
+            tasks_passed = b.consultation_ok,
+            success_rate = b.consultation_tasks > 0 and (b.consultation_ok / b.consultation_tasks) or nil,
+            credits = monetary_complete and round4(b.consultation_credits) or nil,
+            tokens = b.consultation_tokens,
+          },
+          delegation = {
+            worker_requests = b.delegation_worker_calls,
+            tasks = b.delegation_tasks,
+            tasks_passed = b.delegation_tasks_passed,
+            success_rate = b.delegation_tasks > 0 and (b.delegation_tasks_passed / b.delegation_tasks) or nil,
+            assignment_specs = b.delegation_assignment_specs,
+            worker_credits = monetary_complete and round4(b.delegation_worker_credits) or nil,
+            lead_credits = monetary_complete and round4(b.delegation_lead_credits) or nil,
+          },
+          transitions = {
+            count = b.transitions,
+            tasks = b.transition_tasks,
+            tasks_passed = b.transition_tasks_passed,
+            success_rate = b.transition_tasks > 0 and (b.transition_tasks_passed / b.transition_tasks) or nil,
+            cache_invalidations = b.transition_cache_invalidations,
+          },
+          retries = {
+            count = b.retries,
+            tasks = b.retry_tasks,
+            tasks_passed = b.retry_tasks_passed,
+            success_rate = b.retry_tasks > 0 and (b.retry_tasks_passed / b.retry_tasks) or nil,
+            estimated_credits = monetary_complete and round4(b.retry_credits) or nil,
+          },
+        },
       }
     end
 
     local all_s = finalize_bucket(buckets.all)
     local warm_s = finalize_bucket(buckets.warmup)
     local eval_s = finalize_bucket(buckets.eval)
+    local task_set_complete = (#completed_task_ids == #tasks) and (#skipped_task_ids == 0) and (#partial_task_ids == 0)
 
     table.insert(policy_results, vim.tbl_extend('force', all_s, {
       policy_id = pol.id,
       label = pol.label,
+      executed_task_ids = executed_task_ids,
+      completed_task_ids = completed_task_ids,
+      completed_eval_task_ids = completed_eval_task_ids,
+      partial_task_ids = partial_task_ids,
+      skipped_task_ids = skipped_task_ids,
+      tasks_skipped_budget = #skipped_task_ids,
+      stopped_by_budget = policy_stopped_by_budget,
+      task_set_complete = task_set_complete,
       warmup = warm_s,
       eval = eval_s,
       eval_avg_quality = eval_s.avg_quality,
       eval_total_credits = eval_s.total_with_eval_credits,
       eval_total_tokens = eval_s.total_with_eval_tokens,
       ledger_actual_records = actual_count_in_ledger,
+      counterfactual_branches = #branch_records_summary > 0 and branch_records_summary or nil,
       per_task = per_task,
     }))
   end
 
-  local pf, pf_excl = M.pareto_frontier(policy_results, 'avg_quality', 'total_with_eval_credits')
-  local epf, epf_excl = M.pareto_frontier(policy_results, 'eval_avg_quality', 'eval_total_credits')
+  local selected_task_ids = vim.tbl_map(function(t) return t.id end, tasks)
+  local selected_eval_task_ids = {}
+  for _, t in ipairs(tasks) do
+    if t.split == 'eval' then
+      table.insert(selected_eval_task_ids, t.id)
+    end
+  end
+
+  -- Official Pareto strictly enforces BOTH monetary completeness AND identical full task set!
+  local pf, pf_excl_cost, pf_excl_taskset = M.pareto_frontier(
+    policy_results,
+    'avg_quality',
+    'total_with_eval_credits',
+    { required_task_ids = selected_task_ids, task_ids_field = 'completed_task_ids' }
+  )
+  local epf, epf_excl_cost, epf_excl_taskset = M.pareto_frontier(
+    policy_results,
+    'eval_avg_quality',
+    'eval_total_credits',
+    { required_task_ids = selected_eval_task_ids, task_ids_field = 'completed_eval_task_ids' }
+  )
+
+  local all_tasksets_complete = (#pf_excl_taskset == 0)
+  local comparison_status = 'complete'
+  if guard.stopped or not all_tasksets_complete then
+    comparison_status = guard.stopped_by_untracked_cost and 'aborted_untracked_cost' or 'partial_budget_stopped'
+  elseif #pf_excl_cost > 0 then
+    comparison_status = 'incomplete_costs'
+  end
+
+  -- Separate incomplete policies from official comparison; provide provisional
+  -- common-task comparison when policies completed overlapping subsets.
+  local official_eligible_policies = {}
+  local incomplete_policies = {}
+  for _, p in ipairs(policy_results) do
+    if p.task_set_complete and p.monetary_comparable then
+      table.insert(official_eligible_policies, p.policy_id)
+    else
+      table.insert(incomplete_policies, {
+        policy_id = p.policy_id,
+        completed_task_ids = p.completed_task_ids,
+        partial_task_ids = p.partial_task_ids,
+        skipped_task_ids = p.skipped_task_ids,
+        stopped_by_budget = p.stopped_by_budget,
+        cost_status = p.cost_status,
+      })
+    end
+  end
+  local provisional_common = (comparison_status ~= 'complete')
+      and build_provisional_common_comparison(policy_results, selected_task_ids)
+    or nil
+
+  local overshoot = max_credits and math.max(0, guard.spent_credits - max_credits) or 0
+  local function round4(v)
+    return math.floor(v * 10000 + 0.5) / 10000
+  end
 
   local report = {
     mode = mode,
+    workflow_mode = workflow_mode,
+    branch_workflow_mode = branch_workflow_mode,
     live_executed = (mode == 'live'),
     backend_type = (mode == 'live' and 'live' or 'mock'),
     strong_model = strong_id,
     cheap_model = cheap_id,
+    selected_tasks = selected_task_ids,
+    selected_eval_tasks = selected_eval_task_ids,
+    comparison_status = comparison_status,
+    official_eligible_policies = official_eligible_policies,
+    incomplete_policies = incomplete_policies,
+    provisional_common_comparison = provisional_common,
+    budget = {
+      budget_type = max_credits and 'soft_budget_pre_call_gated' or 'unbounded',
+      max_credits = max_credits,
+      spent_credits = round4(guard.spent_credits),
+      remaining_credits = max_credits and math.max(0, round4(max_credits - guard.spent_credits)) or nil,
+      overshoot_credits = round4(overshoot),
+      spent_tokens_billed_eq = math.floor(guard.spent_tokens_billed_eq + 0.5),
+      pre_call_blocked_requests = guard.blocked_calls,
+      stopped_by_budget = guard.stopped,
+      stopped_by_untracked_cost = guard.stopped_by_untracked_cost,
+      stop_reason = guard.stop_reason,
+      tasks_skipped = run_tasks_skipped,
+    },
     honesty_note = mode == 'mock'
         and 'Mock evaluation verifies control flow, monetary cost accounting, worktree isolation, duplicate-record prevention, and Pareto calculation deterministically; it does NOT prove real-LLM quality or savings.'
       or ('Live evaluation executed against real backend (' .. strong_id .. ' / ' .. cheap_id .. ') with executable test verification.'),
     policies = policy_results,
     pareto_frontier = pf,
-    excluded_incomplete_cost_policies = pf_excl,
+    excluded_incomplete_cost_policies = pf_excl_cost,
+    excluded_incomplete_taskset_policies = pf_excl_taskset,
     eval_pareto_frontier = epf,
-    eval_excluded_incomplete_cost_policies = epf_excl,
+    eval_excluded_incomplete_cost_policies = epf_excl_cost,
+    eval_excluded_incomplete_taskset_policies = epf_excl_taskset,
   }
 
   if opts.out_dir and vim.trim(tostring(opts.out_dir)) ~= '' then
@@ -1085,30 +2037,61 @@ function M.format_markdown(report)
     end
     return 'n/a (' .. tostring(st or 'incomplete') .. ')'
   end
+  local function fmt_pct(v)
+    if tonumber(v) ~= nil then
+      return string.format('%d%%', math.floor(v * 100 + 0.5))
+    end
+    return 'n/a'
+  end
   local lines = {
     '# Counterfactual Execution Routing Evaluation Report',
     '',
-    string.format('- **Mode**: `%s` (`live_executed = %s`, `backend = %s`)',
-      tostring(report.mode), tostring(report.live_executed), tostring(report.backend_type)),
+    string.format('- **Mode**: `%s` (`live_executed = %s`, `backend = %s`, `workflow_mode = %s`, `branch_workflow_mode = %s`)',
+      tostring(report.mode), tostring(report.live_executed), tostring(report.backend_type),
+      tostring(report.workflow_mode or 'isolated'), tostring(report.branch_workflow_mode or 'match')),
     string.format('- **Models**: strong=`%s`, cheap=`%s`', tostring(report.strong_model), tostring(report.cheap_model)),
-    string.format('- **Pareto frontier (all tasks)**: %s', #(report.pareto_frontier or {}) > 0 and table.concat(report.pareto_frontier, ', ') or '(none — incomplete monetary costs)'),
-    string.format('- **Pareto frontier (held-out eval split)**: %s', #(report.eval_pareto_frontier or {}) > 0 and table.concat(report.eval_pareto_frontier, ', ') or '(none — incomplete monetary costs)'),
+    string.format('- **Target tasks**: %s', table.concat(report.selected_tasks or {}, ', ')),
+    string.format('- **Comparison status**: `%s`', tostring(report.comparison_status or 'complete')),
   }
+  if report.budget then
+    local b = report.budget
+    local cap_str = b.max_credits
+        and string.format('%.3f / %.3f credits [%s] (remaining: %.3f, overshoot: %.3f, blocked pre-call: %d)',
+          b.spent_credits or 0, b.max_credits, tostring(b.budget_type or 'soft_budget_pre_call_gated'),
+          b.remaining_credits or 0, b.overshoot_credits or 0, b.pre_call_blocked_requests or 0)
+      or string.format('%.3f credits (unbounded)', b.spent_credits or 0)
+    if b.stopped_by_untracked_cost then
+      cap_str = cap_str .. string.format(' — **ABORTED (UNTRACKED COST)** (%d task(s) skipped: %s)', b.tasks_skipped or 0, tostring(b.stop_reason or 'untracked'))
+    elseif b.stopped_by_budget then
+      cap_str = cap_str .. string.format(' — **STOPPED BY SOFT BUDGET** (%d task(s) skipped: %s)', b.tasks_skipped or 0, tostring(b.stop_reason or 'limit'))
+    end
+    table.insert(lines, '- **Total Run Budget (incl. Counterfactual eval)**: ' .. cap_str)
+  end
+  table.insert(lines, string.format('- **Official Pareto frontier (all target tasks, identical task set required)**: %s',
+    #(report.pareto_frontier or {}) > 0 and table.concat(report.pareto_frontier, ', ') or '(none — no eligible complete-taskset monetary policies)'))
+  table.insert(lines, string.format('- **Official Pareto frontier (held-out eval split)**: %s',
+    #(report.eval_pareto_frontier or {}) > 0 and table.concat(report.eval_pareto_frontier, ', ') or '(none — incomplete/unmatched eval split)'))
+  if #(report.excluded_incomplete_taskset_policies or {}) > 0 then
+    table.insert(lines, '- **Excluded from official Pareto (incomplete/different task set)**: ' .. table.concat(report.excluded_incomplete_taskset_policies, ', '))
+  end
   if #(report.excluded_incomplete_cost_policies or {}) > 0 then
-    table.insert(lines, '- **Excluded from monetary Pareto (incomplete/unknown cost)**: ' .. table.concat(report.excluded_incomplete_cost_policies, ', '))
+    table.insert(lines, '- **Excluded from official Pareto (incomplete/unknown cost)**: ' .. table.concat(report.excluded_incomplete_cost_policies, ', '))
   end
   table.insert(lines, '- **Note**: ' .. tostring(report.honesty_note or ''))
   table.insert(lines, '')
-  table.insert(lines, '## Overall Comparison (Warmup + Held-out Eval)')
+  table.insert(lines, '## Overall Comparison (Official Complete vs. Incomplete Policies Separated)')
   table.insert(lines, '')
-  table.insert(lines, '| Policy | Pass | Avg Q | Eval Q | Cost Status | Primary Cr | Eval Cr | Total Cr | Cr/Success | Consults | Dup Reads |')
-  table.insert(lines, '|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|')
+  table.insert(lines, '| Policy | Completed Tasks | Pass | Success% | Avg Q | Eval Q | Cost Status | Primary Cr | Eval Cr | Total Cr | Cr/Success | Budget Stop |')
+  table.insert(lines, '|---|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---|')
   for _, p in ipairs(report.policies or {}) do
     table.insert(lines, string.format(
-      '| %s | %d/%d | %.2f | %.2f | %s | %s | %s | %s | %s | %d | %d |',
+      '| %s | %d/%d | %d/%d | %s | %.2f | %.2f | %s | %s | %s | %s | %s | %s |',
       p.policy_id,
+      #(p.completed_task_ids or {}),
+      #(report.selected_tasks or {}),
       p.tasks_passed,
       p.tasks_total,
+      fmt_pct(p.success_rate),
       p.avg_quality,
       p.eval and p.eval.avg_quality or 0,
       tostring(p.cost_status or 'unknown'),
@@ -1116,9 +2099,108 @@ function M.format_markdown(report)
       fmt_cr(p.eval_credits, p.cost_status),
       fmt_cr(p.total_with_eval_credits, p.cost_status),
       p.cost_per_success_credits and string.format('%.3f', p.cost_per_success_credits) or 'n/a',
-      p.consultations,
-      p.duplicate_reads
+      p.stopped_by_budget and 'yes' or 'no'
     ))
+  end
+
+  if report.provisional_common_comparison then
+    local pc = report.provisional_common_comparison
+    table.insert(lines, '')
+    table.insert(lines, '## Provisional Comparison on Shared Completed Tasks Only')
+    table.insert(lines, '')
+    table.insert(lines, '- ' .. tostring(pc.note))
+    table.insert(lines, '- **Provisional Pareto (shared tasks)**: ' .. (#(pc.pareto_frontier or {}) > 0 and table.concat(pc.pareto_frontier, ', ') or '(none)'))
+    table.insert(lines, '')
+    table.insert(lines, '| Policy | Shared Tasks | Pass | Avg Q | Warmup Cr | Eval Cr | Total Cr | Cr/Success |')
+    table.insert(lines, '|---|---:|---:|---:|---:|---:|---:|---:|')
+    for _, pp in ipairs(pc.policies or {}) do
+      table.insert(lines, string.format(
+        '| %s | %d | %d/%d | %.2f | %s | %s | %s | %s |',
+        pp.policy_id,
+        pp.tasks_total,
+        pp.tasks_passed,
+        pp.tasks_total,
+        pp.avg_quality,
+        pp.warmup and pp.warmup.total_with_eval_credits and string.format('%.3f', pp.warmup.total_with_eval_credits) or 'n/a',
+        pp.eval and pp.eval.total_with_eval_credits and string.format('%.3f', pp.eval.total_with_eval_credits) or 'n/a',
+        fmt_cr(pp.total_with_eval_credits, pp.cost_status),
+        pp.cost_per_success_credits and string.format('%.3f', pp.cost_per_success_credits) or 'n/a'
+      ))
+    end
+  end
+
+  table.insert(lines, '')
+  table.insert(lines, '## Stage Breakdown (Credits)')
+  table.insert(lines, '')
+  table.insert(lines, '| Policy | Director | Planning | Execution | Consultation | Review | Counterfactual Eval |')
+  table.insert(lines, '|---|---:|---:|---:|---:|---:|---:|')
+  for _, p in ipairs(report.policies or {}) do
+    local st = p.by_stage or {}
+    local function sc(k)
+      local e = st[k]
+      if not e then
+        return '0.000'
+      end
+      return e.credits ~= nil and string.format('%.3f', e.credits) or 'n/a'
+    end
+    table.insert(lines, string.format('| %s | %s | %s | %s | %s | %s | %s |',
+      p.policy_id, sc('director'), sc('planning'), sc('execution'), sc('consultation'), sc('review'), sc('counterfactual_eval')))
+  end
+
+  table.insert(lines, '')
+  table.insert(lines, '## Mechanism Cost & Effect (Consultation / Delegation / Transitions / Retries)')
+  table.insert(lines, '')
+  table.insert(lines, '| Policy | Consult (n / Cr / Pass%) | Delegation (worker req / specs / W+L Cr / Pass%) | Transitions (n / cache inv / Pass%) | Retries (n / est Cr / Pass%) | Eval (branches / Cr) |')
+  table.insert(lines, '|---|---|---|---|---|---|')
+  for _, p in ipairs(report.policies or {}) do
+    local ef = p.effects or {}
+    local c = ef.consultation or {}
+    local d = ef.delegation or {}
+    local tr = ef.transitions or {}
+    local rt = ef.retries or {}
+    table.insert(lines, string.format(
+      '| %s | %d / %s / %s | %d / %d / %s+%s / %s | %d / %d / %s | %d / %s / %s | %d / %s |',
+      p.policy_id,
+      c.count or 0,
+      c.credits and string.format('%.3f', c.credits) or 'n/a',
+      fmt_pct(c.success_rate),
+      d.worker_requests or 0,
+      d.assignment_specs or 0,
+      d.worker_credits and string.format('%.3f', d.worker_credits) or 'n/a',
+      d.lead_credits and string.format('%.3f', d.lead_credits) or 'n/a',
+      fmt_pct(d.success_rate),
+      tr.count or 0,
+      tr.cache_invalidations or 0,
+      fmt_pct(tr.success_rate),
+      rt.count or 0,
+      rt.estimated_credits and string.format('%.3f', rt.estimated_credits) or 'n/a',
+      fmt_pct(rt.success_rate),
+      p.eval_branches_run or 0,
+      fmt_cr(p.eval_credits, p.cost_status)
+    ))
+  end
+
+  table.insert(lines, '')
+  table.insert(lines, '## Model & Role Breakdown')
+  table.insert(lines, '')
+  for _, p in ipairs(report.policies or {}) do
+    local mparts, rparts = {}, {}
+    local mkeys = vim.tbl_keys(p.by_model or {})
+    table.sort(mkeys)
+    for _, mk in ipairs(mkeys) do
+      local mv = p.by_model[mk]
+      table.insert(mparts, string.format('`%s`: %d req / %s', mk, mv.requests or 0, mv.credits and string.format('%.3fcr', mv.credits) or 'n/a'))
+    end
+    local rkeys = vim.tbl_keys(p.by_role or {})
+    table.sort(rkeys)
+    for _, rk in ipairs(rkeys) do
+      local rv = p.by_role[rk]
+      table.insert(rparts, string.format('`%s`: %d req / %s', rk, rv.requests or 0, rv.credits and string.format('%.3fcr', rv.credits) or 'n/a'))
+    end
+    table.insert(lines, string.format('- **%s** — Models: %s · Roles: %s',
+      p.policy_id,
+      #mparts > 0 and table.concat(mparts, ', ') or 'none',
+      #rparts > 0 and table.concat(rparts, ', ') or 'none'))
   end
   table.insert(lines, '')
   return table.concat(lines, '\n')

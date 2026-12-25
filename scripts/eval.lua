@@ -45,6 +45,16 @@ if not out_dir or vim.trim(out_dir) == '' then
   out_dir = nil
 end
 
+local max_credits = tonumber(vim.env.EVAL_MAX_CREDITS)
+local workflow_mode = vim.env.EVAL_WORKFLOW_MODE
+if not workflow_mode or vim.trim(workflow_mode) == '' then
+  workflow_mode = nil
+end
+local branch_workflow_mode = vim.env.EVAL_BRANCH_WORKFLOW_MODE
+if not branch_workflow_mode or vim.trim(branch_workflow_mode) == '' then
+  branch_workflow_mode = nil
+end
+
 local is_exec_routing = (suite == 'execution' or suite == 'execution_routing')
 local run_fn = is_exec_routing and Eval.run_execution_routing_comparison
   or (suite == 'routing' and Eval.run_routing_comparison
@@ -52,8 +62,12 @@ local run_fn = is_exec_routing and Eval.run_execution_routing_comparison
       or (suite == 'director' and Eval.run_director_comparison or Eval.run)))
 local report = run_fn({
   mode = mode,
+  workflow_mode = workflow_mode,
+  branch_workflow_mode = branch_workflow_mode,
   conditions = split_env('EVAL_CONDITIONS'),
   tasks = split_env('EVAL_TASKS'),
+  max_credits = max_credits,
+  est_output_tokens = tonumber(vim.env.EVAL_EST_OUTPUT_TOKENS),
   out_dir = out_dir,
   model = vim.env.EVAL_MODEL,
   strong_model = vim.env.EVAL_STRONG_MODEL,

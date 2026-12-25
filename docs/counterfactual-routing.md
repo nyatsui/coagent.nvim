@@ -411,12 +411,83 @@ opts = {
 - **Migrating from existing `roles.preset = 'lead'`**: Existing Lead/Worker configs automatically gain protected `CTX-*` Task Context and collaborative `consult` support (opt out via `roles.worker = { consultation = false }`). To let coagent pick between `single_cheap`, `single_strong`, `lead_worker`, and `consultative` automatically per task, set `routing.mode = 'adaptive'` and `routing.execution.enabled = true` (leaving `session.model` and `session.roles.preset` unpinned).
 - **Commands**: `/route exec [status|on|off|economy|balanced|quality]`, `/route profiles`, `/route eval last <topology|model> [branch|partial|control|rescue]`.
 
-### 6. Evaluation Suite & Known Limitations
+### 6. Evaluation Suite, Staged Live Evaluation Guide & Known Limitations
 
-- **6-Policy x 7-Category Evaluation (`lua/coagent/eval/execution_routing.lua`, `EVAL_SUITE=execution make eval`)**: Compares `Fixed_Strong`, `Fixed_Cheap`, `Fixed_Lead`, `Bidirectional_Lead`, `Consultative`, and `Adaptive_Execution` across 7 task categories split strictly into `warmup` (4 tasks) and held-out `eval` (3 tasks), using executable Lua test suites, separate pristine unedited workspaces for counterfactual branches, actual final assistant verification for investigation tasks, and `skip_routing_telemetry = true` to prevent duplicate ledger records.
-- **Strict Mock vs. Live separation**: `EVAL_SUITE=execution make eval` runs deterministically in `mock` mode (`live_executed = false`); `EVAL_SUITE=execution EVAL_MODE=live make eval` invokes the real CopilotChat backend and errors cleanly if unavailable (never silently falling back to Mock).
-- **Unverified with live models**: Automated tests run exclusively in deterministic `mock` mode (zero paid API calls); real-model monetary savings, consultation quality gains, and Pareto rankings across real Copilot models remain to be measured in live usage (`EVAL_MODE=live`).
+- **6-Policy x 7-Category Evaluation (`lua/coagent/eval/execution_routing.lua`, `EVAL_SUITE=execution make eval`)**: Compares `Fixed_Strong`, `Fixed_Cheap`, `Fixed_Lead`, `Bidirectional_Lead`, `Consultative`, and `Adaptive_Execution` across 7 task categories split strictly into `warmup` (4 tasks: `t1_simple_edit`, `t2_multi_file`, `t3_ambiguous_spec`, `t4_complex_bug`) and held-out `eval` (3 tasks: `t5_algorithm`, `t6_test_failure`, `t7_codebase_investigation`).
+- **Two Evaluation Modes (`EVAL_WORKFLOW_MODE`)**:
+  - `isolated` (default): Standalone execution-profile comparison (`Prompt Director` / `Plan` / `Critic` off) to isolate topology, consultation, and routing behavior cleanly.
+  - `workflow`: Full production-equivalent pipeline including **Prompt Director**, **Plan** (headless auto-approve), **Assignment Spec**, **Lead/Worker Consultation**, **Final Check Critic Review**, and **Retries**. Counterfactual branches in `workflow` mode match the exact same Director, Plan, and Review stages (`EVAL_BRANCH_WORKFLOW_MODE=match`, default) so cost differences reflect topology/model choices rather than omitted stages; setting `EVAL_BRANCH_WORKFLOW_MODE=lightweight` explicitly marks those branches `incomparable` (`lightweight_branch_eval`) and keeps them separate from full-workflow empirical stats.
+- **Pre-Call Soft Credit Budget (`EVAL_MAX_CREDITS`)**: Enforces a **soft budget** with pre-call gating across EVERY LLM call (primary execution, Director, Plan, Worker, Consultation, Critic, and Counterfactual branches) using estimated input tokens, expected/max output tokens, and model rates. Aborts immediately if usage telemetry is missing or model rates are unknown so budgeted runs never proceed blind. Because an already-dispatched provider response can exceed pre-call output estimates, this is explicitly reported as a **soft budget** (`budget_type = 'soft_budget_pre_call_gated'`) with `overshoot_credits` recorded honestly (never described as an absolute strict cap).
+- **Fair Task-Set Comparison on Budget Stops**: Official Pareto frontiers require BOTH complete monetary cost (`monetary_estimated`) AND identical completed target task sets across compared policies; incomplete/budget-stopped policies are separated from official results, and a clearly labeled **provisional comparison over shared completed tasks** is shown when overlapping tasks exist (preserving `warmup` vs. `eval` separation for `Adaptive_Execution`).
+- **Recorded Metrics & Breakdowns (`results.json` + `report.md`)**:
+  - Task success rate (`success_rate`, `tasks_passed / tasks_total`) and quality (`avg_quality`, `warmup` vs. `eval` splits)
+  - Total monetary credits (`total_monetary_credits`, `eval_credits`, `total_with_eval_credits`) and cost per successful task (`cost_per_success_credits`), guarded by honest `cost_status`
+  - Breakdown by model (`by_model`), role (`by_role`), and disjoint processing stage (`by_stage`: `director`, `planning`, `execution`, `consultation`, `review`, `counterfactual_eval`)
+  - Mechanism cost & effect (`effects.consultation`, `effects.delegation`, `effects.transitions`, `effects.retries`) and evaluation overhead (`eval_branches_run`, `eval_credits`)
+
+#### Staged Live Evaluation Guide (Safe Incremental Rollout)
+
+Run Live evaluations incrementally from 1 task with a soft `EVAL_MAX_CREDITS` budget before scaling up:
+
+```bash
+# Stage 0 — Deterministic Mock dry-run (0 paid calls; verifies CLI & filters):
+EVAL_SUITE=execution EVAL_MODE=mock \
+  EVAL_TASKS=t1_simple_edit,t3_ambiguous_spec \
+  EVAL_CONDITIONS=Fixed_Strong,Fixed_Cheap,Bidirectional_Lead,Consultative \
+  EVAL_WORKFLOW_MODE=workflow \
+  EVAL_MAX_CREDITS=50 \
+  EVAL_OUT_DIR=/tmp/exec-eval-mock \
+  make eval
+
+# Stage 1 — Live smoke test (1 simple task x 2 policies, 5-credit soft budget):
+EVAL_SUITE=execution EVAL_MODE=live \
+  EVAL_STRONG_MODEL=gpt-6.2-sol EVAL_CHEAP_MODEL=gpt-6-luna \
+  EVAL_TASKS=t1_simple_edit \
+  EVAL_CONDITIONS=Fixed_Strong,Fixed_Cheap \
+  EVAL_MAX_CREDITS=5 \
+  EVAL_OUT_DIR=/tmp/exec-eval-stage1 \
+  make eval
+
+# Stage 2 — Small comparative slice (1 simple + 2 ambiguous/complex tasks x 4 topologies):
+EVAL_SUITE=execution EVAL_MODE=live \
+  EVAL_STRONG_MODEL=gpt-6.2-sol EVAL_CHEAP_MODEL=gpt-6-luna \
+  EVAL_TASKS=t1_simple_edit,t3_ambiguous_spec,t4_complex_bug \
+  EVAL_CONDITIONS=Fixed_Strong,Fixed_Cheap,Bidirectional_Lead,Consultative \
+  EVAL_MAX_CREDITS=30 \
+  EVAL_OUT_DIR=/tmp/exec-eval-stage2 \
+  make eval
+
+# Stage 3 — Full 6-policy isolated comparison (all 7 tasks, warmup + held-out eval):
+EVAL_SUITE=execution EVAL_MODE=live \
+  EVAL_STRONG_MODEL=gpt-6.2-sol EVAL_CHEAP_MODEL=gpt-6-luna \
+  EVAL_WORKFLOW_MODE=isolated \
+  EVAL_MAX_CREDITS=100 \
+  EVAL_OUT_DIR=/tmp/exec-eval-stage3 \
+  make eval
+
+# Stage 4 — Full production-workflow end-to-end evaluation (Director + Plan + AssignmentSpec + Consult + Critic):
+EVAL_SUITE=execution EVAL_MODE=live \
+  EVAL_STRONG_MODEL=gpt-6.2-sol EVAL_CHEAP_MODEL=gpt-6-luna \
+  EVAL_WORKFLOW_MODE=workflow \
+  EVAL_MAX_CREDITS=150 \
+  EVAL_OUT_DIR=/tmp/exec-eval-stage4 \
+  make eval
+```
+
+| Env Var | Values / Example | Purpose |
+|---|---|---|
+| `EVAL_SUITE` | `execution` | Selects the Counterfactual Execution Routing suite |
+| `EVAL_MODE` | `mock` (default) \| `live` | Mock (CI-safe, 0 API cost) vs. real CopilotChat backend |
+| `EVAL_WORKFLOW_MODE` | `isolated` (default) \| `workflow` | Standalone topology comparison vs. full Director/Plan/Review workflow |
+| `EVAL_BRANCH_WORKFLOW_MODE` | `match` (default) \| `lightweight` | Match primary workflow stages in Counterfactual branches (recommended) vs. separate non-comparable lightweight branches |
+| `EVAL_TASKS` | `t1_simple_edit,t3_ambiguous_spec` | Comma-separated subset of the 7 task IDs (`t1_simple_edit` .. `t7_codebase_investigation`) |
+| `EVAL_CONDITIONS` | `Fixed_Strong,Consultative` | Comma-separated subset of the 6 policy IDs |
+| `EVAL_MAX_CREDITS` | `5`, `30`, `100` | Pre-call gated soft credit budget across primary runs and Counterfactual branches (`overshoot_credits` reported) |
+| `EVAL_STRONG_MODEL` / `EVAL_CHEAP_MODEL` | `gpt-6.2-sol` / `gpt-6-luna` | Candidate models (priced via official table or `usage.rates`) |
+| `EVAL_OUT_DIR` | `/tmp/exec-eval-stage1` | Saves `results.json` and `report.md` |
+
+- **Strict Mock vs. Live separation**: `EVAL_MODE=mock` sets `live_executed = false`; `EVAL_MODE=live` invokes the real CopilotChat backend and errors cleanly if unavailable (never silently falling back to Mock).
 - **Known limitations**:
   - Mid-task counterfactual branching from arbitrary mid-execution states is not yet reconstructed; Method C branches start from `task_start` snapshots (and Method B covers single-turn `consultation` / `director` / `plan` / `review` boundaries).
   - Model-initiated transitions lack known exploration propensities (`selection_prob = nil`), so strict IPS/DR Off-Policy Evaluation applies only to task-admission profile selection with positive `explore_rate`.
-  - Monetary optimization accuracy depends on configuring `usage.rates` for all candidate models; without rates, coagent falls back honestly to `token_proxy` / prior cost ranks.
+  - Official built-in pricing covers the 33 verified GitHub Copilot models (`gpt-6.2-sol`, `gpt-6-luna`, etc.); custom/unlisted models require `usage.rates` or fall back honestly to `token_proxy` / `incomplete` and are excluded from monetary Pareto frontiers.
