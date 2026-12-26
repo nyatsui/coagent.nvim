@@ -157,6 +157,10 @@ function View:attach(c)
   on('routing', function()
     self:refresh_bar()
   end)
+  on('graph', function()
+    self:refresh_bar()
+    self:input_statusline()
+  end)
   on('plan_ready', function()
     if not self:visible() then
       vim.notify('[coagent] plan ready for approval (:CoagentPlan approve / discard)', vim.log.levels.WARN)
@@ -518,6 +522,15 @@ function View:bar()
     local rt = c:routing()
     if rt and rt.mode and rt.mode ~= 'disabled' then
       table.insert(segs, { 3.08, 2.4, 'route:' .. rt.mode })
+    end
+  end
+  if c.graph_engine then
+    local gs = c.graph_engine:status()
+    if gs and gs.active then
+      local glabel = gs.state == 'pending_approval' and 'graph:review'
+        or (gs.state == 'waiting_approval' and 'graph:approval'
+        or string.format('graph %d/%d', gs.done or 0, gs.total or 0))
+      table.insert(segs, { 3.09, 2.2, glabel })
     end
   end
   -- advisor checkpoints of the current / last task: "adv 3✓ 1!" or "adv BLOCK"

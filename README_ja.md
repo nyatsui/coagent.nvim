@@ -475,6 +475,7 @@ vim.keymap.set('x', '<leader>ai', ':CoagentInline<CR>', { desc = 'Coagent inline
 | `/director [on\|off\|auto\|review\|default\|approve\|edit\|skip\|discard\|task]` | Prompt Director: Lead / Builder の実行前に意図・台帳・Capability・Skills を整理し、読み取り専用で Task Spec を生成（下記「Prompt Director」） |
 | `/research [on\|off\|default\|init\|refresh\|mode\|rq\|plan\|analyze\|review\|status\|next\|report\|loop ...]` | Research Mode: 既存研究リポジトリの引き継ぎ（`init` / `refresh`）・分野非依存の研究 Skills・Evidence Ledger（`research.md`）・実験計画/結果分析・科学的レビュー・有界 Research Loop（下記「Research Mode」） |
 | `/route [status\|mode\|models\|recommend\|eval\|budget\|policy\|rollback\|reset]` | Budget-Aware Counterfactual Model Routing: `disabled` / `observe` / `recommend` / `evaluate` / `adaptive`、モデル実績台帳、方法 A/B/C 比較評価とポリシー管理（下記「Budget-Aware Counterfactual Model Routing」） |
+| `/graph [status\|on\|off\|mode\|approve\|reject\|edit\|stop\|resume\|replan\|research\|<task>]` | Evidence-driven Loop & Task Graph Engine：客観的検証に基づく制御ループ、検証済み Task Graph 実行、承認ゲート、安全な再開・動的再計画（下記「Evidence-driven Loop & Task Graph Engine」） |
 | `/skills [enable\|disable <name>\|reload]` | Agent Skills の一覧（パス、user / repo）。このセッションだけ有効 / 無効を切替（下記「Agent Skills」） |
 | `/skill <name> [task]` | スキルを最初から読み込んだ状態でタスクを実行 |
 | `/exp [show\|diff\|note\|compare\|run\|watch\|unwatch ...]` | 実験ログ: 表・詳細・差分・メモ・Markdown の比較・実行の記録（ローカルのみ、リクエストなし）。実行中の `/exp run` をエージェントの見守りに渡す（下記「実験ログ」） |
@@ -1990,6 +1991,34 @@ opts = {
       require_rq_approval = true,
       stop_on_resolved = true,
     },
+  },
+}
+```
+
+### Evidence-driven Loop & Task Graph Engine（`evidence_loop`、`graph`、`/graph`）
+
+LLM 自身の自己評価だけに依存せず、客観的な検証結果と明示的な実行制御によって複雑な開発・研究タスクの信頼性を高めるオプトイン機構です（既定 `evidence_loop.enabled = false`、`graph.enabled = false`）。設計・安全性・A/B/C/D 比較評価の詳細は [`docs/evidence-loop-task-graph.md`](docs/evidence-loop-task-graph.md) を参照してください。
+
+- **Evidence-driven Loop（`evidence_loop`）**: 終了コード・テスト成否・ビルド結果・成果物検証・実験ログ・Research Ledger などの決定論的証拠を、`model_inferred` な評価（Critic / Supervisor や自己申告）と厳格に分離します。実行成否（`execution_status`）・検証成否（`verification_status`）・目的達成度（`goal_status`）を独立管理し、研究仮説の棄却（`hypothesis_refuted`）を実行エラーと区別したうえで、`SUCCESS / RETRY / REPAIR / REPLAN / NEED_USER / STOP` を同一失敗繰り返し・進捗停滞ブレーキ付きで制御します。
+- **Task Graph Engine と Task Director（`graph`、`roles.task_director`）**: Task Director がバージョン付き Task Graph（`agent` / `verify` / `decision` / `approval` / `terminal`）を生成し（単純なタスクや相談は `single_task` として通常ループへフォールバック）、実行前に `TaskGraph.validate()` が不正な条件式（任意 Lua 禁止）・無制限ループ・権限／予算昇格・承認済み制約の欠落を厳格に拒否したうえで、決定論的な Lua エンジンが実行します。
+- **論理タスク予算・安全な再開・動的再計画**: Graph 全体を 1 つの論理タスク予算として合算管理し、再計画（`revision` 更新・差分表示）やセッション再開時も完了済み Node の成果物を再利用します（重複実行防止）。実行中に中断された Node は副作用未確認として `blocked` になり、`/graph resume retry` または `/graph resume skip` の明示確認を求めます。
+- **操作**: `/graph [status|on|off|default|mode <auto|review|off>|approve|reject|edit|stop|resume [retry|skip]|replan [note]|research <goal>|<task>]`、`:CoagentGraph`、`/model task_director`。
+- **効果検証**: `EVAL_SUITE=graph make eval` で `A`（既存 Agent Loop）/ `B`（+Evidence Loop）/ `C`（+Task Graph）/ `D`（+Adaptive Replan）を比較評価できます（既定 Mock、オプトインで `EVAL_MODE=live`）。
+
+```lua
+opts = {
+  evidence_loop = { enabled = false, max_attempts = 3, max_same_failure = 2, max_no_progress = 2 },
+  roles = {
+    task_director = { enabled = false, model = nil, effort = 'medium', mode = 'auto' },
+  },
+  graph = {
+    enabled = false,
+    mode = 'auto', -- 'auto' | 'review' | 'off'
+    max_nodes = 20,
+    max_node_attempts = 3,
+    max_replans = 3,
+    max_concurrency = 1,
+    combine_with_prompt_director = false,
   },
 }
 ```

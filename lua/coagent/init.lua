@@ -3316,9 +3316,10 @@ function M.select_model(role, opts)
   local c = M.controller()
   local roles = c:roles()
   local function current_of(r)
-    return ({ builder = roles.builder_model, explorer = roles.explorer_model, advisor = roles.advisor_model, lead = roles.lead_model, worker_strong = roles.worker_strong_model, strong = roles.strong_model, gate = roles.gate_model, critic = roles.critic_model, supervisor = roles.supervisor_model, director = roles.prompt_director and roles.prompt_director.model or nil })[r]
+    return ({ builder = roles.builder_model, explorer = roles.explorer_model, advisor = roles.advisor_model, lead = roles.lead_model, worker_strong = roles.worker_strong_model, strong = roles.strong_model, gate = roles.gate_model, critic = roles.critic_model, supervisor = roles.supervisor_model, director = roles.prompt_director and roles.prompt_director.model or nil, task_director = roles.task_director and roles.task_director.model or nil })[r]
   end
-  if not role and (roles.preset ~= 'single' or roles.final_check ~= 'off' or roles.supervisor or (roles.prompt_director and roles.prompt_director.enabled)) then
+  local td_active = (roles.task_director and roles.task_director.enabled) or (require('coagent.agent.task_director').graph_config(c).enabled == true)
+  if not role and (roles.preset ~= 'single' or roles.final_check ~= 'off' or roles.supervisor or (roles.prompt_director and roles.prompt_director.enabled) or td_active) then
     local choices = { 'builder' }
     if roles.lead_wanted then
       table.insert(choices, 1, 'lead')
@@ -3340,6 +3341,9 @@ function M.select_model(role, opts)
     end
     if roles.prompt_director and roles.prompt_director.enabled then
       table.insert(choices, 'director')
+    end
+    if td_active then
+      table.insert(choices, 'task_director')
     end
     vim.ui.select(choices, {
       prompt = 'Model for which role?',
@@ -3406,6 +3410,8 @@ function M.select_model(role, opts)
           c:set_model(m.id)
         elseif role == 'director' then
           c:set_roles(roles.preset, { prompt_director_model = m.id })
+        elseif role == 'task_director' then
+          c:set_roles(roles.preset, { task_director_model = m.id })
         else
           c:set_roles(roles.preset, { [role .. '_model'] = m.id })
         end
@@ -4741,6 +4747,164 @@ function M.route(arg)
 
   c:notice('warn', 'usage: /route [status | mode <disabled|observe|recommend|evaluate|adaptive> | models | recommend | eval [last|<id>] [model] [partial|branch|rescue|control] | budget | policy | rollback | reset | apply | discard]')
   return false
+end
+
+--- `/graph` and `:CoagentGraph`: Task Graph Engine & Task Director controls.
+---@param arg string?
+---@return boolean?
+function M.graph(arg)
+  local c = M.controller()
+  local TaskDirector = require('coagent.agent.task_director')
+  local TaskGraph = require('coagent.agent.task_graph')
+  local raw = vim.trim(arg or '')
+  local words = vim.split(raw, '%s+', { trimempty = true })
+  local sub = words[1] and words[1]:lower() or 'status'
+
+  local function set_graph_cfg(patch)
+    c.session.graph_cfg = c.session.graph_cfg or {}
+    for k, v in pairs(patch) do
+      c.session.graph_cfg[k] = v
+    end
+    c.events:emit('graph', c.graph_engine and c.graph_engine:status() or nil)
+    c:save()
+  end
+
+  if sub == 'status' then
+    local gcfg = TaskDirector.graph_config(c)
+    local st = c.graph_engine and c.graph_engine:status() or nil
+    if st and st.text then
+      c:notice('info', st.text .. string.format('\nConfig: enabled=%s · mode=%s · max_nodes=%d · max_replans=%d', tostring(gcfg.enabled), tostring(gcfg.mode), gcfg.max_nodes, gcfg.max_replans))
+    else
+      c:notice('info', string.format('No active Task Graph. Config: enabled=%s · mode=%s · max_nodes=%d · max_node_attempts=%d · max_replans=%d\nUse `/graph on`, `/graph mode review`, `/graph <task>`, or `/graph research <goal>`.', tostring(gcfg.enabled), tostring(gcfg.mode), gcfg.max_nodes, gcfg.max_node_attempts, gcfg.max_replans))
+    end
+    return true
+  elseif sub == 'on' then
+    set_graph_cfg({ enabled = true })
+    c:notice('info', 'Task Graph enabled for this session (mode: ' .. tostring(TaskDirector.graph_config(c).mode) .. ').')
+    return true
+  elseif sub == 'off' then
+    set_graph_cfg({ enabled = false })
+    c:notice('info', 'Task Graph disabled for this session (back to standard Agent Loop).')
+    return true
+  elseif sub == 'default' then
+    c.session.graph_cfg = nil
+    c.events:emit('graph', c.graph_engine and c.graph_engine:status() or nil)
+    c:save()
+    local gcfg = TaskDirector.graph_config(c)
+    c:notice('info', string.format('Task Graph reset to config default (enabled=%s, mode=%s).', tostring(gcfg.enabled), tostring(gcfg.mode)))
+    return true
+  elseif sub == 'mode' then
+    local m = words[2] and words[2]:lower() or ''
+    if not TaskDirector.valid_mode(m) or m == '' then
+      c:notice('warn', '/graph mode: expected auto | review | off')
+      return false
+    end
+    set_graph_cfg({ mode = m, enabled = m ~= 'off' })
+    c:notice('info', 'Task Graph mode set to `' .. m .. '`.')
+    return true
+  elseif sub == 'approve' then
+    local ok, err = c.graph_engine:approve(true)
+    if not ok then
+      c:notice('warn', '/graph approve: ' .. tostring(err))
+      return false
+    end
+    return true
+  elseif sub == 'reject' then
+    local ok, err = c.graph_engine:approve(false)
+    if not ok then
+      c:notice('warn', '/graph reject: ' .. tostring(err))
+      return false
+    end
+    return true
+  elseif sub == 'stop' then
+    local ok, err = c.graph_engine:stop('stopped by user')
+    if not ok then
+      c:notice('warn', '/graph stop: ' .. tostring(err))
+      return false
+    end
+    return true
+  elseif sub == 'resume' then
+    local act = words[2] and words[2]:lower() or nil
+    if act and act ~= 'retry' and act ~= 'skip' then
+      c:notice('warn', '/graph resume: optional argument must be retry | skip')
+      return false
+    end
+    local ok, err = c.graph_engine:resume({ action = act })
+    if not ok then
+      c:notice('warn', '/graph resume: ' .. tostring(err))
+      return false
+    end
+    return true
+  elseif sub == 'replan' then
+    local note = raw:match('^%S+%s+(.+)$')
+    local ok, err = c.graph_engine:replan(note)
+    if not ok then
+      c:notice('warn', '/graph replan: ' .. tostring(err))
+      return false
+    end
+    return true
+  elseif sub == 'edit' then
+    local r = c.graph_engine and c.graph_engine:run()
+    if not (r and r.graph) then
+      c:notice('warn', '/graph edit: no active Task Graph to edit')
+      return false
+    end
+    local inline = raw:match('^%S+%s+(.+)$')
+    if inline and vim.trim(inline) ~= '' then
+      local ok, err = c.graph_engine:apply_edited_graph(inline)
+      if not ok then
+        c:notice('warn', '/graph edit: ' .. tostring(err))
+        return false
+      end
+      c:notice('info', 'Task Graph updated to revision ' .. tostring(r.graph.revision) .. '.')
+      return true
+    end
+    local buf = vim.api.nvim_create_buf(false, true)
+    vim.bo[buf].buftype = 'acwrite'
+    vim.bo[buf].filetype = 'json'
+    vim.api.nvim_buf_set_name(buf, 'coagent://graph/' .. tostring(r.graph.graph_id))
+    local encoded = vim.json.encode(r.graph)
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(encoded, '\n', { plain = true }))
+    vim.api.nvim_create_autocmd('BufWriteCmd', {
+      buffer = buf,
+      callback = function()
+        local text = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), '\n')
+        local ok, err = c.graph_engine:apply_edited_graph(text)
+        if ok then
+          vim.bo[buf].modified = false
+          c:notice('info', 'Task Graph updated (saved). Run `/graph approve` to execute.')
+        else
+          c:notice('warn', '/graph edit: ' .. tostring(err))
+        end
+      end,
+    })
+    vim.cmd('split')
+    vim.api.nvim_win_set_buf(0, buf)
+    c:notice('info', 'Editing Task Graph JSON in scratch buffer. Save (`:w`) to validate & apply.')
+    return true
+  elseif sub == 'research' then
+    local goal = raw:match('^%S+%s+(.+)$')
+    if not goal or vim.trim(goal) == '' then
+      c:notice('warn', '/graph research <goal>: provide a research goal')
+      return false
+    end
+    local g = TaskGraph.research_template(vim.trim(goal), {
+      require_approval = TaskDirector.mode(c) == 'review',
+    })
+    local ok, err = c.graph_engine:start(g, {
+      mode = TaskDirector.mode(c),
+      original_request = vim.trim(goal),
+    })
+    if not ok then
+      c:notice('warn', '/graph research: ' .. tostring(err))
+      return false
+    end
+    return true
+  end
+
+  -- Otherwise treat `/graph <task>` as a one-shot Task Graph run
+  c:submit(raw, { force_graph = true })
+  return true
 end
 
 --- Panel width: "60" (columns), "50%", "+10", "-10" or "reset" (back to

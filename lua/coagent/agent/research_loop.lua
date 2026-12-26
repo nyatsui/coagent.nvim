@@ -153,6 +153,9 @@ function ResearchLoop:start(opts)
   if self.ctrl:busy() then
     return false, 'the agent is busy; wait for it or stop it first'
   end
+  if self.ctrl.graph_engine and self.ctrl.graph_engine:active() then
+    return false, 'a Task Graph is currently active; stop it (`/graph stop`) before starting Research Loop'
+  end
   local goal = vim.trim(opts.goal or '')
   if goal == '' then
     return false, 'a research goal is required: /research loop start <goal>'

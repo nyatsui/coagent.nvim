@@ -132,6 +132,10 @@ Check the setup with |:checkhealth| coagent.
                               status | mode | models | recommend | eval |
                               budget | policy | rollback | reset | apply |
                               discard. See |coagent-routing|.
+:CoagentGraph [arg]           Evidence-driven Loop & Task Graph Engine:
+                              status | on | off | default | mode | approve |
+                              reject | edit | stop | resume | replan |
+                              research | <task>. See |coagent-graph|.
 
 :CoagentSupervision [level]
                          How closely the advisor supervises the builder in
@@ -1826,6 +1830,28 @@ Counterfactual Model Routing at task admission and role boundaries.
   Safety: explicit user model overrides always win; only permitted models are
   evaluated; Method C isolates execution in Git worktrees; incompatible cost
   units (credits, multipliers, tokens) are never summed blindly.
+
+                                                        *coagent-graph*
+`evidence_loop` and `graph` (opt-in, disabled by default) add deterministic
+objective verification loops and explicit Task Graph execution driven by
+Task Director (`roles.task_director`).
+
+  Commands:
+    /graph [status]                 Show active graph checklist & budget
+    /graph on | off | default       Toggle Task Graph for this session
+    /graph mode <auto|review|off>   Set graph execution mode
+    /graph <task>                   Run a one-shot Task Graph for <task>
+    /graph approve | reject         Approve/reject review or approval gate
+    /graph edit [json]              Edit & validate graph JSON before run
+    /graph stop                     Cancel the entire graph immediately
+    /graph resume [retry|skip]      Resume paused/failed/interrupted graph
+    /graph replan [note]            Trigger bounded adaptive replanning
+    /graph research <goal>          Start bounded Research Mode graph
+
+  Invariants: LLM self-evaluation alone never marks a task verified; edge
+  conditions never run arbitrary Lua; every cycle requires `max_traversals`;
+  all graph nodes share one logical task budget; completed nodes are reused
+  on resume/replan without duplication.
 
                                                     *coagent-finalcheck*
 `roles.preset` decides who works during a task. `roles.final_check` decides how

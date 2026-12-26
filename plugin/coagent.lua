@@ -392,6 +392,15 @@ end, {
     return { 'status', 'mode', 'disabled', 'observe', 'recommend', 'evaluate', 'adaptive', 'models', 'eval', 'budget', 'policy', 'rollback', 'reset', 'apply', 'discard' }
   end,
 })
+cmd('CoagentGraph', function(a)
+  agent().graph(a.args)
+end, {
+  nargs = '*',
+  desc = 'Task Graph Engine: [status|on|off|default|mode <auto|review|off>|approve|reject|edit|stop|resume|replan|research|<task>]',
+  complete = function()
+    return { 'status', 'on', 'off', 'default', 'mode', 'approve', 'reject', 'edit', 'stop', 'resume', 'replan', 'research' }
+  end,
+})
 cmd('CoagentWidth', function(a)
   agent().set_width(a.args)
 end, {

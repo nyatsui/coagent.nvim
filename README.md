@@ -500,6 +500,7 @@ input history (`<C-p>`/`<C-n>`) like normal prompts.
 | `/director [on\|off\|auto\|review\|default\|approve\|edit\|skip\|discard\|task]` | Prompt Director: clarify intent & assemble a read-only Task Spec before Lead/Builder runs (see "Prompt Director") |
 | `/research [on\|off\|default\|init\|refresh\|mode\|rq\|plan\|analyze\|review\|status\|next\|report\|loop ...]` | Research Mode: repository onboarding (`init` / `refresh`), domain-agnostic research methodology skills, Evidence Ledger (`research.md`), experiment planning/analysis, scientific review & bounded loop (see "Research Mode") |
 | `/route [status\|mode\|models\|recommend\|eval\|budget\|policy\|rollback\|reset]` | Budget-aware counterfactual model routing: `disabled` / `observe` / `recommend` / `evaluate` / `adaptive`, Model Performance Ledger, Method A/B/C counterfactuals & policy rollback (see "Budget-Aware Counterfactual Model Routing") |
+| `/graph [status\|on\|off\|mode\|approve\|reject\|edit\|stop\|resume\|replan\|research\|<task>]` | Evidence-driven Loop & Task Graph Engine: validated DAG/bounded-cycle execution, objective verification gates, human approval, safe resume & adaptive replanning (see "Evidence-driven Loop & Task Graph Engine") |
 | `/skills [enable\|disable <name>\|reload]` | List Agent Skills (source path, user / repo); enable or disable one for this session (see "Agent Skills") |
 | `/skill <name> [task]` | Run a task with a skill loaded up front |
 | `/exp [show\|diff\|note\|compare\|run\|watch\|unwatch ...]` | Experiment log: table, details, diff, notes, Markdown comparison, record a run (local, no request); hand a running `/exp run` to the agent for monitoring (see "Experiment log") |
@@ -2080,6 +2081,34 @@ opts = {
       require_rq_approval = true,
       stop_on_resolved = true,
     },
+  },
+}
+```
+
+### Evidence-driven Loop & Task Graph Engine (`evidence_loop`, `graph`, `/graph`)
+
+Opt-in (`evidence_loop.enabled = false`, `graph.enabled = false` by default) 3-layer **Harness / Loop / Graph** execution architecture that improves reliability through objective deterministic verification and explicit graph-level state control without relying solely on LLM self-evaluation. See [`docs/evidence-loop-task-graph.md`](docs/evidence-loop-task-graph.md) for architecture, safety invariants, and A/B/C/D evaluation results.
+
+- **Evidence-driven Loop (`evidence_loop`)**: Collects deterministic evidence (exit codes, parsed test pass/fail counts, build checks, verified artifacts, experiment runs, Research Ledger status) strictly separated from `model_inferred` reviews (`Critic`/`Supervisor` alone never satisfy objective verification). Separates `execution_status`, `verification_status`, and `goal_status` (distinguishing scientific `hypothesis_refuted` from implementation errors) and drives bounded `SUCCESS / RETRY / REPAIR / REPLAN / NEED_USER / STOP` transitions with repeated-failure and no-progress brakes.
+- **Task Graph Engine & Task Director (`graph`, `roles.task_director`)**: Task Director generates a versioned Task Graph (`agent`, `verify`, `decision`, `approval`, `terminal`) — or returns `single_task` passthrough for simple requests. `TaskGraph.validate()` strictly rejects arbitrary Lua conditions, unbounded cycles, unreachable nodes, privilege/budget escalation, consultation-to-mutation conversion, or dropped user constraints before deterministic Lua execution begins.
+- **Logical-task budgets, safe resume & adaptive replanning**: All nodes, Director calls, and replans share ONE logical task budget; already-completed nodes are preserved across replans and session restores (zero duplicate re-execution), while interrupted in-flight nodes require explicit `/graph resume retry` or `/graph resume skip`.
+- **Commands**: `/graph [status|on|off|default|mode <auto|review|off>|approve|reject|edit|stop|resume [retry|skip]|replan [note]|research <goal>|<task>]`, `:CoagentGraph`, `/model task_director`.
+- **Evaluation**: `EVAL_SUITE=graph make eval` compares `A` (Agent Loop), `B` (+Evidence Loop), `C` (+Task Graph), and `D` (+Adaptive Replan) in deterministic Mock mode (or opt-in `EVAL_MODE=live`).
+
+```lua
+opts = {
+  evidence_loop = { enabled = false, max_attempts = 3, max_same_failure = 2, max_no_progress = 2 },
+  roles = {
+    task_director = { enabled = false, model = nil, effort = 'medium', mode = 'auto' },
+  },
+  graph = {
+    enabled = false,
+    mode = 'auto', -- 'auto' | 'review' | 'off'
+    max_nodes = 20,
+    max_node_attempts = 3,
+    max_replans = 3,
+    max_concurrency = 1,
+    combine_with_prompt_director = false,
   },
 }
 ```

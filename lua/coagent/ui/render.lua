@@ -659,6 +659,20 @@ function M.item(item, o)
     plan(b, item, o)
   elseif item.type == 'director' then
     director(b, item, o)
+  elseif item.type == 'graph' then
+    local fold_mark = item.folded and (i.fold_closed or '▸') or (i.fold_open or '▾')
+    local st_group = item.status == 'completed' and 'CoagentDone'
+      or (item.status == 'failed' and 'CoagentError'
+      or ((item.status == 'waiting_approval' or item.status == 'pending_approval' or item.status == 'paused') and 'CoagentWarn' or 'CoagentInfo'))
+    local head = string.format('%s Task Graph %s · rev %d · %s', fold_mark, tostring(item.graph_id or ''), tonumber(item.revision) or 1, tostring(item.status or ''))
+    local r = b.line(head)
+    b.hl(r, 0, -1, st_group)
+    if not item.folded and type(item.text) == 'string' then
+      local lines = vim.split(item.text, '\n', { plain = true })
+      for k = 2, #lines do
+        b.line('  ' .. lines[k], lines[k]:match('^✗') and 'CoagentError' or (lines[k]:match('^⚠') and 'CoagentWarn' or 'CoagentDim'))
+      end
+    end
   elseif item.type == 'summary' then
     summary(b, item, o)
   end

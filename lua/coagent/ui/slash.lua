@@ -15,7 +15,7 @@ local function notice(level, text)
   app().controller():notice(level, text)
 end
 
-local ROLES = { 'builder', 'explorer', 'advisor', 'lead', 'strong', 'gate', 'critic', 'supervisor', 'director' }
+local ROLES = { 'builder', 'explorer', 'advisor', 'lead', 'strong', 'gate', 'critic', 'supervisor', 'director', 'task_director' }
 
 ---@class Coagent.SlashCommand
 ---@field name string
@@ -224,7 +224,7 @@ M.COMMANDS = {
   {
     name = 'model',
     args = '[role]',
-    desc = 'Pick the model (of a role: builder | explorer | advisor | lead | strong | gate | critic | supervisor | director)',
+    desc = 'Pick the model (of a role: builder | explorer | advisor | lead | strong | gate | critic | supervisor | director | task_director)',
     complete = ROLES,
     run = function(arg)
       if arg ~= '' and not vim.tbl_contains(ROLES, arg) then
@@ -241,6 +241,15 @@ M.COMMANDS = {
     complete = { 'status', 'mode', 'disabled', 'observe', 'recommend', 'evaluate', 'adaptive', 'models', 'eval', 'budget', 'policy', 'rollback', 'reset', 'apply', 'discard' },
     run = function(arg)
       return app().route(arg)
+    end,
+  },
+  {
+    name = 'graph',
+    args = '[status|on|off|default|mode <auto|review|off>|approve|reject|edit|stop|resume [retry|skip]|replan [note]|research <goal>|<task>]',
+    desc = 'Evidence-driven Task Graph Engine & Task Director controls',
+    complete = { 'status', 'on', 'off', 'default', 'mode', 'auto', 'review', 'approve', 'reject', 'edit', 'stop', 'resume', 'replan', 'research' },
+    run = function(arg)
+      return app().graph(arg)
     end,
   },
   {

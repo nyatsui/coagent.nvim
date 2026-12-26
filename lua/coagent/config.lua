@@ -135,6 +135,15 @@ local defaults = {
       max_output_tokens = 2000,
       on_error = 'passthrough', -- 'passthrough' (fallback to original prompt) | 'stop'
     },
+    -- Task Director (`roles.task_director`, `graph`, `/graph`, `:CoagentGraph`):
+    -- translates Task Spec / user request into a validated Task Graph (v1) and
+    -- handles bounded adaptive replanning. Disabled by default (opt-in).
+    task_director = {
+      enabled = false,
+      model = nil, -- nil = strong_model -> lead_model -> advisor_model -> critic_model -> builder_model
+      effort = 'medium',
+      mode = 'auto', -- 'auto' | 'review' | 'off'
+    },
     -- Per-role reasoning effort (nil = use `reasoning_effort`; 'off' = never send).
     builder_effort = nil,
     explorer_effort = nil,
@@ -297,6 +306,29 @@ local defaults = {
       include_git_log = true, -- read recent commit subjects (read-only)
       git_log_limit = 20,
     },
+  },
+
+  -- Evidence-driven Loop (`evidence_loop`): opt-in deterministic verification
+  -- & bounded repair/retry loop on top of the Agent Loop (disabled by default).
+  evidence_loop = {
+    enabled = false,
+    max_attempts = 3,
+    max_same_failure = 2,
+    max_no_progress = 2,
+    require_verification_on_edits = true,
+  },
+
+  -- Task Graph Engine (`graph`, `/graph`, `:CoagentGraph`): opt-in explicit
+  -- DAG/bounded-cycle task execution engine driven by Task Director.
+  -- Disabled by default (`enabled = false`); zero overhead on simple tasks.
+  graph = {
+    enabled = false,
+    mode = 'auto', -- 'auto' | 'review' | 'off'
+    max_nodes = 20,
+    max_node_attempts = 3,
+    max_replans = 3,
+    max_concurrency = 1,
+    combine_with_prompt_director = false,
   },
 
   -- Budget-Aware Counterfactual Model Routing (`/route`, `:CoagentRoute`):

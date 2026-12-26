@@ -500,6 +500,12 @@ function M.read_batches(ctrl, gen, spec)
       if texts then
         table.insert(parts, texts)
       end
+      if ctrl._check_budgets then
+        local berr = ctrl:_check_budgets()
+        if berr then
+          return nil, berr
+        end
+      end
       local res, err = ctrl.backend:ask({
         messages = { { role = 'user', content = table.concat(parts, '\n\n'), images = vim.deepcopy(batch) } },
         system_prompt = M.READER,

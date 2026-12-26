@@ -48,6 +48,78 @@ function M.new()
   return { requests = 0, tokens = 0, models = {}, roles = {} }
 end
 
+--- Total tokens recorded in `acc`.
+---@param acc table?
+---@return number
+function M.tokens(acc)
+  return (type(acc) == 'table' and tonumber(acc.tokens)) or 0
+end
+
+--- Losslessly merge `src` UsageAcc into `dst` (preserving models, roles,
+--- missing/partial request counters, and tier_buckets).
+---@param dst table
+---@param src table?
+---@return table dst
+function M.merge(dst, src)
+  if type(dst) ~= 'table' or type(src) ~= 'table' then
+    return dst
+  end
+  dst.requests = (tonumber(dst.requests) or 0) + (tonumber(src.requests) or 0)
+  dst.tokens = (tonumber(dst.tokens) or 0) + (tonumber(src.tokens) or 0)
+  dst.missing_usage_requests = (tonumber(dst.missing_usage_requests) or 0) + (tonumber(src.missing_usage_requests) or 0)
+  dst.partial_breakdown_requests = (tonumber(dst.partial_breakdown_requests) or 0) + (tonumber(src.partial_breakdown_requests) or 0)
+  dst.models = dst.models or {}
+  for k, sm in pairs(src.models or {}) do
+    local dm = dst.models[k]
+    if not dm then
+      dst.models[k] = vim.deepcopy(sm)
+    else
+      for _, f in ipairs({ 'requests', 'tokens', 'input', 'cached', 'cache_write', 'output', 'reasoning', 'missing_usage_requests', 'partial_breakdown_requests' }) do
+        if sm[f] then
+          dm[f] = (tonumber(dm[f]) or 0) + (tonumber(sm[f]) or 0)
+        end
+      end
+    end
+  end
+  dst.roles = dst.roles or {}
+  for r, sr in pairs(src.roles or {}) do
+    local dr = dst.roles[r]
+    if not dr then
+      dst.roles[r] = vim.deepcopy(sr)
+    else
+      for _, f in ipairs({ 'requests', 'tokens', 'input', 'cached', 'cache_write', 'output', 'reasoning' }) do
+        if sr[f] then
+          dr[f] = (tonumber(dr[f]) or 0) + (tonumber(sr[f]) or 0)
+        end
+      end
+    end
+  end
+  if type(src.tier_buckets) == 'table' then
+    dst.tier_buckets = dst.tier_buckets or {}
+    for bkey, sb in pairs(src.tier_buckets) do
+      local db = dst.tier_buckets[bkey]
+      if not db then
+        dst.tier_buckets[bkey] = vim.deepcopy(sb)
+      else
+        for _, f in ipairs({
+          'requests', 'detailed_requests', 'partial_breakdown_requests',
+          'input_tokens', 'cached_tokens', 'cache_write_tokens',
+          'output_tokens', 'reasoning_tokens', 'total_tokens', 'detailed_tokens',
+        }) do
+          db[f] = (tonumber(db[f]) or 0) + (tonumber(sb[f]) or 0)
+        end
+        if sb.min_input_tokens and (not db.min_input_tokens or sb.min_input_tokens < db.min_input_tokens) then
+          db.min_input_tokens = sb.min_input_tokens
+        end
+        if sb.max_input_tokens and (not db.max_input_tokens or sb.max_input_tokens > db.max_input_tokens) then
+          db.max_input_tokens = sb.max_input_tokens
+        end
+      end
+    end
+  end
+  return dst
+end
+
 --- Record one usage-bearing request into `acc.tier_buckets`.
 ---@param acc table
 ---@param key string

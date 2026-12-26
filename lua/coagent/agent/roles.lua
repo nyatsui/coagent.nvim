@@ -294,6 +294,42 @@ function M.resolve(config, session, builder_model)
     on_error = pd_merged.on_error == 'stop' and 'stop' or 'passthrough',
     timeout_ms = tonumber(pd_merged.timeout_ms),
   }
+  -- task_director: table (or boolean shorthand) in config / session
+  local cfg_td = (config.roles or {}).task_director
+  local ses_td = (session.roles or {}).task_director
+  local td_merged = vim.tbl_extend(
+    'force',
+    {
+      enabled = false,
+      model = nil,
+      effort = 'medium',
+      mode = 'auto',
+    },
+    type(cfg_td) == 'table' and cfg_td or (type(cfg_td) == 'boolean' and { enabled = cfg_td } or {}),
+    type(ses_td) == 'table' and ses_td or (type(ses_td) == 'boolean' and { enabled = ses_td } or {})
+  )
+  local td_explicit_model = (session.roles and session.roles.task_director_model)
+    or (type(ses_td) == 'table' and ses_td.model)
+    or (type(cfg_td) == 'table' and cfg_td.model)
+    or nil
+  local td_model = td_explicit_model
+    or r.strong_model
+    or r.lead_model
+    or r.advisor_model
+    or r.critic_model
+    or builder_model
+  local td_effort = td_merged.effort
+  if td_effort == 'off' or td_effort == false or not vim.tbl_contains(M.EFFORTS, td_effort) then
+    td_effort = nil
+  end
+  local td_resolved = {
+    enabled = td_merged.enabled == true,
+    model = td_model,
+    explicit_model = td_explicit_model,
+    effort = td_effort,
+    mode = (td_merged.mode == 'review' or td_merged.mode == 'off') and td_merged.mode or 'auto',
+    timeout_ms = tonumber(td_merged.timeout_ms),
+  }
   return {
     lead = lead_model ~= nil,
     lead_wanted = p.lead == true,
@@ -353,6 +389,7 @@ function M.resolve(config, session, builder_model)
       judge_timeout_ms = 25000,
     }, sup_table),
     prompt_director = pd_resolved,
+    task_director = td_resolved,
   }
 end
 

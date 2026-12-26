@@ -481,4 +481,11 @@ function M.run_execution_routing_comparison(opts)
   return require('coagent.eval.execution_routing').run(opts)
 end
 
+--- Run A/B/C/D Evidence-driven Loop & Task Graph comparison.
+---@param opts table?
+---@return table report
+function M.run_graph_comparison(opts)
+  return require('coagent.eval.graph_loop').run(opts)
+end
+
 return M

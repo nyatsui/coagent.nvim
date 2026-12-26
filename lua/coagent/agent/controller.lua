@@ -628,8 +628,8 @@ function Controller:_routing_after_task(state, summary, t)
   })
 
   local ver = summary.verification
-  local tests_passed = ver and ver.passed == true or nil
-  local tests_failed = ver and ver.passed == false or nil
+  local tests_passed = (ver and (ver.passed == true or ver.status == 'verified')) or nil
+  local tests_failed = (ver and (ver.passed == false or ver.status == 'failed')) or nil
   local outcome = state == S.COMPLETED and 'completed' or (state == S.CANCELLED and 'cancelled' or (state == S.PAUSED and 'paused' or 'failed'))
   local non_model_failure = outcome ~= 'completed' and ((t.denials or 0) > 0 or state == S.CANCELLED or state == S.PAUSED)
   local q, q_scale = RoutingLedger.score_quality({
@@ -1345,8 +1345,19 @@ function Controller:submit(text, opts)
     end
     local director_spec = nil
     local director_guidance = nil
+    local TaskDirector = require('coagent.agent.task_director')
+    local will_run_graph = TaskDirector.should_run(self, {
+      generated = opts.generated,
+      plan_approved = approved,
+      skip_graph = opts.skip_graph,
+      graph_node_run = opts.graph_node_id ~= nil,
+      force_graph = opts.force_graph,
+    })
+    local gcfg_now = TaskDirector.graph_config(self)
+    local combine_directors = will_run_graph and (gcfg_now.combine_with_prompt_director == true)
     if
-      PromptDirector.should_run(self, {
+      not combine_directors
+      and PromptDirector.should_run(self, {
         generated = opts.generated,
         plan_approved = approved,
         skip_director = opts.skip_director,
@@ -1429,6 +1440,54 @@ function Controller:submit(text, opts)
         end
       elseif dres.fallback then
         self.task.director_result = 'fallback (' .. tostring(dres.reason or 'error') .. ')'
+      end
+    end
+    -- Task Director: generate & validate a Task Graph when opt-in Graph mode is active
+    if will_run_graph and self.graph_engine and not planning then
+      local gres = TaskDirector.generate(self, gen, text, {
+        task_spec = director_spec,
+        combine_with_prompt_director = combine_directors,
+        research_enabled = self:research().enabled == true,
+      })
+      if self.gen ~= gen or gres.action == 'cancelled' then
+        return
+      end
+      if gres.task_spec and not director_spec then
+        director_spec = gres.task_spec
+        self.task.director_spec = director_spec
+        if director_spec.action == 'enhance' then
+          director_guidance = TaskSpec.format_for_execution(director_spec)
+        end
+      end
+      if gres.action == 'budget_exceeded' then
+        self:_finish_now(S.PAUSED, { reason = 'limit', message = tostring(gres.reason or 'budget limit reached before Task Director') })
+        return
+      elseif gres.action == 'graph' and gres.graph then
+        local init_usage = self.task and self.task.usage and vim.deepcopy(self.task.usage) or nil
+        local gmode = TaskDirector.mode(self, { graph_mode = opts.graph_mode })
+        self:_finish_now(S.COMPLETED, { reason = 'graph_started', graph_started = true })
+        vim.schedule(function()
+          local ok_g, gerr = self.graph_engine:start(gres.graph, {
+            mode = gmode,
+            original_request = text,
+            task_spec = director_spec,
+            initial_usage = init_usage,
+          })
+          if not ok_g and gerr then
+            self:notice('warn', 'Task Graph could not start: ' .. tostring(gerr))
+          end
+        end)
+        return
+      elseif gres.action == 'fallback' and gres.reason then
+        local gmode = TaskDirector.mode(self, { graph_mode = opts.graph_mode })
+        if gmode == 'review' then
+          -- Never silently start mutating execution when the user explicitly
+          -- requested pre-execution graph review!
+          self:notice('warn', 'Task Graph review aborted (validation/generation failed): ' .. tostring(gres.reason) .. '. Fix the request or run without review mode to proceed.')
+          self:_finish_now(S.FAILED, { reason = 'graph_fallback_blocked', message = 'Task Graph generation/validation failed in review mode: ' .. tostring(gres.reason) })
+          return
+        end
+        self:notice('warn', 'Task Director fallback to single task: ' .. tostring(gres.reason))
       end
     end
     -- Sync protected read-only Task Context (untruncated user request, Task Spec, approved plan)
@@ -1577,6 +1636,9 @@ function Controller:submit(text, opts)
       director_spec = director_spec,
       director_guidance = director_guidance,
     }
+    if self.task.graph_node_id and self.graph_engine then
+      self.graph_engine:sync_task_board(self.task)
+    end
     self:_attach_images(msg, user_item, images)
     table.insert(self.session.messages, msg)
     self:_loop(gen)
@@ -1593,8 +1655,14 @@ function Controller:submit(text, opts)
     forced_tools = skill and skill.tools and vim.deepcopy(skill.tools) or nil,
     strong = strong,
     model_override = opts.model,
+    routed_effort = opts.effort,
     final_check = opts.final_check,
     supervisor = opts.supervisor,
+    suppress_supervisor = opts.suppress_supervisor or nil,
+    graph_node_id = opts.graph_node_id or nil,
+    graph_instance_id = opts.graph_instance_id or nil,
+    node_budget = opts.node_budget or nil,
+    require_verification = opts.require_verification or nil,
     multi_perspective_review = opts.multi_perspective_review or nil,
     skip_routing_telemetry = opts.skip_routing_telemetry or nil,
   })
@@ -2088,6 +2156,18 @@ function Controller:stop(reason)
   end
   if self.research_loop and self.research_loop:active() and reason ~= 'dispose' then
     self.research_loop:stop('stopped by user')
+  end
+  if self.graph_engine and self.graph_engine:active() and reason ~= 'dispose' then
+    local gr = self.graph_engine:run()
+    if gr then
+      gr.user_stopped = true
+      gr.state = 'cancelled'
+      gr.stop_reason = reason or 'stopped by user'
+      if gr.active_node_id and gr.node_states and gr.node_states[gr.active_node_id] == 'running' then
+        gr.node_states[gr.active_node_id] = 'cancelled'
+      end
+      self.graph_engine:_sync_ui()
+    end
   end
   if self.compacting then
     -- a `/compact summary` request (the agent itself is idle)
@@ -2801,12 +2881,26 @@ function Controller:_start(body, extra)
     seq = 0,
     edit_seq = nil,
     checks = {},
+    evidence_log = {},
     fail_counts = {},
     call_counts = {},
     denials = 0,
     abort = nil,
     fail_streak = {},
     usage = Usage.new(),
+    research_hyp_snap = (function()
+      if self.ledger and self.research and self:research().enabled then
+        local ok_rl, RL = pcall(require, 'coagent.agent.research_ledger')
+        if ok_rl then
+          local snap = {}
+          for _, h in ipairs(RL.list(self.ledger, 'hypothesis')) do
+            snap[h.id] = h.fields and h.fields.status or 'open'
+          end
+          return snap
+        end
+      end
+      return nil
+    end)(),
     item_start = #self.session.items, -- the task's user item (ledger: experiments of this task)
     msg_start = #self.session.messages + 1, -- first message of this task (advisor evidence)
     exp_id_start = (function()
@@ -2876,18 +2970,23 @@ end
 function Controller:budget_usage()
   local mode = self.config.limits.budget_counts
   local t = self.task or {}
+  -- Graph runs share ONE logical task budget across all nodes/director/replans
+  local eff_usage = t.usage
+  if t.graph_node_id and self.graph_engine and self.graph_engine:run() then
+    eff_usage = self.graph_engine:cumulative_usage(t)
+  end
   local credits, unpriced, _, detail = nil, 0, false, nil
-  if t.usage then
-    credits, unpriced, _, detail = Usage.estimate(t.usage, self.config.usage.rates)
+  if eff_usage then
+    credits, unpriced, _, detail = Usage.estimate(eff_usage, self.config.usage.rates)
   end
   local status = (detail and detail.cost_status) or 'unavailable'
   return {
-    tokens = Usage.budget_tokens(t.usage, mode) - (t.budget_offset or 0),
+    tokens = Usage.budget_tokens(eff_usage, mode) - (t.budget_offset or 0),
     credits = credits and (credits - (t.credit_offset or 0)) or nil,
     credits_status = status,
     credits_complete = (status == 'monetary_estimated'),
     unpriced_tokens = unpriced or 0,
-    missing_usage_requests = (t.usage and tonumber(t.usage.missing_usage_requests)) or 0,
+    missing_usage_requests = (eff_usage and tonumber(eff_usage.missing_usage_requests)) or 0,
     session_tokens = Usage.budget_tokens(self.session.usage_totals, mode) - (self.session.budget_offset or 0),
   }
 end
@@ -3008,6 +3107,20 @@ function Controller:_check_budgets()
       if used >= max * warn_at and not t.budget_warned[kind] then
         t.budget_warned[kind] = true
         self:notice('info', string.format('%s budget: %s of %s used (%d%%).', BUDGET_LABEL[kind]:gsub('^%l', string.upper), fmt(used), fmt(max), math.floor(used / max * 100)))
+      end
+    end
+  end
+  -- Optional stricter per-node sub-budget (never overrides overall task/session/monthly caps)
+  if type(t.node_budget) == 'table' and t.usage then
+    local mode = self.config.limits.budget_counts
+    local ntok = Usage.budget_tokens(t.usage, mode)
+    if t.node_budget.max_tokens and ntok >= t.node_budget.max_tokens then
+      return string.format('Reached node token budget (%s / %s).', Usage.k(ntok), Usage.k(t.node_budget.max_tokens)), 'tokens'
+    end
+    if t.node_budget.max_credits then
+      local ncr = Usage.estimate(t.usage, self.config.usage.rates)
+      if ncr and ncr >= t.node_budget.max_credits then
+        return string.format('Reached node credit budget (%s / %s).', Usage.format_credits(ncr), Usage.format_credits(t.node_budget.max_credits)), 'credits'
       end
     end
   end
@@ -3391,6 +3504,38 @@ function Controller:_loop(gen)
         end
       end
       if not note then
+        -- Standalone Evidence-driven Loop (opt-in; skipped inside Graph nodes where
+        -- Graph Engine owns node-level retries to prevent nested/duplicate loops)
+        local el_cfg = self.config.evidence_loop
+        if type(el_cfg) == 'table' and el_cfg.enabled == true and not self.task.graph_node_id and not self.task.planning then
+          local EvidenceLoop = require('coagent.agent.evidence_loop')
+          if not self.task.evidence_loop_state then
+            self.task.evidence_loop_state = EvidenceLoop.new_state({
+              max_attempts = el_cfg.max_attempts or 3,
+              max_same_failure = el_cfg.max_same_failure or 2,
+              max_no_progress = el_cfg.max_no_progress or 2,
+              max_duration_ms = self.config.limits and self.config.limits.max_duration_ms or nil,
+              allow_replan = false,
+            })
+          end
+          local req_v = self.task.require_verification == true
+            or (el_cfg.require_verification_on_edits ~= false and self.task.edit_seq ~= nil)
+          local ev_res = EvidenceLoop.collect_from_controller(self, self.task, { state = S.COMPLETED }, {
+            attempt = (self.task.evidence_loop_state.attempt or 0) + 1,
+            require_verification = req_v,
+          })
+          self.task.evidence_result = ev_res
+          local berr = self:_check_budgets()
+          local dec = EvidenceLoop.decide_transition(ev_res, self.task.evidence_loop_state, {
+            budget_exceeded = berr ~= nil,
+            budget_reason = berr,
+          })
+          if dec.action == 'RETRY' or dec.action == 'REPAIR' then
+            note = dec.feedback
+          end
+        end
+      end
+      if not note and not self.task.suppress_supervisor then
         -- autonomous supervisor (big-picture goal check & continuation)
         local stopped
         note, stopped = Supervisor.after_turn(self, gen, res.content)
@@ -5232,6 +5377,7 @@ function Controller:_execute(gen, tc)
         .. 'Use the result you already have; one more identical call ends the task.]', t.call_counts[key], tc.name)
     end
   end
+  require('coagent.agent.evidence_loop').record_tool_result(t, tc, tool, prepared, res)
   if tool.name == 'run_command' then
     table.insert(t.checks, { seq = t.seq, ok = res.ok, command = prepared.command, summary = res.summary })
     if require('coagent.agent.task_board').enabled(self.config) then
@@ -5687,7 +5833,17 @@ function Controller:_finish_now(state, info)
     director = t.director_result,
     director_review = info.director_review or nil,
     director_clarify = info.director_clarify or nil,
+    graph_started = info.graph_started or nil,
+    graph_node_id = t.graph_node_id or nil,
   }
+  -- Keep zero overhead and zero extra session state when both evidence_loop and graph are disabled
+  local el_on = type(self.config.evidence_loop) == 'table' and self.config.evidence_loop.enabled == true
+  if el_on or t.graph_node_id ~= nil or t.require_verification == true or t.evidence_result ~= nil then
+    summary.evidence_result = t.evidence_result
+      or require('coagent.agent.evidence_loop').collect_from_controller(self, t, summary, {
+        require_verification = t.require_verification == true,
+      })
+  end
   local u = t.usage
   if u and u.requests > 0 then
     local rates = self.config.usage and self.config.usage.rates

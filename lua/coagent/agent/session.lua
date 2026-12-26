@@ -110,6 +110,7 @@ function Session:checkpoint(text)
     changes = self.changes:mark(),
     plan = self.plan and vim.deepcopy(self.plan) or nil,
     director_pending = self.director_pending and vim.deepcopy(self.director_pending) or nil,
+    graph_state = self.graph_state and vim.deepcopy(self.graph_state) or nil,
     created_at = os.time(),
   }
   table.insert(self.checkpoints, cp)
@@ -157,6 +158,7 @@ function Session:truncate(cp)
   if ditem then
     ditem.status = 'review'
   end
+  self.graph_state = cp.graph_state and vim.deepcopy(cp.graph_state) or nil
 end
 
 function Session:touch()
@@ -218,6 +220,9 @@ function Session:repair(note)
     if item.type == 'director' and item.status == 'running' then
       item.streaming = false
       item.status = 'interrupted'
+    end
+    if item.type == 'graph' and item.status == 'running' then
+      item.status = 'paused'
     end
   end
   return repaired
@@ -306,6 +311,8 @@ function Session:serialize(opts)
       clean = clean(self.director_pending.clean),
       content = clean(self.director_pending.content),
     }) or nil,
+    graph_cfg = self.graph_cfg and next(self.graph_cfg) and vim.deepcopy(self.graph_cfg) or nil,
+    graph_state = self.graph_state and vim.deepcopy(self.graph_state) or nil,
     waiting = self.waiting and vim.tbl_extend('force', self.waiting, {
       results = vim.tbl_map(function(r)
         return { call_id = r.call_id, content = clean(r.content, 32 * 1024) }
@@ -366,6 +373,8 @@ function M.deserialize(data)
   s.rewind_note = data.rewind_note
   s.plan = data.plan
   s.director_pending = data.director_pending
+  s.graph_cfg = type(data.graph_cfg) == 'table' and data.graph_cfg or nil
+  s.graph_state = type(data.graph_state) == 'table' and data.graph_state or nil
   s.waiting = data.waiting
   s.judge_log = data.judge_log
   s.todo = data.todo

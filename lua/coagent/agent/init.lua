@@ -58,6 +58,7 @@ function M.build(opts)
   experiments.ledger = c.ledger
   c.loop = require('coagent.agent.loop').new(c)
   c.research_loop = require('coagent.agent.research_loop').new(c)
+  c.graph_engine = require('coagent.agent.graph_engine').new(c)
   c.routing_ledger = require('coagent.agent.routing_ledger').new(ws.root, { dir = config.routing and config.routing.dir })
   c.eval_scheduler = require('coagent.agent.eval_scheduler').new()
   -- deletes without approval (auto / judge): files the agent created in this
@@ -113,6 +114,9 @@ function M.build(opts)
     end
     if c.machine.current ~= 'PAUSED' then
       session.pause_reason = nil
+    end
+    if c.graph_engine then
+      c.graph_engine:on_session_restore()
     end
   end
   return c

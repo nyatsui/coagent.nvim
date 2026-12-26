@@ -39,6 +39,8 @@ M.PROTECTED_IDS = {
   ['CTX-REQUEST'] = true,
   ['CTX-SPEC'] = true,
   ['CTX-PLAN'] = true,
+  ['CTX-GRAPH'] = true,
+  ['CTX-NODE'] = true,
   ['CTX-ASSIGNMENT'] = true,
   ['CTX-CHANGES'] = true,
   ['CTX-RESULTS'] = true,
@@ -155,6 +157,14 @@ function M.update_context(task, patch)
 
   if patch.current_assignment ~= nil then
     sc.current_assignment = patch.current_assignment
+  end
+
+  if type(patch.graph_summary) == 'string' and vim.trim(patch.graph_summary) ~= '' then
+    sc.graph_summary = patch.graph_summary
+  end
+
+  if patch.active_node ~= nil then
+    sc.active_node = patch.active_node
   end
 
   if type(patch.applied_changes) == 'table' then
@@ -310,6 +320,33 @@ function M.get_context_item(task, id)
       revision = sc.revision or 1,
       readonly = true,
     }
+  elseif want == 'CTX-GRAPH' then
+    if type(sc.graph_summary) ~= 'string' or vim.trim(sc.graph_summary) == '' then
+      return nil
+    end
+    return {
+      id = 'CTX-GRAPH',
+      kind = 'task_graph',
+      author = 'system',
+      title = 'Active Task Graph state',
+      body = sc.graph_summary,
+      revision = sc.revision or 1,
+      readonly = true,
+    }
+  elseif want == 'CTX-NODE' then
+    if not sc.active_node then
+      return nil
+    end
+    local body = type(sc.active_node) == 'table' and vim.json.encode(sc.active_node) or tostring(sc.active_node)
+    return {
+      id = 'CTX-NODE',
+      kind = 'graph_node',
+      author = 'system',
+      title = 'Active Graph Node spec',
+      body = body,
+      revision = sc.revision or 1,
+      readonly = true,
+    }
   elseif want == 'CTX-ASSIGNMENT' then
     if not sc.current_assignment then
       return nil
@@ -382,7 +419,7 @@ end
 ---@param task table?
 ---@return table[]
 function M.context_items(task)
-  local order = { 'CTX-REQUEST', 'CTX-SPEC', 'CTX-PLAN', 'CTX-ASSIGNMENT', 'CTX-CHANGES', 'CTX-RESULTS' }
+  local order = { 'CTX-REQUEST', 'CTX-SPEC', 'CTX-PLAN', 'CTX-GRAPH', 'CTX-NODE', 'CTX-ASSIGNMENT', 'CTX-CHANGES', 'CTX-RESULTS' }
   local out = {}
   for _, id in ipairs(order) do
     local item = M.get_context_item(task, id)
