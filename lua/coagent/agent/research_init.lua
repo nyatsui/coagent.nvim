@@ -1793,18 +1793,26 @@ local function run_with_coroutine(fn, timeout_ms)
   return a, b
 end
 
-local function run_llm_synthesis(ctrl, snippets, det_entries, valid_sources, today, commit)
-  if not (ctrl and ctrl.backend and type(ctrl.backend.ask) == 'function') then
+local function run_llm_synthesis(ctrl, snippets, det_entries, valid_sources, today, commit, opts)
+  opts = opts or {}
+  if not (ctrl and (ctrl.orchestration_backend or (ctrl.backend and type(ctrl.backend.ask) == 'function'))) then
     return {}, nil, { requests = 0, tokens = 0, skipped_reason = 'no_backend' }
   end
   if #snippets == 0 then
     return {}, nil, { requests = 0, tokens = 0, skipped_reason = 'no_prose_snippets' }
   end
 
-  -- Respect Budget-Aware Counterfactual Model Routing if adaptive (never spawning branches!)
-  local model = (ctrl.config and ctrl.config.ledger and (ctrl.config.ledger.capture_model or ctrl.config.ledger.model)) or ctrl:model()
+  local rt_id = (ctrl.runtime_id and ctrl:runtime_id()) or 'native'
+  local explicit_model = ctrl.config and ctrl.config.ledger and (ctrl.config.ledger.capture_model or ctrl.config.ledger.model) or nil
+  local native_model = explicit_model or ctrl:model()
+  local model, model_label = native_model, tostring(native_model or 'default')
+  if ctrl.resolve_aux_model then
+    model, model_label = ctrl:resolve_aux_model(explicit_model, native_model)
+  end
   local effort = ctrl:roles().builder_effort
-  if ctrl.routing and ctrl:routing().mode == 'adaptive' then
+  -- Respect Budget-Aware Counterfactual Model Routing on native runtime (never spawning branches,
+  -- and NEVER touching ctrl.backend when an external runtime is active!).
+  if rt_id == 'native' and ctrl.routing and ctrl:routing().mode == 'adaptive' then
     local ModelRouter = require('coagent.agent.model_router')
     local cands, infos = ModelRouter.resolve_candidates(ctrl:routing(), ctrl.config, ctrl:roles(), model, ctrl.backend)
     local dec = ModelRouter.select({
@@ -1821,6 +1829,7 @@ local function run_llm_synthesis(ctrl, snippets, det_entries, valid_sources, tod
     })
     if dec and dec.model then
       model = dec.model
+      model_label = tostring(model)
       effort = dec.effort
     end
   end
@@ -1840,8 +1849,13 @@ local function run_llm_synthesis(ctrl, snippets, det_entries, valid_sources, tod
     Judge.data_block('RESEARCH_INIT_SOURCES', nonce, raw_doc_block, 48000),
   }, '\n')
 
-  local res, err = run_with_coroutine(function()
-    local r, aerr = ctrl.backend:ask({
+  local timeout_ms = tonumber(opts.timeout_ms)
+    or tonumber(ctrl.config and ctrl.config.research and ctrl.config.research.init and ctrl.config.research.init.timeout_ms)
+    or (ctrl.aux_timeout_ms and ctrl:aux_timeout_ms())
+    or 120000
+
+  local ask_r, werr = run_with_coroutine(function()
+    local r = async.ask_timed(ctrl, {
       model = model,
       effort = effort,
       system_prompt = LLM_SYSTEM_PROMPT,
@@ -1849,32 +1863,51 @@ local function run_llm_synthesis(ctrl, snippets, det_entries, valid_sources, tod
       tools = {}, -- strictly zero tools
       headless = true,
       role = 'research_init',
-    })
-    -- CopilotChat / libuv HTTP callbacks may resume the coroutine in a fast
-    -- event context; switch back to the main loop before touching Vim APIs.
+    }, timeout_ms, { role = 'research_init', aux = true })
     if async.in_async() then
       async.main()
     end
-    return r, aerr
-  end, 60000)
+    return r, nil
+  end, timeout_ms + 1500)
+
+  if not ask_r then
+    ask_r = { timeout = (werr == 'research_init_timeout'), err = werr or 'research_init_error' }
+  end
+  local res, err = ask_r.res, ask_r.err
+  local used_model = (res and res.model) or model_label
 
   local acc = Usage.new()
   if res then
-    Usage.add(acc, 'research_init', model, res)
-    pcall(ctrl._record_role, ctrl, 'research_init', model, res)
+    Usage.add(acc, 'research_init', used_model, res)
+  end
+  local status = 'ok'
+  if ask_r.policy_blocked then
+    status = 'policy_blocked'
+  elseif ask_r.timeout then
+    status = 'timeout'
+  elseif ask_r.cancelled then
+    status = 'cancelled'
+  elseif err or not res then
+    status = 'runtime_error'
   end
   local usage_info = {
-    requests = res and 1 or 0,
+    requests = (res and not ask_r.policy_blocked and not ask_r.cancelled and not ask_r.timeout) and 1 or 0,
     tokens = acc.tokens or 0,
-    model = model,
-    error = err and tostring(err) or nil,
+    model = used_model,
+    runtime = rt_id,
+    status = status,
+    timeout = ask_r.timeout or nil,
+    cancelled = ask_r.cancelled or nil,
+    policy_blocked = ask_r.policy_blocked or nil,
+    error = (status ~= 'ok') and tostring(err or status) or nil,
   }
-  if err or not res or res.cancelled then
+  if status ~= 'ok' then
     return {}, nil, usage_info
   end
 
   local parsed = util.extract_json(res.content or '')
   if type(parsed) ~= 'table' then
+    usage_info.status = 'parse_error'
     usage_info.error = 'invalid_json_output'
     return {}, nil, usage_info
   end
@@ -2226,7 +2259,7 @@ function M.plan(ctrl, opts)
   local llm_entries, synthesis, llm_usage = {}, nil, { requests = 0, tokens = 0, skipped_reason = 'local_only' }
   local want_llm = (opts.local_only ~= true) and (cfg.use_llm ~= false) and ((tonumber(cfg.max_llm_requests) or 1) > 0) and not empty_repo
   if want_llm then
-    llm_entries, synthesis, llm_usage = run_llm_synthesis(ctrl, snippets, det_entries, valid_sources, today, commit)
+    llm_entries, synthesis, llm_usage = run_llm_synthesis(ctrl, snippets, det_entries, valid_sources, today, commit, opts)
   elseif empty_repo then
     llm_usage = { requests = 0, tokens = 0, skipped_reason = 'empty_repo' }
   end
@@ -2641,11 +2674,12 @@ function M.format_report(plan, applied_info)
     #(plan.duplicates_skipped or {})))
 
   local u = plan.llm_usage or {}
-  table.insert(lines, string.format('- **LLM cost**: requests=%d · tokens=%d%s%s',
+  table.insert(lines, string.format('- **LLM cost**: requests=%d · tokens=%d%s%s%s',
     u.requests or 0,
     u.tokens or 0,
     u.model and (' · model=`' .. tostring(u.model) .. '`') or '',
-    u.skipped_reason and (' (' .. tostring(u.skipped_reason) .. ')') or ''))
+    u.skipped_reason and (' (' .. tostring(u.skipped_reason) .. ')') or '',
+    u.error and (' · error: ' .. tostring(u.error)) or ''))
 
   if #(plan.stale_entry_ids or {}) > 0 then
     local dep_note = #(plan.dependent_stale_ids or {}) > 0

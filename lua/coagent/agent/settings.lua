@@ -415,10 +415,15 @@ function M.propose(ctrl, request, cb)
     '<request>\n' .. request .. '\n</request>',
   }, '\n\n')
   local async = require('coagent.core.async')
+  local native_model = ctrl:model()
+  local model = native_model
+  if ctrl.resolve_aux_model then
+    model = ctrl:resolve_aux_model(nil, native_model)
+  end
+  local timeout_ms = (ctrl.aux_timeout_ms and ctrl:aux_timeout_ms()) or 120000
   async.run(function()
     async.main()
-    local model = ctrl:model()
-    local res, err = ctrl.backend:ask({
+    local r = async.ask_timed(ctrl, {
       messages = { { role = 'user', content = user } },
       system_prompt = M.UPDATE_PROMPT,
       tools = {},
@@ -427,9 +432,18 @@ function M.propose(ctrl, request, cb)
       effort = ctrl:roles().builder_effort,
       role = 'config',
       headless = true,
-    })
+    }, timeout_ms, { role = 'config', aux = true })
     async.main()
-    pcall(ctrl._record_role, ctrl, 'config', model, res)
+    if r.timeout then
+      return cb(nil, { err = 'the request timed out: ' .. tostring(r.err or 'timeout'), timeout = true })
+    end
+    if r.cancelled then
+      return cb(nil, { err = tostring(r.err or 'cancelled'), cancelled = true })
+    end
+    if r.policy_blocked then
+      return cb(nil, { err = tostring(r.err or 'blocked by runtime policy'), policy_blocked = true })
+    end
+    local res, err = r.res, r.err
     local text = res and not res.cancelled and vim.trim(res.content or '') or ''
     local obj = text ~= '' and require('coagent.agent.ledger').extract_json(text, { 'set', 'unset', 'question' }) or nil
     if not obj then

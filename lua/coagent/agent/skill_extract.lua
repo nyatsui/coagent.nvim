@@ -114,13 +114,19 @@ function M.extract(ctrl, opts, cb)
   end
   table.insert(parts, string.format('Draft at most %d skills.', cfg.extract_max or 5))
   local user = table.concat(parts, '\n\n')
-  local model = cfg.extract_model or (ctrl.config.ledger or {}).capture_model or ctrl:roles().strong_model or ctrl:model()
+  local explicit_model = cfg.extract_model or (ctrl.config.ledger or {}).capture_model
+  local native_model = explicit_model or ctrl:roles().strong_model or ctrl:model()
+  local model, model_label = native_model, tostring(native_model or 'default')
+  if ctrl.resolve_aux_model then
+    model, model_label = ctrl:resolve_aux_model(explicit_model, native_model)
+  end
+  local timeout_ms = tonumber(opts.timeout_ms) or tonumber(cfg.timeout_ms) or (ctrl.aux_timeout_ms and ctrl:aux_timeout_ms()) or 120000
   ctrl:notice('info', string.format('Skills: looking for recurring procedures with %s (%d KB, about %s input tokens, 1 request)...',
-    model, math.floor(#user / 1024), require('coagent.agent.usage').k(math.floor(#user / 3.5))))
+    model_label, math.floor(#user / 1024), require('coagent.agent.usage').k(math.floor(#user / 3.5))))
   local async = require('coagent.core.async')
   async.run(function()
     async.main()
-    local res, err = ctrl.backend:ask({
+    local r = async.ask_timed(ctrl, {
       messages = { { role = 'user', content = user } },
       system_prompt = M.PROMPT,
       tools = {},
@@ -129,9 +135,18 @@ function M.extract(ctrl, opts, cb)
       effort = ctrl:roles().builder_effort,
       role = 'skills',
       headless = true,
-    })
+    }, timeout_ms, { role = 'skills', aux = true })
     async.main()
-    pcall(ctrl._record_role, ctrl, 'skills', model, res)
+    if r.timeout then
+      return cb(nil, 'the request timed out: ' .. tostring(r.err or 'timeout'))
+    end
+    if r.cancelled then
+      return cb(nil, tostring(r.err or 'cancelled'))
+    end
+    if r.policy_blocked then
+      return cb(nil, tostring(r.err or 'blocked by runtime policy'))
+    end
+    local res, err = r.res, r.err
     local text = res and not res.cancelled and vim.trim(res.content or '') or ''
     if text == '' then
       return cb(nil, 'the request failed: ' .. tostring(err or 'no reply'))

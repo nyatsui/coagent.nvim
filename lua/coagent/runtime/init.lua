@@ -567,11 +567,13 @@ end
 ---@param rt_id string
 ---@param config table?
 ---@param workspace_root string?
----@param opts {strict_readonly:boolean?}?
+---@param opts {strict_readonly:boolean?, confirmed_external_context:boolean?, confirm_fn:function?}?
 ---@return table backend_like
 function M.ask_backend(rt_id, config, workspace_root, opts)
   opts = opts or {}
   local active_handle = nil
+  local active_fut = nil
+  local cancelled_flag = false
   local orig_ws_root = workspace_root
   return {
     is_runtime_bridge = true,
@@ -581,13 +583,20 @@ function M.ask_backend(rt_id, config, workspace_root, opts)
       return {}
     end,
     cancel = function()
+      cancelled_flag = true
       if active_handle and type(active_handle.cancel) == 'function' then
         pcall(active_handle.cancel)
         active_handle = nil
       end
+      if active_fut then
+        local f = active_fut
+        active_fut = nil
+        pcall(f.resolve, M.normalize_result({ status = 'cancelled', error = 'cancelled' }, rt_id))
+      end
     end,
     ask = function(_, req)
       req = req or {}
+      cancelled_flag = false
       local rt = M.get(rt_id)
       if not rt then
         return nil, 'unknown orchestration runtime: ' .. tostring(rt_id)
@@ -609,7 +618,7 @@ function M.ask_backend(rt_id, config, workspace_root, opts)
       end
       table.insert(
         parts,
-        '<orchestration_mode>\nHEADLESS READ-ONLY ANALYSIS REQUEST: Do NOT modify files, do NOT run mutating commands, and respond ONLY with the requested output format.\n</orchestration_mode>'
+        '<orchestration_mode>\nHEADLESS READ-ONLY ANALYSIS REQUEST: All required context is explicitly included below (the working directory may be empty). Do NOT run shell or file tools, do NOT modify files, and respond ONLY in the requested output format.\n</orchestration_mode>'
       )
       for _, m in ipairs(req.messages or {}) do
         if type(m) == 'table' and type(m.content) == 'string' and vim.trim(m.content) ~= '' then
@@ -620,6 +629,44 @@ function M.ask_backend(rt_id, config, workspace_root, opts)
       local has_ro_sandbox = info and info.capabilities and info.capabilities.readonly_enforcement == true
       if strict_ro and not has_ro_sandbox then
         return nil, string.format('strict readonly requested but runtime "%s" cannot technically enforce read-only (refused)', rt_id)
+      end
+
+      -- Maintain `runtime.confirm_external_context` for headless orchestration & auxiliary commands!
+      if cfg.confirm_external_context == true and opts.confirmed_external_context ~= true and req.confirmed_external_context ~= true then
+        local confirm_fn = opts.confirm_fn or (type(config) == 'table' and type(config.runtime) == 'table' and config.runtime.on_confirm_external_context)
+        if type(confirm_fn) ~= 'function' then
+          return {
+            cancelled = true,
+            content = '',
+            readonly_guarantee = has_ro_sandbox and 'runtime_sandbox' or 'best_effort_isolated_cwd',
+            strictly_enforced = has_ro_sandbox,
+          }, 'external context transfer requires user confirmation (runtime.confirm_external_context = true)'
+        end
+        local approved, deny_reason = confirm_fn(rt_id, {
+          role = req.role or 'orchestration',
+          bytes = #prompt,
+          workspace_root = orig_ws_root,
+          readonly_guarantee = has_ro_sandbox and 'runtime_sandbox' or 'best_effort_isolated_cwd',
+          strictly_enforced = has_ro_sandbox,
+          preview = util.clip(prompt, 1200),
+        })
+        if not approved then
+          return {
+            cancelled = true,
+            content = '',
+            readonly_guarantee = has_ro_sandbox and 'runtime_sandbox' or 'best_effort_isolated_cwd',
+            strictly_enforced = has_ro_sandbox,
+          }, tostring(deny_reason or 'external context transfer denied by user')
+        end
+      end
+
+      if cancelled_flag then
+        return {
+          cancelled = true,
+          content = '',
+          readonly_guarantee = has_ro_sandbox and 'runtime_sandbox' or 'best_effort_isolated_cwd',
+          strictly_enforced = has_ro_sandbox,
+        }, 'cancelled'
       end
 
       -- Distinguish technical sandbox enforcement from best-effort isolated cwd!
@@ -648,6 +695,11 @@ function M.ask_backend(rt_id, config, workspace_root, opts)
         end
       end
       local fut = async.future()
+      active_fut = fut
+      local rt_model = req.model
+      if rt_model == rt_id then
+        rt_model = nil
+      end
       local ok_s, handle, serr = pcall(rt.start, {
         prompt = prompt,
         cwd = exec_cwd,
@@ -658,9 +710,9 @@ function M.ask_backend(rt_id, config, workspace_root, opts)
         strictly_enforced = strictly_enforced,
         original_workspace_root = orig_ws_root,
         role = req.role,
-        model = req.model,
+        model = rt_model,
         effort = req.effort,
-        timeout_ms = tonumber(req.timeout_ms) or 60000,
+        timeout_ms = tonumber(req.timeout_ms) or tonumber(cfg.aux_timeout_ms) or 120000,
       }, {
         config = config,
         cwd = exec_cwd,
@@ -678,10 +730,14 @@ function M.ask_backend(rt_id, config, workspace_root, opts)
         end,
         on_done = function(raw_res)
           cleanup_scratch()
+          if active_fut == fut then
+            active_fut = nil
+          end
           fut.resolve(M.normalize_result(raw_res, rt_id))
         end,
       })
       if not ok_s or not handle then
+        active_fut = nil
         cleanup_scratch()
         return nil, 'orchestration runtime start failed: ' .. tostring(serr or handle)
       end
@@ -689,6 +745,7 @@ function M.ask_backend(rt_id, config, workspace_root, opts)
       local res = fut.wait()
       async.main()
       active_handle = nil
+      active_fut = nil
       cleanup_scratch()
 
       -- Post-call integrity check: detect absolute-path or `../` escape into live workspace!

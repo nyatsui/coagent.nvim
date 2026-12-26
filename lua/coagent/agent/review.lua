@@ -414,14 +414,20 @@ function M.run(ctrl, spec, cb)
     table.insert(user, '<focus>\n' .. spec.focus .. '\n</focus>')
   end
   user = table.concat(user, '\n\n')
-  local model = cfg.model or ctrl:roles().strong_model or ctrl:model()
+  local native_model = cfg.model or ctrl:roles().strong_model or ctrl:model()
+  local model, model_label = native_model, tostring(native_model or 'default')
+  if ctrl.resolve_aux_model then
+    model, model_label = ctrl:resolve_aux_model(cfg.model, native_model)
+  end
+  local timeout_ms = tonumber(cfg.timeout_ms) or (ctrl.aux_timeout_ms and ctrl:aux_timeout_ms()) or 120000
+  local rt_id = (ctrl.runtime_id and ctrl:runtime_id()) or 'native'
   ctrl:notice('info', string.format('Review: %s, %d file%s, with %s (%d KB, about %s input tokens, 1 request)%s...',
-    diff.label, #diff.files, #diff.files == 1 and '' or 's', model, math.floor(#user / 1024), require('coagent.agent.usage').k(math.floor(#user / 3.5)),
+    diff.label, #diff.files, #diff.files == 1 and '' or 's', model_label, math.floor(#user / 1024), require('coagent.agent.usage').k(math.floor(#user / 3.5)),
     #diff.skipped > 0 and ('; left out: ' .. table.concat(diff.skipped, ', ')) or ''))
   local async = require('coagent.core.async')
   async.run(function()
     async.main()
-    local res, aerr = ctrl.backend:ask({
+    local r = async.ask_timed(ctrl, {
       messages = { { role = 'user', content = user } },
       system_prompt = string.format(M.PROMPT, language(cfg, spec.focus)),
       tools = {},
@@ -430,21 +436,32 @@ function M.run(ctrl, spec, cb)
       effort = ctrl:roles().builder_effort,
       role = 'review',
       headless = true,
-    })
+    }, timeout_ms, { role = 'review', aux = true })
     async.main()
-    pcall(ctrl._record_role, ctrl, 'review', model, res)
+    if r.timeout then
+      return cb(nil, 'the request timed out: ' .. tostring(r.err or 'timeout'))
+    end
+    if r.cancelled then
+      return cb(nil, tostring(r.err or 'cancelled'))
+    end
+    if r.policy_blocked then
+      return cb(nil, tostring(r.err or 'blocked by runtime policy'))
+    end
+    local res, aerr = r.res, r.err
     local text = res and not res.cancelled and vim.trim(res.content or '') or ''
     local obj = text ~= '' and require('coagent.agent.ledger').extract_json(text, { 'findings', 'verdict' }) or nil
     if not obj then
       if text ~= '' then
         return cb(nil, 'the reply was not JSON')
       end
-      return cb(nil, 'the request failed: ' .. (aerr and require('coagent.backend.copilotchat').explain_error(aerr) or 'no reply'))
+      local emsg = aerr and (rt_id == 'native' and require('coagent.backend.copilotchat').explain_error(aerr) or tostring(aerr)) or 'no reply'
+      return cb(nil, 'the request failed: ' .. emsg)
     end
     local review = {
       label = diff.label,
       spec = spec,
-      model = model,
+      model = (res and res.model) or model_label,
+      runtime = rt_id,
       findings = M.normalize(obj, known),
       verdict = obj.verdict == 'incorrect' and 'incorrect' or (obj.verdict == 'correct' and 'correct' or nil),
       explanation = type(obj.explanation) == 'string' and vim.trim(obj.explanation) or nil,

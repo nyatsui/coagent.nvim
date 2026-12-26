@@ -977,16 +977,22 @@ function M.extract(ctrl, opts, cb)
     table.insert(parts, '<focus>\n' .. vim.trim(opts.focus) .. '\n</focus>')
   end
   local user = table.concat(parts, '\n\n')
-  local model = (ctrl.config.skills or {}).extract_model
+  local explicit_model = (ctrl.config.skills or {}).extract_model
     or (ctrl.config.ledger or {}).capture_model
+  local native_model = explicit_model
     or ctrl:roles().strong_model
     or ctrl:model()
+  local model, model_label = native_model, tostring(native_model or 'default')
+  if ctrl.resolve_aux_model then
+    model, model_label = ctrl:resolve_aux_model(explicit_model, native_model)
+  end
+  local timeout_ms = tonumber(opts.timeout_ms) or (ctrl.aux_timeout_ms and ctrl:aux_timeout_ms()) or 120000
   local trace_note = friction.summary and ('; traces: ' .. friction.summary) or ''
   ctrl:notice(
     'info',
     string.format(
       'Learn: distilling lessons with %s (%d KB, ~%s input tokens, 1 request%s)...',
-      model,
+      model_label,
       math.floor(#user / 1024),
       require('coagent.agent.usage').k(math.floor(#user / 3.5)),
       trace_note
@@ -1001,7 +1007,7 @@ function M.extract(ctrl, opts, cb)
       cb(lessons, err, reply, meta)
     end
     async.main()
-    local ok_ask, res, err = pcall(ctrl.backend.ask, ctrl.backend, {
+    local r = async.ask_timed(ctrl, {
       messages = { { role = 'user', content = user } },
       system_prompt = M.PROMPT,
       tools = {},
@@ -1010,16 +1016,19 @@ function M.extract(ctrl, opts, cb)
       effort = ctrl:roles().builder_effort,
       role = 'learn',
       headless = true,
-    })
+    }, timeout_ms, { role = 'learn', aux = true })
     async.main()
-    if not ok_ask then
-      return finish(nil, 'the request failed: ' .. tostring(res))
-    end
-    if not ctrl.learning or ctrl.gen ~= gen or (res and res.cancelled) then
+    if not ctrl.learning or ctrl.gen ~= gen or r.cancelled then
       ctrl.learning = nil
-      return cb(nil, 'cancelled')
+      return cb(nil, tostring((r and r.err) or 'cancelled'))
     end
-    pcall(ctrl._record_role, ctrl, 'learn', model, res)
+    if r.timeout then
+      return finish(nil, 'the request timed out: ' .. tostring(r.err or 'timeout'))
+    end
+    if r.policy_blocked then
+      return finish(nil, tostring(r.err or 'blocked by runtime policy'))
+    end
+    local res, err = r.res, r.err
     local text = res and vim.trim(res.content or '') or ''
     if text == '' then
       return finish(nil, 'the request failed: ' .. tostring(err or 'no reply'))

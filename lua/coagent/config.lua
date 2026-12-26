@@ -1180,6 +1180,7 @@ local defaults = {
     confirm_external_context = false, -- when true, ask before sending workspace/ledger context to external runtime
     approval_timeout_ms = 120000, -- auto-decline external runtime approval requests safely after this timeout
     default_timeout_ms = 300000, -- 5 min default timeout per external runtime turn
+    aux_timeout_ms = 120000, -- 2 min default timeout for auxiliary headless commands (/review, /learn, /ledger, /research init, /skills extract, /update-config)
     routing_policy = 'manual', -- 'manual' | 'fixed_graph' | 'node_specified' | 'capability_based' | 'empirical_assisted' | 'independent_verification'
     codex = {
       enabled = true,

@@ -59,6 +59,8 @@ function Controller.new(opts)
     task = nil,
     pending_approval = nil,
     cancel_fn = nil,
+    _aux_cancels = {},
+    _aux_cancel_seq = 0,
     model_cache = {},
     unsubscribe = {},
     queue = {},
@@ -1154,18 +1156,189 @@ function Controller:set_runtime(id)
   return true
 end
 
---- Return the LLM backend used for headless orchestration calls (Prompt Director,
---- Task Director, Graph Decision/Replan, Supervisor, Critic/Advisor, Review Gate).
---- When an external runtime is active and `runtime.use_for_orchestration ~= false`,
---- routes these calls through the external runtime so coagent operates with ZERO
---- GitHub Copilot dependency.
+--- Register a cancellable auxiliary/headless request so `Controller:stop()`
+--- cleanly terminates in-flight external runtime subprocesses even while the
+--- main agent loop is idle.
+---@param fn fun()
+---@return fun() unregister
+function Controller:register_aux_cancel(fn)
+  self._aux_cancels = self._aux_cancels or {}
+  self._aux_cancel_seq = (self._aux_cancel_seq or 0) + 1
+  local id = self._aux_cancel_seq
+  self._aux_cancels[id] = fn
+  return function()
+    if self._aux_cancels then
+      self._aux_cancels[id] = nil
+    end
+  end
+end
+
+--- Cancel all currently registered auxiliary/headless requests.
+---@return integer count
+function Controller:_cancel_aux_requests()
+  local cancels = self._aux_cancels or {}
+  self._aux_cancels = {}
+  local n = 0
+  for _, fn in pairs(cancels) do
+    n = n + 1
+    pcall(fn)
+  end
+  return n
+end
+
+--- Effective timeout (ms) for headless auxiliary commands (`/review`, `/learn`,
+--- `/ledger`, `/research init`, `/skills extract`, `/update-config`).
+---@param override integer?
+---@return integer
+function Controller:aux_timeout_ms(override)
+  local rcfg = self.config and self.config.runtime or {}
+  return tonumber(override) or tonumber(rcfg.aux_timeout_ms) or 120000
+end
+
+--- Resolve model for an auxiliary headless command while preserving 100%
+--- native-mode model selection compatibility and avoiding leaking Copilot
+--- default model IDs (e.g. `gpt-4.1`) into external runtimes.
+---@param explicit_model string? explicit command-level model override (e.g. `review.model`)
+---@param native_fallback string? exact legacy fallback chain used when `native` is active
 ---@param rt_override string?
+---@return string? req_model, string display_label
+function Controller:resolve_aux_model(explicit_model, native_fallback, rt_override)
+  local rt_id = rt_override or (self.task and self.task.runtime_id) or self:runtime_id()
+  if not rt_id or rt_id == 'native' then
+    local m = native_fallback or explicit_model or self:model()
+    return m, tostring(m or 'default')
+  end
+  local rcfg = self.config and self.config.runtime or {}
+  local rt_model = type(rcfg[rt_id]) == 'table' and rcfg[rt_id].model or nil
+  local chosen = (type(explicit_model) == 'string' and explicit_model ~= '') and explicit_model
+    or ((type(rt_model) == 'string' and rt_model ~= '') and rt_model or nil)
+  local label = chosen and (rt_id .. ':' .. chosen) or rt_id
+  return chosen, label
+end
+
+--- Confirm sending context to an external runtime when `runtime.confirm_external_context == true`.
+--- Reuses `runtime.on_confirm_external_context`, the chat approval UI if attached,
+--- or `vim.ui.select` when invoked outside an active chat approval listener.
+---@param rt_id string
+---@param info table
+---@return boolean approved, string? reason
+function Controller:confirm_external_context_transfer(rt_id, info)
+  local rcfg = self.config and self.config.runtime or {}
+  if type(rcfg.on_confirm_external_context) == 'function' then
+    local ok, ans, why = pcall(rcfg.on_confirm_external_context, rt_id, info)
+    if not ok then
+      return false, 'external context confirmation hook error: ' .. tostring(ans)
+    end
+    return ans == true, why
+  end
+
+  local Runtime = require('coagent.runtime')
+  local probe_st = Runtime.probe(rt_id, self.config)
+  local role = tostring(info and info.role or 'orchestration')
+  local bytes = tonumber(info and info.bytes) or 0
+  local has_ui_listener = self.events
+    and self.events.handlers
+    and next(self.events.handlers.approval_request or {}) ~= nil
+  if has_ui_listener and not self.pending_approval then
+    local item = self:_add({
+      type = 'tool',
+      tool = 'external_context',
+      kind = 'other',
+      title = string.format('Send %s context to %s (%s)', role, rt_id, tostring(probe_st.label or rt_id)),
+      status = 'awaiting_approval',
+      summary = string.format('%d bytes · role=%s · isolation=%s', bytes, role, tostring(info and info.readonly_guarantee or 'unknown')),
+      output = string.format(
+        'Destination runtime: %s (%s)\nRole: %s\nIsolation: %s\nWorkspace: %s\n\n%s',
+        rt_id,
+        tostring(probe_st.label or rt_id),
+        role,
+        tostring(info and info.readonly_guarantee or 'unknown'),
+        tostring(info and info.workspace_root or '(isolated)'),
+        tostring(info and info.preview or '(context)')
+      ),
+      expanded = true,
+    })
+    local fut = async.future()
+    self.pending_approval = { item = item, future = fut, external = true }
+    self.events:emit('approval_request', item)
+    local unreg = self:register_aux_cancel(function()
+      if self.pending_approval and self.pending_approval.future == fut then
+        self.pending_approval = nil
+      end
+      fut.resolve({ action = 'deny', reason = 'cancelled' })
+    end)
+    local decision = fut.wait()
+    unreg()
+    async.main()
+    local approved = type(decision) == 'table' and (decision.action == 'approve' or decision.action == 'approve_always')
+    item.status = approved and 'done' or 'denied'
+    item.expanded = false
+    self:_update(item)
+    if not approved then
+      return false, (type(decision) == 'table' and decision.reason) or 'external context transfer denied by user'
+    end
+    return true
+  end
+
+  -- Fallback when invoked without a mounted approval panel listener: vim.ui.select
+  local fut = async.future()
+  local unreg = self:register_aux_cancel(function()
+    fut.resolve(false)
+  end)
+  vim.schedule(function()
+    vim.ui.select(
+      { 'Send to ' .. rt_id, 'Cancel' },
+      {
+        prompt = string.format(
+          'Send %s context (%d bytes, isolation=%s) to external runtime %s?',
+          role,
+          bytes,
+          tostring(info and info.readonly_guarantee or 'unknown'),
+          rt_id
+        ),
+      },
+      function(choice)
+        fut.resolve(choice == ('Send to ' .. rt_id))
+      end
+    )
+  end)
+  local ok_sel = fut.wait()
+  unreg()
+  async.main()
+  if not ok_sel then
+    return false, 'external context transfer denied by user'
+  end
+  return true
+end
+
+--- Return the LLM backend used for headless orchestration calls (Prompt Director,
+--- Task Director, Graph Decision/Replan, Supervisor, Critic/Advisor, Review Gate,
+--- and Phase A auxiliary commands: `/review`, `/learn`, `/ledger`, `/research init`,
+--- `/skills extract`, `/update-config`).
+--- When an external runtime is active, NEVER falls back silently to GitHub Copilot:
+--- policy blocks, disabled orchestration, unavailability, or strict-readonly refusals
+--- return an explicit failing stub instead.
+---@param rt_override string?
+---@param opts {strict_readonly:boolean?, confirmed_external_context:boolean?}?
 ---@return table backend
 function Controller:orchestration_backend(rt_override, opts)
   opts = opts or {}
   local rt_id = rt_override or (self.task and self.task.runtime_id) or self:runtime_id()
   local rcfg = self.config and self.config.runtime or {}
-  if rt_id and rt_id ~= 'native' and rcfg.use_for_orchestration ~= false then
+  if rt_id and rt_id ~= 'native' then
+    if rcfg.use_for_orchestration == false then
+      return {
+        is_runtime_bridge = true,
+        policy_blocked = true,
+        runtime_id = rt_id,
+        readonly_guarantee = 'refused',
+        models = function() return {} end,
+        cancel = function() end,
+        ask = function()
+          return nil, 'external runtime orchestration is disabled (runtime.use_for_orchestration = false); refusing silent Copilot fallback for `' .. tostring(rt_id) .. '`'
+        end,
+      }
+    end
     local Runtime = require('coagent.runtime')
     local ws_root = self.ws and self.ws.root or nil
     local strict_ro = opts.strict_readonly == true
@@ -1188,7 +1361,13 @@ function Controller:orchestration_backend(rt_override, opts)
         end,
       }
     end
-    return Runtime.ask_backend(rt_id, self.config, ws_root, { strict_readonly = strict_ro })
+    return Runtime.ask_backend(rt_id, self.config, ws_root, {
+      strict_readonly = strict_ro,
+      confirmed_external_context = opts.confirmed_external_context,
+      confirm_fn = function(rid, info)
+        return self:confirm_external_context_transfer(rid, info)
+      end,
+    })
   end
   return self.backend
 end
@@ -2655,20 +2834,33 @@ function Controller:stop(reason)
     -- a `/learn` extraction request (the agent itself is idle)
     self.learning = nil
     self.gen = self.gen + 1
-    pcall(self.backend.cancel, self.backend)
+    self:_cancel_aux_requests()
+    if self:runtime_id() == 'native' then
+      pcall(self.backend.cancel, self.backend)
+    end
     if reason ~= 'dispose' then
       self:notice('info', '/learn cancelled (nothing saved).')
     end
     return true
   end
+  local aux_cancelled = self:_cancel_aux_requests()
   if not (State.is_busy(cur) or cur == S.PAUSED) then
+    if aux_cancelled > 0 then
+      self.gen = self.gen + 1
+      if reason ~= 'dispose' then
+        self:notice('info', 'Cancelled running auxiliary request.')
+      end
+      return true
+    end
     if bg > 0 and reason ~= 'dispose' then
       self:notice('info', string.format('Stopped %d background process%s', bg, bg > 1 and 'es' or ''))
     end
     return bg > 0
   end
   self.gen = self.gen + 1
-  pcall(self.backend.cancel, self.backend)
+  if self:runtime_id() == 'native' then
+    pcall(self.backend.cancel, self.backend)
+  end
   if self.cancel_fn then
     pcall(self.cancel_fn)
     self.cancel_fn = nil

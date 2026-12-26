@@ -2030,15 +2030,25 @@ function M.overview_sections(text)
   if inner then
     text = inner
   end
-  local doc = M.parse(text)
-  local out, found = {}, 0
-  for _, name in ipairs(M.SECTIONS.overview) do
-    local s = M.section(doc, name)
-    if s and not M.is_placeholder(s.body) then
-      found = found + 1
-      out[name] = clean_block(s.body, 16000)
-    else
-      out[name] = '_(not determined)_'
+  local function extract(src)
+    local doc = M.parse(src)
+    local out, found = {}, 0
+    for _, name in ipairs(M.SECTIONS.overview) do
+      local s = M.section(doc, name)
+      if s and not M.is_placeholder(s.body) then
+        found = found + 1
+        out[name] = clean_block(s.body, 16000)
+      else
+        out[name] = '_(not determined)_'
+      end
+    end
+    return doc, out, found
+  end
+  local doc, out, found = extract(text)
+  if found == 0 then
+    local fenced = text:match('```%w*\n(.-)\n```')
+    if fenced then
+      doc, out, found = extract(fenced)
     end
   end
   if found == 0 then
@@ -2052,22 +2062,31 @@ function M.overview_sections(text)
   return out
 end
 
----@param kind 'overview'|'update'
+---@param kind 'overview'|'update'|'capture'|'auto_capture'|'audit'
 ---@param system string
 ---@param user string
 ---@return string? text, string? err, string? model
 function Ledger:_ask(kind, system, user)
   local ctrl = self.ctrl
-  if not (ctrl and ctrl.backend) then
+  if not (ctrl and (ctrl.orchestration_backend or ctrl.backend)) then
     return nil, 'no backend'
   end
   async.main()
-  local model = (kind == 'update' and self.config.update_model)
+  local explicit_model = (kind == 'update' and self.config.update_model)
     or (kind == 'auto_capture' and (self.config.auto_capture_model or self.config.update_model))
-    or ((kind == 'capture' or kind == 'audit') and (self.config.capture_model or self.config.model or ctrl:roles().strong_model))
+    or ((kind == 'capture' or kind == 'audit') and (self.config.capture_model or self.config.model))
+    or (kind == 'overview' and self.config.model)
+    or nil
+  local native_model = explicit_model
+    or ((kind == 'capture' or kind == 'audit') and ctrl:roles().strong_model)
     or self.config.model
     or ctrl:model()
-  local res, err = ctrl.backend:ask({
+  local model, model_label = native_model, tostring(native_model or 'default')
+  if ctrl.resolve_aux_model then
+    model, model_label = ctrl:resolve_aux_model(explicit_model, native_model)
+  end
+  local timeout_ms = tonumber(self.config.timeout_ms) or (ctrl.aux_timeout_ms and ctrl:aux_timeout_ms()) or 120000
+  local r = async.ask_timed(ctrl, {
     messages = { { role = 'user', content = user } },
     system_prompt = system,
     tools = {},
@@ -2077,17 +2096,27 @@ function Ledger:_ask(kind, system, user)
     role = 'ledger',
     -- independent of the agent's own (cancellable) request
     headless = true,
-  })
+  }, timeout_ms, { role = 'ledger', aux = true })
   async.main()
-  pcall(ctrl._record_role, ctrl, 'ledger', model, res)
-  if not res or res.cancelled then
-    return nil, err or 'cancelled', model
+  local res, err = r.res, r.err
+  local used_model = (res and res.model) or model_label
+  if r.timeout then
+    return nil, 'timed out: ' .. tostring(err or 'timeout'), used_model
+  end
+  if r.cancelled then
+    return nil, tostring(err or 'cancelled'), used_model
+  end
+  if r.policy_blocked then
+    return nil, tostring(err or 'blocked by runtime policy'), used_model
+  end
+  if not res then
+    return nil, tostring(err or 'empty reply'), used_model
   end
   local text = vim.trim(res.content or '')
   if text == '' then
-    return nil, err or 'empty reply', model
+    return nil, tostring(err or 'empty reply'), used_model
   end
-  return text, nil, model
+  return text, nil, used_model
 end
 
 --- Run jobs (requests + writes) one at a time.
