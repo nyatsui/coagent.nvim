@@ -495,4 +495,11 @@ function M.run_consolidation_comparison(opts)
   return require('coagent.eval.consolidation').run(opts)
 end
 
+--- Run 8-condition (A..H) Runtime-Agnostic Orchestration comparison.
+---@param opts table?
+---@return table report
+function M.run_orchestration_comparison(opts)
+  return require('coagent.eval.orchestration').run(opts)
+end
+
 return M

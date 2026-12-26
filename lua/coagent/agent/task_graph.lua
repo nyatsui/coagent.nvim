@@ -481,6 +481,33 @@ function M.validate(raw, opts)
     end
   end
 
+  local default_runtime = clean_str(raw.default_runtime, 64)
+  if default_runtime then
+    default_runtime = default_runtime:lower()
+    local Runtime = require('coagent.runtime')
+    local rt = Runtime.get(default_runtime)
+    if not rt then
+      fail('graph default_runtime is unknown: ' .. tostring(default_runtime))
+    elseif rt.held then
+      fail('graph default_runtime is held and cannot be used: ' .. tostring(default_runtime))
+    elseif opts.config then
+      local ok_pol, perr = Runtime.check_policy(default_runtime, opts.config, { workspace_root = opts.workspace_root })
+      if not ok_pol then
+        fail('graph default_runtime ' .. default_runtime .. ' blocked by policy: ' .. tostring(perr))
+      end
+    end
+  end
+
+  local max_concurrency = 1
+  if raw.max_concurrency ~= nil then
+    local mc = tonumber(raw.max_concurrency)
+    if not mc or mc < 1 or mc > 4 then
+      fail('graph max_concurrency must be an integer in [1, 4]')
+    else
+      max_concurrency = math.floor(mc)
+    end
+  end
+
   local default_max_att = math.max(1, tonumber(opts.max_node_attempts) or DEFAULT_MAX_ATTEMPTS)
   local nodes = {}
   local node_map = {}
@@ -546,6 +573,33 @@ function M.validate(raw, opts)
         end
 
         local readonly = n.readonly == true
+        local node_runtime = clean_str(n.runtime, 64)
+        if node_runtime then
+          node_runtime = node_runtime:lower()
+          local Runtime = require('coagent.runtime')
+          local rt = Runtime.get(node_runtime)
+          if not rt then
+            fail(string.format('node %s specifies unknown runtime: %s', id, tostring(node_runtime)))
+          elseif rt.held then
+            fail(string.format('node %s specifies held runtime: %s', id, tostring(node_runtime)))
+          elseif opts.config then
+            local ok_pol, perr = Runtime.check_policy(node_runtime, opts.config, {
+              readonly = readonly,
+              workspace_root = opts.workspace_root,
+            })
+            if not ok_pol then
+              fail(string.format('node %s runtime %s blocked by policy: %s', id, node_runtime, tostring(perr)))
+            end
+          end
+        end
+        local isolation = clean_str(n.isolation, 24)
+        if isolation then
+          isolation = isolation:lower()
+          if isolation ~= 'shared' and isolation ~= 'worktree' then
+            fail(string.format('node %s has unsupported isolation: %s (expected shared | worktree)', id, tostring(isolation)))
+          end
+        end
+        local parallel_group = clean_str(n.parallel_group, 64)
         if ntype == 'agent' and NON_EXEC_INTENTS[source_intent] and not readonly then
           fail(string.format('node %s cannot be a mutating agent node when source_intent is "%s" (mark readonly=true or avoid graph execution)', id, source_intent))
         end
@@ -564,6 +618,9 @@ function M.validate(raw, opts)
           role = role,
           model = model,
           effort = effort,
+          runtime = node_runtime,
+          isolation = isolation,
+          parallel_group = parallel_group,
           acceptance_criteria = clean_str_list(n.acceptance_criteria, 20),
           verification = verifs or {},
           approval_required = n.approval_required == true,
@@ -821,6 +878,8 @@ function M.validate(raw, opts)
     revision = math.max(1, math.floor(tonumber(raw.revision) or 1)),
     objective = objective,
     source_intent = source_intent,
+    default_runtime = default_runtime,
+    max_concurrency = max_concurrency,
     entry_nodes = entry_nodes,
     nodes = nodes,
     edges = edges,

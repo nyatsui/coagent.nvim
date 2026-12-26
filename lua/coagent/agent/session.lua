@@ -289,6 +289,8 @@ function Session:serialize(opts)
     research = self.research and next(self.research) and vim.deepcopy(self.research) or nil,
     plotscope_enabled = self.plotscope_enabled,
     routing = self.routing and next(self.routing) and vim.deepcopy(self.routing) or nil,
+    runtime = self.runtime,
+    runtime_sessions = self.runtime_sessions and next(self.runtime_sessions) and vim.deepcopy(self.runtime_sessions) or nil,
     status = self.status,
     pause_reason = self.pause_reason,
     next_item = self.next_item,
@@ -365,6 +367,8 @@ function M.deserialize(data)
   s.research = type(data.research) == 'table' and data.research or nil
   s.plotscope_enabled = type(data.plotscope_enabled) == 'boolean' and data.plotscope_enabled or nil
   s.routing = type(data.routing) == 'table' and data.routing or nil
+  s.runtime = type(data.runtime) == 'string' and data.runtime or nil
+  s.runtime_sessions = type(data.runtime_sessions) == 'table' and data.runtime_sessions or nil
   s.role_stats = data.role_stats
   s.usage_totals = type(data.usage_totals) == 'table' and require('coagent.agent.usage').migrate(data.usage_totals) or data.usage_totals
   s.budget = data.budget

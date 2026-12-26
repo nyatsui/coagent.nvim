@@ -208,6 +208,8 @@ function M.validation_opts(ctrl, extra)
     max_task_credits = bud and bud.credits or nil,
     max_duration_ms = ctrl.config and ctrl.config.limits and ctrl.config.limits.max_duration_ms or nil,
     allowed_models = allowed,
+    config = ctrl.config,
+    workspace_root = ctrl.ws and ctrl.ws.root or nil,
     session_readonly = (ctrl.permissions and ctrl.permissions.mode == 'readonly') or extra.session_readonly == true,
     approved_constraints = extra.approved_constraints,
     source_intent = extra.source_intent,
@@ -268,7 +270,8 @@ local function ask_director(ctrl, gen, system_prompt, user_prompt, opts)
     effort = nil
   end
 
-  local res, err = ctrl.backend:ask({
+  local backend = (ctrl.orchestration_backend and ctrl:orchestration_backend()) or ctrl.backend
+  local res, err = backend:ask({
     model = model,
     effort = effort,
     headless = true,

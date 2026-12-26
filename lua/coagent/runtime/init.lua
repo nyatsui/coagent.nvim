@@ -1,0 +1,752 @@
+--- Runtime Adapter Interface & Registry for Runtime-Agnostic Orchestration.
+---
+--- Separates coagent's outer Orchestration Layer (Task Graph, Evidence Loop,
+--- Research Ledger, Experiment Lifecycle, Ledger Audit, Verified Consolidation,
+--- Counterfactual Routing) from pluggable Execution Runtimes:
+---   - `native`      : existing coagent harness + GitHub Copilot / Mock backend
+---   - `codex`       : official OpenAI Codex App Server (`codex app-server`)
+---   - `antigravity` : official Google Antigravity (`agy acp` / `agy --print --output-format stream-json`)
+---   - `claude_code` : reserved/held stub pending Anthropic OSS distribution terms
+---
+--- Invariants (Phase 10):
+---   - Official auth & harnesses only (never extract OAuth tokens or bypass limits).
+---   - Unknown usage/cost is reported as `nil` / `unknown = true`, never fabricated as `0`.
+---   - Forced readonly tasks are refused on runtimes without `readonly_enforcement`.
+---   - Context packets are bounded, selective, secret-redacted, and never dump the full Ledger.
+local util = require('coagent.core.util')
+
+local M = {}
+
+---@class Coagent.RuntimeCapabilities
+---@field streaming boolean
+---@field session_resume boolean
+---@field cancellation boolean
+---@field approval_events boolean
+---@field structured_results boolean
+---@field usage_reporting boolean
+---@field readonly_enforcement boolean
+
+M.DEFAULT_CAPABILITIES = {
+  streaming = false,
+  session_resume = false,
+  cancellation = false,
+  approval_events = false,
+  structured_results = false,
+  usage_reporting = false,
+  readonly_enforcement = false,
+}
+
+M.BILLING_UNITS = {
+  native = 'copilot_credits',
+  codex = 'openai_subscription',
+  antigravity = 'google_antigravity',
+  claude_code = 'anthropic_subscription',
+}
+
+local registry = {}
+local builtins_loaded = false
+
+local function load_builtins()
+  if builtins_loaded then
+    return
+  end
+  builtins_loaded = true
+  for _, mod in ipairs({
+    'coagent.runtime.native',
+    'coagent.runtime.codex',
+    'coagent.runtime.antigravity',
+    'coagent.runtime.claude_code',
+  }) do
+    local ok, adapter = pcall(require, mod)
+    if ok and type(adapter) == 'table' and type(adapter.id) == 'string' then
+      registry[adapter.id] = adapter
+    end
+  end
+end
+
+--- Normalize a capability table so every key is an explicit boolean.
+---@param caps table?
+---@return Coagent.RuntimeCapabilities
+function M.normalize_capabilities(caps)
+  local out = {}
+  for k, def in pairs(M.DEFAULT_CAPABILITIES) do
+    if type(caps) == 'table' and caps[k] ~= nil then
+      out[k] = caps[k] == true
+    else
+      out[k] = def
+    end
+  end
+  return out
+end
+
+--- Register a runtime adapter (used by built-ins, user extensions, and test mocks).
+---@param adapter table
+---@return boolean ok, string? err
+function M.register(adapter)
+  load_builtins()
+  if type(adapter) ~= 'table' or type(adapter.id) ~= 'string' or adapter.id == '' then
+    return false, 'runtime adapter requires a non-empty string id'
+  end
+  if type(adapter.available) ~= 'function' or type(adapter.start) ~= 'function' then
+    return false, 'runtime adapter "' .. adapter.id .. '" must implement available() and start()'
+  end
+  adapter.capabilities = M.normalize_capabilities(adapter.capabilities)
+  registry[adapter.id] = adapter
+  return true
+end
+
+--- Unregister a custom runtime adapter (mainly for tests).
+---@param id string
+function M.unregister(id)
+  if id and id ~= 'native' and id ~= 'codex' and id ~= 'antigravity' and id ~= 'claude_code' then
+    registry[id] = nil
+  end
+end
+
+--- Look up a runtime adapter by ID.
+---@param id string?
+---@return table?
+function M.get(id)
+  load_builtins()
+  if type(id) ~= 'string' or id == '' then
+    return nil
+  end
+  return registry[id:lower()] or registry[id]
+end
+
+--- Ordered list of all registered runtimes (`native` first, then external runtimes).
+---@return table[]
+function M.list()
+  load_builtins()
+  local order = { native = 1, codex = 2, antigravity = 3, claude_code = 4 }
+  local out = {}
+  for _, rt in pairs(registry) do
+    table.insert(out, rt)
+  end
+  table.sort(out, function(a, b)
+    local oa, ob = order[a.id] or 50, order[b.id] or 50
+    if oa ~= ob then
+      return oa < ob
+    end
+    return a.id < b.id
+  end)
+  return out
+end
+
+--- Resolve effective runtime config with safe defaults.
+---@param config table?
+---@return table
+function M.resolve_config(config)
+  local rt = type(config) == 'table' and type(config.runtime) == 'table' and config.runtime or {}
+  return {
+    default = type(rt.default) == 'string' and rt.default ~= '' and rt.default or 'native',
+    allowed_runtimes = type(rt.allowed_runtimes) == 'table' and rt.allowed_runtimes or nil,
+    project_policies = type(rt.project_policies) == 'table' and rt.project_policies or {},
+    use_for_orchestration = rt.use_for_orchestration ~= false,
+    strict_readonly_orchestration = rt.strict_readonly_orchestration == true,
+    share_ledger = rt.share_ledger ~= false,
+    share_experiments = rt.share_experiments ~= false,
+    max_context_bytes = tonumber(rt.max_context_bytes) or 12000,
+    confirm_external_context = rt.confirm_external_context == true,
+    approval_timeout_ms = tonumber(rt.approval_timeout_ms) or 120000,
+    default_timeout_ms = tonumber(rt.default_timeout_ms) or 300000,
+    routing_policy = type(rt.routing_policy) == 'string' and rt.routing_policy or 'manual',
+    codex = type(rt.codex) == 'table' and rt.codex or {},
+    antigravity = type(rt.antigravity) == 'table' and rt.antigravity or {},
+    claude_code = type(rt.claude_code) == 'table' and rt.claude_code or {},
+  }
+end
+
+--- Normalize a path strictly (no trailing slash except `/`) and return BOTH
+--- logical normalized form and physical symlink-resolved form so symlinks can
+--- NEVER bypass `project_policies` and sibling prefixes (e.g. `/repo` vs `/repo2`)
+--- NEVER collide.
+---@param p string
+---@return string[] forms
+local function path_forms(p)
+  local norm = vim.fs.normalize(p)
+  if #norm > 1 then
+    norm = norm:gsub('/+$', '')
+  end
+  local real = vim.uv.fs_realpath(norm)
+  if real and #real > 1 then
+    real = real:gsub('/+$', '')
+  end
+  if real and real ~= norm then
+    return { real, norm }
+  end
+  return { norm }
+end
+
+local function path_within_boundary(cand, prefix)
+  if cand == prefix then
+    return true
+  end
+  if prefix == '/' then
+    return vim.startswith(cand, '/')
+  end
+  return vim.startswith(cand, prefix .. '/')
+end
+
+--- Resolve per-project policy matching `workspace_root` (longest matching prefix wins).
+--- Checks both logical and symlink-resolved paths with strict directory boundary matching.
+---@param config table?
+---@param workspace_root string?
+---@return table? policy, string? matched_prefix
+function M.project_policy(config, workspace_root)
+  if type(workspace_root) ~= 'string' or workspace_root == '' then
+    return nil, nil
+  end
+  local cfg = M.resolve_config(config)
+  local ws_forms = path_forms(workspace_root)
+  local best_pol, best_prefix = nil, ''
+  for raw_prefix, pol in pairs(cfg.project_policies or {}) do
+    if type(raw_prefix) == 'string' and raw_prefix ~= '' and type(pol) == 'table' then
+      local p_forms = path_forms(raw_prefix)
+      for _, wf in ipairs(ws_forms) do
+        for _, pf in ipairs(p_forms) do
+          if path_within_boundary(wf, pf) and #pf > #best_prefix then
+            best_prefix = pf
+            best_pol = pol
+          end
+        end
+      end
+    end
+  end
+  return best_pol, best_prefix ~= '' and best_prefix or nil
+end
+
+--- Check availability & live capabilities for a runtime ID.
+---@param id string
+---@param config table?
+---@return {id:string, available:boolean, reason:string?, version:string?, held:boolean, kind:string, billing_unit:string, capabilities:Coagent.RuntimeCapabilities, transport:string?}
+function M.probe(id, config)
+  local rt = M.get(id)
+  if not rt then
+    return {
+      id = tostring(id or '?'),
+      available = false,
+      reason = 'unknown runtime: ' .. tostring(id),
+      held = false,
+      kind = 'unknown',
+      billing_unit = 'unknown',
+      capabilities = M.normalize_capabilities(nil),
+    }
+  end
+  local ok, info = rt.available(config or {})
+  local caps = rt.capabilities
+  if type(info) == 'table' and type(info.capabilities) == 'table' then
+    caps = info.capabilities
+  end
+  return {
+    id = rt.id,
+    label = rt.label or rt.id,
+    available = ok == true and not rt.held,
+    reason = type(info) == 'string' and info or (type(info) == 'table' and info.reason or nil),
+    version = type(info) == 'table' and info.version or rt.version,
+    transport = type(info) == 'table' and info.transport or rt.transport,
+    held = rt.held == true,
+    kind = rt.kind or (rt.id == 'native' and 'native' or 'external'),
+    billing_unit = rt.billing_unit or M.BILLING_UNITS[rt.id] or 'unknown',
+    capabilities = M.normalize_capabilities(caps),
+  }
+end
+
+--- Probe all registered runtimes in display order.
+---@param config table?
+---@return table[]
+function M.probe_all(config)
+  local out = {}
+  for _, rt in ipairs(M.list()) do
+    table.insert(out, M.probe(rt.id, config))
+  end
+  return out
+end
+
+--- Enforce Phase 10 security, terms, allowlist, and readonly capability rules
+--- before dispatching a task to a runtime.
+---@param id string
+---@param config table?
+---@param opts {readonly:boolean?, require_approval_events:boolean?}?
+---@return boolean ok, string? err, table? probe_info
+function M.check_policy(id, config, opts)
+  opts = opts or {}
+  local rt = M.get(id)
+  if not rt then
+    return false, 'unknown runtime: ' .. tostring(id)
+  end
+  if rt.held then
+    return false, string.format('runtime "%s" is held: %s', rt.id, tostring(rt.hold_reason or 'pending official OSS terms confirmation'))
+  end
+  local cfg = M.resolve_config(config)
+  local proj_pol, matched_prefix = M.project_policy(config, opts.workspace_root)
+  if proj_pol then
+    if proj_pol.allow_external == false and rt.id ~= 'native' then
+      return false, string.format('external runtime "%s" is disabled for project "%s" (runtime.project_policies)', rt.id, tostring(matched_prefix))
+    end
+    if type(proj_pol.allowed_runtimes) == 'table' then
+      local permitted = false
+      for _, allowed in ipairs(proj_pol.allowed_runtimes) do
+        if allowed == rt.id then
+          permitted = true
+          break
+        end
+      end
+      if not permitted then
+        return false, string.format('runtime "%s" is not permitted for project "%s" (allowed: %s)', rt.id, tostring(matched_prefix), table.concat(proj_pol.allowed_runtimes, ', '))
+      end
+    end
+  end
+  if cfg.allowed_runtimes and #cfg.allowed_runtimes > 0 and rt.id ~= 'native' then
+    local permitted = false
+    for _, allowed in ipairs(cfg.allowed_runtimes) do
+      if allowed == rt.id then
+        permitted = true
+        break
+      end
+    end
+    if not permitted then
+      return false, string.format('runtime "%s" is not in runtime.allowed_runtimes', rt.id)
+    end
+  end
+  local info = M.probe(rt.id, config)
+  if not info.available then
+    return false, string.format('runtime "%s" is unavailable: %s', rt.id, tostring(info.reason or 'not installed or not configured')), info
+  end
+  if opts.readonly and not info.capabilities.readonly_enforcement then
+    return false, string.format('runtime "%s" cannot guarantee readonly enforcement; refusing forced readonly task (use native runtime or a readonly-capable runtime)', rt.id), info
+  end
+  return true, nil, info
+end
+
+--- Build a bounded, selective, secret-redacted context packet for an external
+--- runtime — reusing existing ResearchLedger.digest, RepoIntel capabilities,
+--- TaskSpec, and Experiment summaries without ever dumping the entire Ledger or
+--- leaking credentials/account info.
+---@param ctrl Coagent.Controller
+---@param prompt string
+---@param opts {task_spec:table?, graph_node_id:string?, objective:string?, verification:table?, readonly:boolean?, max_bytes:integer?, runtime_id:string?}?
+---@return {prompt:string, context_bytes:integer, sections:string[], shared_sources:string[], redacted:boolean}
+function M.build_context_packet(ctrl, prompt, opts)
+  opts = opts or {}
+  local cfg = M.resolve_config(ctrl and ctrl.config or nil)
+  local max_bytes = math.max(1000, tonumber(opts.max_bytes) or cfg.max_context_bytes or 12000)
+  local parts = {}
+  local sections = {}
+  local shared_sources = {}
+  local used = 0
+
+  local function push(tag, title, body)
+    if type(body) ~= 'string' or vim.trim(body) == '' then
+      return
+    end
+    local safe = util.redact(vim.trim(body))
+    local block = string.format('<%s title="%s">\n%s\n</%s>', tag, title, safe, tag)
+    if used + #block > max_bytes then
+      local room = max_bytes - used - 64
+      if room < 120 then
+        return
+      end
+      block = string.format('<%s title="%s" truncated="true">\n%s\n</%s>', tag, title, util.clip(safe, room), tag)
+    end
+    table.insert(parts, block)
+    table.insert(sections, tag)
+    used = used + #block + 2
+  end
+
+  -- 1. Structured Task Spec / Graph Node metadata (if present)
+  if type(opts.task_spec) == 'table' then
+    local ok_ts, TS = pcall(require, 'coagent.agent.task_spec')
+    if ok_ts and TS.format_for_execution then
+      push('task_spec', 'Task Specification', TS.format_for_execution(opts.task_spec))
+    end
+  end
+  if opts.graph_node_id then
+    push('graph_node', 'Task Graph Node', 'Graph Node ID: ' .. tostring(opts.graph_node_id) .. (opts.objective and ('\nObjective: ' .. tostring(opts.objective)) or ''))
+  end
+  if type(opts.verification) == 'table' and #opts.verification > 0 then
+    local vlines = {}
+    for _, v in ipairs(opts.verification) do
+      table.insert(vlines, '- ' .. tostring(v.command or v.criterion or v.path or v.kind or vim.inspect(v)))
+    end
+    push('verification_requirements', 'Objective Verification Criteria', table.concat(vlines, '\n'))
+  end
+
+  -- 2. Selective Ledger & Research Ledger digest (NEVER full ledger dump!)
+  if cfg.share_ledger and ctrl and ctrl.ledger and ctrl.ledger:enabled() and ctrl.ledger:exists() then
+    local ok_ri, RepoIntel = pcall(require, 'coagent.agent.repo_intel')
+    if ok_ri and RepoIntel.digest_capabilities then
+      local cap_d = RepoIntel.digest_capabilities(ctrl.ledger)
+      if cap_d and cap_d ~= '' then
+        push('capabilities', 'Existing Capabilities (reuse before reimplementing)', cap_d)
+        table.insert(shared_sources, 'ledger:capabilities')
+      end
+    end
+    local ok_rl, RL = pcall(require, 'coagent.agent.research_ledger')
+    if ok_rl and RL.digest then
+      local rd = RL.digest(ctrl.ledger, {
+        query = prompt,
+        max_bytes = math.min(2600, math.floor(max_bytes * 0.35)),
+        exp_log = ctrl.experiments,
+      })
+      if rd and rd ~= '' then
+        push('research_ledger_digest', 'Relevant Research Ledger Digest (past findings, refuted hypotheses, caveats)', rd)
+        table.insert(shared_sources, 'ledger:research_digest')
+      end
+    end
+  end
+
+  -- 3. Compact recent active experiments table (not archived dumps)
+  if cfg.share_experiments and ctrl and ctrl.experiments and ctrl.experiments:enabled() then
+    local recent = ctrl.experiments:list()
+    if #recent > 0 then
+      local tail = #recent > 5 and vim.list_slice(recent, #recent - 4, #recent) or recent
+      local elines = {}
+      for _, e in ipairs(tail) do
+        local mparts = {}
+        for _, k in ipairs(e.metric_order or {}) do
+          table.insert(mparts, string.format('%s=%s', k, tostring(e.metrics and e.metrics[k])))
+        end
+        table.insert(elines, string.format('- EXP-#%d [%s]: `%s`%s', e.id, tostring(e.status or '?'), util.ellipsize(e.command or '', 80), #mparts > 0 and (' (' .. table.concat(mparts, ', ') .. ')') or ''))
+      end
+      push('recent_experiments', 'Recent Active Experiments', table.concat(elines, '\n'))
+      table.insert(shared_sources, 'experiments:recent_active')
+    end
+  end
+
+  -- 4. Execution constraints (readonly / lean coding / non-fabricating honesty)
+  local constraints = {
+    '- Prefer existing project capabilities and implement the smallest complete verified solution.',
+    '- Do not fabricate test results or metrics; report exact observed outcomes.',
+  }
+  if opts.readonly then
+    table.insert(constraints, 1, '- STRICT READ-ONLY TASK: Do NOT modify, create, or delete files or run mutating commands.')
+  end
+  push('orchestration_constraints', 'Coagent Orchestration Constraints', table.concat(constraints, '\n'))
+
+  local raw_prompt = tostring(prompt or '')
+  local safe_prompt = util.redact(raw_prompt)
+  local assembled = #parts > 0
+      and (table.concat(parts, '\n\n') .. '\n\n<user_task>\n' .. safe_prompt .. '\n</user_task>')
+    or safe_prompt
+
+  return {
+    prompt = assembled,
+    context_bytes = #assembled,
+    sections = sections,
+    shared_sources = shared_sources,
+    redacted = (safe_prompt ~= raw_prompt),
+  }
+end
+
+--- Normalize a runtime execution result into coagent's standard RuntimeResult shape.
+--- Unknown token/usage numbers remain `nil` with `usage.unknown = true` (NEVER 0!).
+---@param raw table?
+---@param rt_id string
+---@param meta table?
+---@return table
+function M.normalize_result(raw, rt_id, meta)
+  raw = type(raw) == 'table' and raw or {}
+  meta = type(meta) == 'table' and meta or {}
+  local u = type(raw.usage) == 'table' and raw.usage or nil
+  local norm_usage
+  if u and (tonumber(u.input_tokens) or tonumber(u.output_tokens) or tonumber(u.total_tokens)) then
+    local inp = tonumber(u.input_tokens)
+    local out = tonumber(u.output_tokens)
+    local tot = tonumber(u.total_tokens) or ((inp or 0) + (out or 0))
+    norm_usage = {
+      input_tokens = inp,
+      output_tokens = out,
+      cached_tokens = tonumber(u.cached_tokens),
+      total_tokens = tot,
+      unknown = false,
+    }
+  else
+    norm_usage = {
+      input_tokens = nil,
+      output_tokens = nil,
+      cached_tokens = nil,
+      total_tokens = nil,
+      unknown = true,
+    }
+  end
+
+  local status = tostring(raw.status or (raw.cancelled and 'cancelled') or (raw.error and 'failed') or 'completed')
+  return {
+    runtime = rt_id,
+    version = raw.version or meta.version,
+    model = raw.model or meta.model,
+    session_id = raw.session_id or meta.session_id,
+    billing_unit = raw.billing_unit or M.BILLING_UNITS[rt_id] or 'unknown',
+    status = status,
+    text = tostring(raw.text or raw.output or ''),
+    changed_files = type(raw.changed_files) == 'table' and raw.changed_files or {},
+    test_results = type(raw.test_results) == 'table' and raw.test_results or {},
+    artifacts = type(raw.artifacts) == 'table' and raw.artifacts or {},
+    error = raw.error,
+    rate_limited = raw.rate_limited == true,
+    usage = norm_usage,
+    duration_ms = tonumber(raw.duration_ms) or meta.duration_ms,
+    approvals = type(raw.approvals) == 'table' and raw.approvals or {},
+    self_reported_only = (rt_id ~= 'native'),
+  }
+end
+
+--- Snapshot workspace file hashes before/after an external runtime runs so
+--- coagent objectively observes real filesystem changes instead of trusting
+--- self-reported file lists alone.
+---@param ws Coagent.Workspace
+---@return table<string,string> snapshot
+function M.snapshot_workspace_files(ws)
+  local snap = {}
+  if not ws or not ws.root then
+    return snap
+  end
+  local ok_l, Ledger = pcall(require, 'coagent.agent.ledger')
+  local paths = ok_l and Ledger.list_files(ws.root) or {}
+  for _, rel in ipairs(paths) do
+    local info = ws:check(rel)
+    if info and info.inside and not info.protected and not info.symlink_escape and info.exists and not info.is_dir then
+      local st = vim.uv.fs_stat(info.real or info.abs)
+      if st and (st.size or 0) <= 512 * 1024 then
+        local body = util.read_file(info.real or info.abs)
+        if body ~= nil then
+          snap[rel] = util.sha256(body)
+        end
+      end
+    end
+  end
+  return snap
+end
+
+--- Diff two workspace snapshots to produce objectively observed changed/added/deleted paths.
+---@param before table<string,string>
+---@param after table<string,string>
+---@return {changed:string[], added:string[], deleted:string[], all:string[]}
+function M.diff_workspace_snapshots(before, after)
+  local changed, added, deleted, all = {}, {}, {}, {}
+  for p, h in pairs(after or {}) do
+    if before[p] == nil then
+      table.insert(added, p)
+      table.insert(all, p)
+    elseif before[p] ~= h then
+      table.insert(changed, p)
+      table.insert(all, p)
+    end
+  end
+  for p in pairs(before or {}) do
+    if after[p] == nil then
+      table.insert(deleted, p)
+      table.insert(all, p)
+    end
+  end
+  table.sort(changed)
+  table.sort(added)
+  table.sort(deleted)
+  table.sort(all)
+  return { changed = changed, added = added, deleted = deleted, all = all }
+end
+
+--- Build a lightweight backend-compatible adapter backed by an external Runtime
+--- for headless orchestration LLM calls (Prompt Director, Task Director,
+--- Graph Decision / Replan, Supervisor, Critic/Advisor, Review Gate), so
+--- coagent's entire orchestration stack works with ZERO GitHub Copilot calls!
+---
+--- Isolation & Read-Only Guarantee (strictly distinguished from prompt instructions):
+---   - `'runtime_sandbox'`          (`strictly_enforced = true`):
+---       Runtime enforces read-only technically (`capabilities.readonly_enforcement == true`).
+---   - `'best_effort_isolated_cwd'` (`strictly_enforced = false`):
+---       Runtime lacks OS/sandbox readonly enforcement; runs in a fresh empty temp
+---       `cwd` AND verifies original `workspace_root` pre/post file snapshots to
+---       detect any absolute-path or `../` escape mutation!
+---   - `'refused'`:
+---       When `strict_readonly == true` (or `runtime.strict_readonly_orchestration == true`)
+---       and runtime lacks `readonly_enforcement`, execution is safely refused.
+---   - Original `workspace_root` is ALWAYS preserved for `project_policies` checks
+---     even when `cwd` is switched to an isolated temp directory.
+---@param rt_id string
+---@param config table?
+---@param workspace_root string?
+---@param opts {strict_readonly:boolean?}?
+---@return table backend_like
+function M.ask_backend(rt_id, config, workspace_root, opts)
+  opts = opts or {}
+  local active_handle = nil
+  local orig_ws_root = workspace_root
+  return {
+    is_runtime_bridge = true,
+    runtime_id = rt_id,
+    original_workspace_root = orig_ws_root,
+    models = function()
+      return {}
+    end,
+    cancel = function()
+      if active_handle and type(active_handle.cancel) == 'function' then
+        pcall(active_handle.cancel)
+        active_handle = nil
+      end
+    end,
+    ask = function(_, req)
+      req = req or {}
+      local rt = M.get(rt_id)
+      if not rt then
+        return nil, 'unknown orchestration runtime: ' .. tostring(rt_id)
+      end
+      local cfg = M.resolve_config(config)
+      local strict_ro = opts.strict_readonly == true or req.strict_readonly == true or cfg.strict_readonly_orchestration == true
+      -- Always enforce project_policies against the ORIGINAL workspace_root, NEVER the temp scratch cwd!
+      local ok_pol, perr, info = M.check_policy(rt_id, config, {
+        workspace_root = orig_ws_root,
+        readonly = strict_ro,
+      })
+      if not ok_pol then
+        return nil, perr or 'orchestration runtime blocked by policy'
+      end
+      local async = require('coagent.core.async')
+      local parts = {}
+      if type(req.system_prompt) == 'string' and vim.trim(req.system_prompt) ~= '' then
+        table.insert(parts, '<system_instructions>\n' .. util.redact(vim.trim(req.system_prompt)) .. '\n</system_instructions>')
+      end
+      table.insert(
+        parts,
+        '<orchestration_mode>\nHEADLESS READ-ONLY ANALYSIS REQUEST: Do NOT modify files, do NOT run mutating commands, and respond ONLY with the requested output format.\n</orchestration_mode>'
+      )
+      for _, m in ipairs(req.messages or {}) do
+        if type(m) == 'table' and type(m.content) == 'string' and vim.trim(m.content) ~= '' then
+          table.insert(parts, string.format('[%s]\n%s', tostring(m.role or 'user'), util.redact(m.content)))
+        end
+      end
+      local prompt = table.concat(parts, '\n\n')
+      local has_ro_sandbox = info and info.capabilities and info.capabilities.readonly_enforcement == true
+      if strict_ro and not has_ro_sandbox then
+        return nil, string.format('strict readonly requested but runtime "%s" cannot technically enforce read-only (refused)', rt_id)
+      end
+
+      -- Distinguish technical sandbox enforcement from best-effort isolated cwd!
+      local exec_cwd = orig_ws_root or vim.fn.getcwd()
+      local scratch_dir = nil
+      local readonly_guarantee = 'runtime_sandbox'
+      local strictly_enforced = true
+      local orig_ws_obj = nil
+      local before_ws_snap = nil
+      if not has_ro_sandbox then
+        scratch_dir = vim.fn.tempname() .. '-ro-judge'
+        vim.fn.mkdir(scratch_dir, 'p')
+        exec_cwd = scratch_dir
+        readonly_guarantee = 'best_effort_isolated_cwd'
+        strictly_enforced = false
+        -- Snapshot original live workspace to detect any escape via absolute path or `../`
+        if type(orig_ws_root) == 'string' and orig_ws_root ~= '' and vim.fn.isdirectory(orig_ws_root) == 1 then
+          orig_ws_obj = require('coagent.tools.workspace').new(orig_ws_root)
+          before_ws_snap = M.snapshot_workspace_files(orig_ws_obj)
+        end
+      end
+      local function cleanup_scratch()
+        if scratch_dir then
+          pcall(vim.fn.delete, scratch_dir, 'rf')
+          scratch_dir = nil
+        end
+      end
+      local fut = async.future()
+      local ok_s, handle, serr = pcall(rt.start, {
+        prompt = prompt,
+        cwd = exec_cwd,
+        readonly = has_ro_sandbox,
+        plan = true,
+        headless_orchestration = true,
+        readonly_guarantee = readonly_guarantee,
+        strictly_enforced = strictly_enforced,
+        original_workspace_root = orig_ws_root,
+        role = req.role,
+        model = req.model,
+        effort = req.effort,
+        timeout_ms = tonumber(req.timeout_ms) or 60000,
+      }, {
+        config = config,
+        cwd = exec_cwd,
+        workspace_root = exec_cwd,
+        original_workspace_root = orig_ws_root,
+      }, {
+        on_delta = function(chunk)
+          if type(req.on_delta) == 'function' then
+            pcall(req.on_delta, chunk)
+          end
+        end,
+        on_approval = function(_, respond)
+          -- Headless orchestration requests NEVER execute mutating commands/writes
+          respond(false, 'headless orchestration request is strictly read-only')
+        end,
+        on_done = function(raw_res)
+          cleanup_scratch()
+          fut.resolve(M.normalize_result(raw_res, rt_id))
+        end,
+      })
+      if not ok_s or not handle then
+        cleanup_scratch()
+        return nil, 'orchestration runtime start failed: ' .. tostring(serr or handle)
+      end
+      active_handle = handle
+      local res = fut.wait()
+      async.main()
+      active_handle = nil
+      cleanup_scratch()
+
+      -- Post-call integrity check: detect absolute-path or `../` escape into live workspace!
+      if before_ws_snap and orig_ws_obj then
+        local after_ws_snap = M.snapshot_workspace_files(orig_ws_obj)
+        local ws_diff = M.diff_workspace_snapshots(before_ws_snap, after_ws_snap)
+        if #(ws_diff.all or {}) > 0 then
+          return nil,
+            string.format(
+              'readonly_violation: judgment agent on "%s" (%s) modified live workspace files outside isolated cwd: %s',
+              rt_id,
+              readonly_guarantee,
+              table.concat(ws_diff.all, ', ')
+            )
+        end
+      end
+
+      if not res then
+        return nil, 'orchestration runtime returned empty result'
+      end
+      if res.status == 'cancelled' then
+        return {
+          cancelled = true,
+          content = res.text or '',
+          readonly_guarantee = readonly_guarantee,
+          strictly_enforced = strictly_enforced,
+        }, 'cancelled'
+      end
+      if res.status == 'timeout' then
+        return {
+          timeout = true,
+          content = res.text or '',
+          readonly_guarantee = readonly_guarantee,
+          strictly_enforced = strictly_enforced,
+        }, tostring(res.error or 'orchestration runtime timed out')
+      end
+      if res.status ~= 'completed' then
+        return nil, tostring(res.error or ('runtime returned status: ' .. tostring(res.status)))
+      end
+      local usage = nil
+      if res.usage and res.usage.unknown ~= true then
+        usage = {
+          input_tokens = res.usage.input_tokens,
+          output_tokens = res.usage.output_tokens,
+          cached_tokens = res.usage.cached_tokens,
+          total_tokens = res.usage.total_tokens,
+        }
+      end
+      return {
+        content = res.text or '',
+        model = res.model or req.model or rt_id,
+        usage = usage,
+        runtime_id = rt_id,
+        readonly_guarantee = readonly_guarantee,
+        strictly_enforced = strictly_enforced,
+      }, nil
+    end,
+  }
+end
+
+return M

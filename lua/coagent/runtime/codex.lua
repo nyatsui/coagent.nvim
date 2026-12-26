@@ -1,0 +1,520 @@
+--- Official OpenAI Codex App Server Runtime Adapter (`codex app-server`).
+---
+--- Connects to the official local `codex app-server` subprocess over stdio using
+--- line-delimited JSON-RPC 2.0:
+---   - Handshake    : `initialize` -> `initialized`
+---   - Session      : `thread/start` / `thread/resume`
+---   - Execution    : `turn/start` / `turn/interrupt`
+---   - Streaming    : `item/agentMessage/delta`, `item/started`,
+---                    `item/commandExecution/outputDelta`, `item/completed`,
+---                    `thread/tokenUsage/updated`, `turn/completed`
+---   - Approvals    : server-initiated `item/commandExecution/requestApproval`
+---                    and `item/fileChange/requestApproval` forwarded to coagent's
+---                    approval UI (NEVER auto-approved!).
+---
+--- Terms & Auth compliance (Phase 10):
+---   - Assumes user has authenticated via official Codex CLI.
+---   - NEVER reads Codex OAuth tokens or calls unofficial APIs.
+---   - Respects official sandbox policy (`read-only` / `workspace-write`).
+---   - Uses safe `argv` arrays (never shell string interpolation).
+local util = require('coagent.core.util')
+
+local M = {
+  id = 'codex',
+  label = 'Codex (Official App Server)',
+  kind = 'external',
+  billing_unit = 'openai_subscription',
+  transport = 'codex-app-server-stdio',
+  held = false,
+  capabilities = {
+    streaming = true,
+    session_resume = true,
+    cancellation = true,
+    approval_events = true,
+    structured_results = true,
+    usage_reporting = true,
+    readonly_enforcement = true, -- official `sandbox = "read-only"`
+  },
+}
+
+local probe_cache = {}
+
+local function codex_cfg(config)
+  local rt = type(config) == 'table' and type(config.runtime) == 'table' and config.runtime or {}
+  return type(rt.codex) == 'table' and rt.codex or {}
+end
+
+local function detect_rate_limit(msg)
+  local low = tostring(msg or ''):lower()
+  return low:find('rate limit', 1, true) ~= nil
+    or low:find('usage limit', 1, true) ~= nil
+    or low:find('quota', 1, true) ~= nil
+    or low:find('too many requests', 1, true) ~= nil
+    or low:find('429', 1, true) ~= nil
+end
+
+---@param config table?
+---@return boolean ok, table info
+function M.available(config)
+  local cfg = codex_cfg(config)
+  if cfg.enabled == false then
+    return false, { reason = 'disabled in config (runtime.codex.enabled = false)', capabilities = M.capabilities }
+  end
+  if type(cfg.transport_factory) == 'function' then
+    return true, { version = cfg.mock_version or 'codex-fixture', transport = 'injected', capabilities = M.capabilities }
+  end
+  local bin = type(cfg.cmd) == 'string' and cfg.cmd ~= '' and cfg.cmd or 'codex'
+  if probe_cache[bin] ~= nil then
+    return probe_cache[bin].ok, probe_cache[bin].info
+  end
+  if vim.fn.executable(bin) ~= 1 then
+    local info = { reason = string.format('`%s` CLI not found in PATH (install official OpenAI Codex CLI and sign in)', bin), capabilities = M.capabilities }
+    probe_cache[bin] = { ok = false, info = info }
+    return false, info
+  end
+  local ok_v, res = pcall(function()
+    return vim.system({ bin, '--version' }, { text = true }):wait(3000)
+  end)
+  local ver = (ok_v and res and res.code == 0) and vim.trim(res.stdout or '') or 'unknown'
+  local info = {
+    version = ver ~= '' and ver or 'unknown',
+    transport = M.transport,
+    capabilities = M.capabilities,
+  }
+  probe_cache[bin] = { ok = true, info = info }
+  return true, info
+end
+
+function M._clear_probe_cache()
+  probe_cache = {}
+end
+
+--- Spawn a real `codex app-server` libuv stdio pipe transport using safe `argv`.
+---@param cfg table
+---@param cwd string
+---@return table? transport, string? err
+local function spawn_stdio_transport(cfg, cwd)
+  local uv = vim.uv or vim.loop
+  local bin = type(cfg.cmd) == 'string' and cfg.cmd ~= '' and cfg.cmd or 'codex'
+  local args = type(cfg.args) == 'table' and vim.deepcopy(cfg.args) or { 'app-server' }
+  local stdin = uv.new_pipe(false)
+  local stdout = uv.new_pipe(false)
+  local stderr = uv.new_pipe(false)
+  local on_line_cb, on_exit_cb, on_err_cb
+  local buf = ''
+  local closed = false
+
+  local proc, pid = uv.spawn(bin, {
+    args = args,
+    cwd = cwd,
+    stdio = { stdin, stdout, stderr },
+  }, function(code, signal)
+    closed = true
+    if not stdin:is_closing() then stdin:close() end
+    if not stdout:is_closing() then stdout:close() end
+    if not stderr:is_closing() then stderr:close() end
+    vim.schedule(function()
+      if on_exit_cb then on_exit_cb(code, signal) end
+    end)
+  end)
+
+  if not proc then
+    if not stdin:is_closing() then stdin:close() end
+    if not stdout:is_closing() then stdout:close() end
+    if not stderr:is_closing() then stderr:close() end
+    return nil, 'failed to spawn `' .. bin .. ' ' .. table.concat(args, ' ') .. '`: ' .. tostring(pid)
+  end
+
+  stdout:read_start(function(err, chunk)
+    if err or not chunk then return end
+    buf = buf .. chunk
+    while true do
+      local nl = buf:find('\n', 1, true)
+      if not nl then break end
+      local line = buf:sub(1, nl - 1):gsub('\r$', '')
+      buf = buf:sub(nl + 1)
+      if line ~= '' and on_line_cb then
+        vim.schedule(function()
+          on_line_cb(line)
+        end)
+      end
+    end
+  end)
+
+  stderr:read_start(function(_, chunk)
+    if chunk and chunk ~= '' and on_err_cb then
+      vim.schedule(function()
+        on_err_cb(chunk)
+      end)
+    end
+  end)
+
+  return {
+    send = function(msg_tbl)
+      if closed or stdin:is_closing() then return false end
+      local ok_e, line = pcall(vim.json.encode, msg_tbl)
+      if not ok_e then return false end
+      stdin:write(line .. '\n')
+      return true
+    end,
+    on_line = function(fn) on_line_cb = fn end,
+    on_stderr = function(fn) on_err_cb = fn end,
+    on_exit = function(fn) on_exit_cb = fn end,
+    kill = function()
+      if not closed and proc and not proc:is_closing() then
+        pcall(proc.kill, proc, 'sigterm')
+      end
+    end,
+  }
+end
+
+--- Core JSON-RPC 2.0 Codex App Server session driver (testable with injected transport).
+---@param task table { prompt, model?, readonly?, timeout_ms?, resume_session_id?, cwd? }
+---@param context table { config?, cwd?, workspace_root? }
+---@param callbacks table { on_delta?, on_item?, on_approval?, on_usage?, on_done? }
+---@return table handle
+function M.start(task, context, callbacks)
+  task = task or {}
+  context = context or {}
+  callbacks = callbacks or {}
+  local cfg = codex_cfg(context.config)
+  local cwd = task.cwd or context.cwd or context.workspace_root or vim.fn.getcwd()
+  local timeout_ms = tonumber(task.timeout_ms) or tonumber(cfg.timeout_ms) or 300000
+  local t0 = util.now()
+
+  local transport, terr
+  if type(cfg.transport_factory) == 'function' then
+    transport, terr = cfg.transport_factory(task, context)
+  else
+    transport, terr = spawn_stdio_transport(cfg, cwd)
+  end
+  if not transport then
+    local res = require('coagent.runtime').normalize_result({
+      status = 'failed',
+      error = terr or 'could not connect to Codex App Server',
+      duration_ms = util.now() - t0,
+    }, M.id)
+    if callbacks.on_done then
+      vim.schedule(function() callbacks.on_done(res) end)
+    end
+    return { id = M.id, ok = false, err = terr, cancel = function() end }
+  end
+
+  local next_id = 0
+  local pending = {}
+  local thread_id = task.resume_session_id
+  local turn_id = nil
+  local done = false
+  local cancelled = false
+  local text_chunks = {}
+  local changed_files, changed_seen = {}, {}
+  local approvals_log = {}
+  local approval_timers = {}
+  local responded_approvals = {}
+  local usage_data = nil
+  local server_version = nil
+  local model_used = task.model or cfg.model
+  local stderr_buf = {}
+
+  local timer = nil
+
+  local function send_req(method, params, on_resp)
+    next_id = next_id + 1
+    local id = next_id
+    pending[id] = on_resp
+    transport.send({ id = id, method = method, params = params or vim.empty_dict() })
+    return id
+  end
+
+  local function send_notif(method, params)
+    transport.send({ method = method, params = params or vim.empty_dict() })
+  end
+
+  local function send_resp(id, result)
+    transport.send({ id = id, result = result })
+  end
+
+  local function finish(status, err_msg)
+    if done then return end
+    done = true
+    if timer and not timer:is_closing() then
+      timer:stop()
+      timer:close()
+    end
+    for _, at in pairs(approval_timers) do
+      if at and not at:is_closing() then
+        at:stop()
+        at:close()
+      end
+    end
+    approval_timers = {}
+    pcall(transport.kill)
+    local full_text = table.concat(text_chunks, '')
+    local combined_err = err_msg
+    if not combined_err and status == 'failed' and #stderr_buf > 0 then
+      combined_err = util.clip(util.redact(table.concat(stderr_buf, '')), 500)
+    end
+    local result = require('coagent.runtime').normalize_result({
+      version = server_version,
+      model = model_used,
+      session_id = thread_id,
+      status = status,
+      text = full_text,
+      changed_files = changed_files,
+      approvals = approvals_log,
+      usage = usage_data,
+      error = combined_err,
+      rate_limited = detect_rate_limit(combined_err),
+      cancelled = cancelled,
+      duration_ms = util.now() - t0,
+    }, M.id)
+    if callbacks.on_done then
+      callbacks.on_done(result)
+    end
+  end
+
+  if timeout_ms > 0 then
+    timer = vim.defer_fn(function()
+      if done then return end
+      if thread_id and turn_id then
+        pcall(send_req, 'turn/interrupt', { threadId = thread_id, turnId = turn_id }, function() end)
+      end
+      finish('timeout', string.format('Codex App Server timed out after %d ms', timeout_ms))
+    end, timeout_ms)
+  end
+
+  local function start_turn()
+    send_req('turn/start', {
+      threadId = thread_id,
+      input = { { type = 'text', text = tostring(task.prompt or '') } },
+    }, function(res, err)
+      if err then
+        return finish('failed', 'turn/start failed: ' .. tostring(err.message or vim.inspect(err)))
+      end
+      if type(res) == 'table' and type(res.turn) == 'table' then
+        turn_id = res.turn.id
+      end
+    end)
+  end
+
+  local function open_thread()
+    local sandbox_mode = task.readonly and 'read-only' or (cfg.sandbox or 'workspace-write')
+    if thread_id and thread_id ~= '' then
+      send_req('thread/resume', {
+        threadId = thread_id,
+        cwd = cwd,
+        sandbox = sandbox_mode,
+      }, function(res, err)
+        if err then
+          -- Fallback: start a fresh thread if old thread ID expired
+          thread_id = nil
+          open_thread()
+          return
+        end
+        if type(res) == 'table' and type(res.thread) == 'table' and res.thread.id then
+          thread_id = res.thread.id
+        end
+        start_turn()
+      end)
+      return
+    end
+    local params = {
+      cwd = cwd,
+      sandbox = sandbox_mode,
+      approvalPolicy = cfg.approval_policy or 'on-request',
+    }
+    if model_used and model_used ~= '' then
+      params.model = model_used
+    end
+    send_req('thread/start', params, function(res, err)
+      if err then
+        return finish('failed', 'thread/start failed: ' .. tostring(err.message or vim.inspect(err)))
+      end
+      if type(res) == 'table' and type(res.thread) == 'table' then
+        thread_id = res.thread.id
+        model_used = res.thread.model or model_used
+      end
+      start_turn()
+    end)
+  end
+
+  transport.on_stderr(function(chunk)
+    table.insert(stderr_buf, chunk)
+  end)
+
+  transport.on_exit(function(code)
+    if not done then
+      finish(cancelled and 'cancelled' or 'failed', cancelled and 'cancelled' or ('Codex App Server exited unexpectedly with code ' .. tostring(code)))
+    end
+  end)
+
+  transport.on_line(function(line)
+    if done then return end
+    local ok_d, msg = pcall(vim.json.decode, line)
+    if not ok_d or type(msg) ~= 'table' then return end
+
+    -- 1. Response to client-initiated request
+    if msg.id ~= nil and msg.method == nil then
+      local cb = pending[msg.id]
+      pending[msg.id] = nil
+      if cb then
+        cb(msg.result, msg.error)
+      end
+      return
+    end
+
+    -- 2. Server-initiated reverse request (Approvals — NEVER auto-approved!)
+    if msg.id ~= nil and type(msg.method) == 'string' then
+      local method = msg.method
+      local params = type(msg.params) == 'table' and msg.params or {}
+      if method == 'item/commandExecution/requestApproval' or method == 'item/fileChange/requestApproval' then
+        local req_info = {
+          id = tostring(msg.id),
+          runtime = M.id,
+          kind = method == 'item/fileChange/requestApproval' and 'write' or 'exec',
+          method = method,
+          command = params.command,
+          path = params.path or params.filePath,
+          diff = params.diff,
+          reason = params.reason,
+          raw = params,
+        }
+        table.insert(approvals_log, { id = req_info.id, method = method, command = params.command, path = req_info.path })
+        local function reply_once(approved, reason)
+          if done or responded_approvals[req_info.id] then
+            return
+          end
+          responded_approvals[req_info.id] = true
+          local at = approval_timers[req_info.id]
+          approval_timers[req_info.id] = nil
+          if at and not at:is_closing() then
+            at:stop()
+            at:close()
+          end
+          -- Official Codex App Server response: `accept` or `decline`
+          send_resp(msg.id, { decision = approved and 'accept' or 'decline', reason = reason })
+        end
+        if type(callbacks.on_approval) == 'function' then
+          local ap_ms = tonumber(cfg.approval_timeout_ms)
+            or tonumber(context.config and context.config.runtime and context.config.runtime.approval_timeout_ms)
+            or 120000
+          if ap_ms > 0 then
+            approval_timers[req_info.id] = vim.defer_fn(function()
+              reply_once(false, 'approval timed out (auto-declined safely)')
+            end, ap_ms)
+          end
+          callbacks.on_approval(req_info, reply_once)
+        else
+          -- Safe default: NEVER auto-approve when no approval handler is attached!
+          reply_once(false, 'no approval UI attached')
+        end
+      else
+        send_resp(msg.id, { error = 'unsupported client method: ' .. method })
+      end
+      return
+    end
+
+    -- 3. Server notifications (streaming deltas, items, usage, completion)
+    local method = msg.method
+    local params = type(msg.params) == 'table' and msg.params or {}
+    if method == 'item/agentMessage/delta' then
+      local delta = tostring(params.delta or params.text or '')
+      if delta ~= '' then
+        table.insert(text_chunks, delta)
+        if callbacks.on_delta then callbacks.on_delta(delta) end
+      end
+    elseif method == 'item/started' or method == 'item/completed' then
+      local it = type(params.item) == 'table' and params.item or params
+      if it.type == 'agentMessage' and method == 'item/completed' and type(it.text) == 'string' and #text_chunks == 0 then
+        table.insert(text_chunks, it.text)
+        if callbacks.on_delta then callbacks.on_delta(it.text) end
+      end
+      if it.type == 'fileChange' and type(it.changes) == 'table' then
+        for _, ch in ipairs(it.changes) do
+          local p = ch.path or ch.filePath
+          if type(p) == 'string' and p ~= '' and not changed_seen[p] then
+            changed_seen[p] = true
+            table.insert(changed_files, p)
+          end
+        end
+      end
+      if callbacks.on_item then
+        callbacks.on_item(method, it)
+      end
+    elseif method == 'item/commandExecution/outputDelta' then
+      if callbacks.on_item then
+        callbacks.on_item(method, params)
+      end
+    elseif method == 'thread/tokenUsage/updated' then
+      local tok = type(params.tokenUsage) == 'table' and params.tokenUsage or (type(params.usage) == 'table' and params.usage or params)
+      local last = type(tok.last) == 'table' and tok.last or tok
+      usage_data = {
+        input_tokens = tonumber(last.inputTokens or last.input_tokens),
+        output_tokens = tonumber(last.outputTokens or last.output_tokens),
+        cached_tokens = tonumber(last.cachedInputTokens or last.cached_tokens),
+        total_tokens = tonumber(last.totalTokens or last.total_tokens),
+      }
+      if callbacks.on_usage then callbacks.on_usage(usage_data) end
+    elseif method == 'turn/started' then
+      if type(params.turn) == 'table' and params.turn.id then
+        turn_id = params.turn.id
+      end
+    elseif method == 'turn/completed' then
+      local turn = type(params.turn) == 'table' and params.turn or {}
+      local st = tostring(turn.status or 'completed')
+      local err_msg = type(turn.error) == 'table' and (turn.error.message or vim.inspect(turn.error)) or (type(turn.error) == 'string' and turn.error or nil)
+      if st == 'interrupted' then
+        cancelled = true
+        finish('cancelled', err_msg)
+      elseif st == 'failed' or err_msg then
+        finish('failed', err_msg or 'Codex turn failed')
+      else
+        finish('completed', nil)
+      end
+    elseif method == 'error' then
+      local em = type(params.error) == 'table' and params.error.message or tostring(params.message or vim.inspect(params))
+      finish('failed', em)
+    end
+  end)
+
+  -- Begin official Codex App Server handshake
+  send_req('initialize', {
+    clientInfo = { name = 'coagent.nvim', version = '1.0.0' },
+  }, function(res, err)
+    if err then
+      return finish('failed', 'Codex initialize failed: ' .. tostring(err.message or vim.inspect(err)))
+    end
+    if type(res) == 'table' then
+      server_version = (type(res.serverInfo) == 'table' and res.serverInfo.version) or res.userAgent or res.version or server_version
+    end
+    send_notif('initialized', {})
+    open_thread()
+  end)
+
+  return {
+    id = M.id,
+    ok = true,
+    cancel = function()
+      if done then return end
+      cancelled = true
+      if thread_id and turn_id then
+        pcall(send_req, 'turn/interrupt', { threadId = thread_id, turnId = turn_id }, function() end)
+      end
+      vim.defer_fn(function()
+        if not done then
+          finish('cancelled', 'cancelled by user')
+        end
+      end, 50)
+    end,
+  }
+end
+
+function M.cancel(handle)
+  if handle and type(handle.cancel) == 'function' then
+    handle.cancel()
+  end
+end
+
+M.resume = M.start
+
+return M

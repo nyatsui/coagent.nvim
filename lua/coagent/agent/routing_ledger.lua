@@ -629,6 +629,10 @@ local function sanitize_record(rec)
   if out.model_id and not out.model_family then
     out.model_family = M.model_family(out.model_id)
   end
+  out.runtime_id = type(out.runtime_id) == 'string' and out.runtime_id ~= '' and out.runtime_id or 'native'
+  if out.billing_unit == nil then
+    out.billing_unit = out.runtime_id == 'native' and 'copilot_credits' or 'external_unknown'
+  end
   return out
 end
 
@@ -1379,6 +1383,85 @@ function Ledger:rollback_policy()
   return restored
 end
 
+--- Per-runtime empirical statistics grouped by `runtime_id` (or `runtime_id|model_id|task_class`
+--- when `opts.granular == true`). Strictly preserves `billing_unit` separation — NEVER sums
+--- incompatible billing units (e.g. `copilot_credits` vs `openai_subscription` vs `google_antigravity`).
+---@param filter {task_class:string?, runtime_id:string?, granular:boolean?}?
+---@return table<string, table>
+function Ledger:runtime_stats(filter)
+  filter = filter or {}
+  local recs = self:list({ task_class = filter.task_class })
+  local stats = {}
+  for _, r in ipairs(recs) do
+    local rid = r.runtime_id or 'native'
+    if not filter.runtime_id or filter.runtime_id == rid then
+      local key = filter.granular and string.format('%s|%s|%s', rid, tostring(r.model_id or '-'), tostring(r.task_class or 'general')) or rid
+      local s = stats[key]
+      if not s then
+        s = {
+          key = key,
+          runtime_id = rid,
+          model_id = filter.granular and r.model_id or nil,
+          task_class = filter.granular and r.task_class or nil,
+          billing_unit = r.billing_unit or (rid == 'native' and 'copilot_credits' or 'external_unknown'),
+          billing_units_seen = {},
+          n_total = 0,
+          n_empirical = 0,
+          n_completed = 0,
+          q_sum = 0,
+          q_n = 0,
+          dur_sum = 0,
+          dur_n = 0,
+          tokens_sum = 0,
+          tokens_n = 0,
+          credits_sum = 0,
+          credits_n = 0,
+        }
+        stats[key] = s
+      end
+      s.billing_units_seen[r.billing_unit or s.billing_unit] = true
+      s.n_total = s.n_total + 1
+      local is_emp = (r.kind == 'actual' or r.kind == 'branch') and r.empirical ~= false and r.non_model_failure ~= true
+      if is_emp then
+        s.n_empirical = s.n_empirical + 1
+        if r.outcome == 'completed' then
+          s.n_completed = s.n_completed + 1
+        end
+        if tonumber(r.quality) then
+          s.q_sum = s.q_sum + tonumber(r.quality)
+          s.q_n = s.q_n + 1
+        end
+        local c = r.cost or {}
+        if tonumber(c.duration_ms) then
+          s.dur_sum = s.dur_sum + tonumber(c.duration_ms)
+          s.dur_n = s.dur_n + 1
+        end
+        if tonumber(c.tokens_billed_eq) and tonumber(c.tokens_billed_eq) > 0 then
+          s.tokens_sum = s.tokens_sum + tonumber(c.tokens_billed_eq)
+          s.tokens_n = s.tokens_n + 1
+        end
+        -- Only aggregate credits within the native copilot_credits unit when complete
+        if (r.billing_unit or s.billing_unit) == 'copilot_credits' and tonumber(c.credits) and not c.cost_incomplete then
+          s.credits_sum = s.credits_sum + tonumber(c.credits)
+          s.credits_n = s.credits_n + 1
+        end
+      end
+    end
+  end
+  for _, s in pairs(stats) do
+    s.avg_quality = s.q_n > 0 and (s.q_sum / s.q_n) or nil
+    s.completion_rate = s.n_empirical > 0 and (s.n_completed / s.n_empirical) or nil
+    s.avg_duration_ms = s.dur_n > 0 and (s.dur_sum / s.dur_n) or nil
+    s.avg_tokens = s.tokens_n > 0 and (s.tokens_sum / s.tokens_n) or nil
+    s.avg_credits = s.credits_n > 0 and (s.credits_sum / s.credits_n) or nil
+    local units = vim.tbl_keys(s.billing_units_seen)
+    table.sort(units)
+    s.billing_units = units
+    s.q_sum, s.q_n, s.dur_sum, s.dur_n, s.tokens_sum, s.tokens_n, s.credits_sum, s.credits_n, s.billing_units_seen = nil, nil, nil, nil, nil, nil, nil, nil, nil
+  end
+  return stats
+end
+
 --- Reset policy to clean defaults (keeps one snapshot in history so reset itself can be rolled back).
 ---@return table? reset_p, string? err
 function Ledger:reset_policy()
@@ -1451,6 +1534,36 @@ function Ledger:format_models_report(opts)
           s.avg_consultations and string.format('%.1f', s.avg_consultations) or 'n/a'
         )
       )
+    end
+  end
+  local rstats = self:runtime_stats({ task_class = opts and opts.task_class or nil })
+  local rkeys = vim.tbl_keys(rstats)
+  table.sort(rkeys)
+  local has_external_rt = false
+  for _, rk in ipairs(rkeys) do
+    if rk ~= 'native' then
+      has_external_rt = true
+      break
+    end
+  end
+  if has_external_rt then
+    table.insert(lines, '')
+    table.insert(lines, '### Runtime Performance (Billing Units Strictly Separated)')
+    table.insert(lines, '')
+    table.insert(lines, '| Runtime | Billing Unit | Runs | Avg Q | Done% | Avg Duration | Avg Credits (native only) |')
+    table.insert(lines, '|---|---|---:|---:|---:|---:|---:|')
+    for _, rk in ipairs(rkeys) do
+      local rs = rstats[rk]
+      table.insert(lines, string.format(
+        '| %s | %s | %d | %s | %s | %s | %s |',
+        rs.runtime_id,
+        rs.billing_unit,
+        rs.n_empirical,
+        rs.avg_quality and string.format('%.2f', rs.avg_quality) or 'n/a',
+        rs.completion_rate and string.format('%d%%', math.floor(rs.completion_rate * 100 + 0.5)) or 'n/a',
+        rs.avg_duration_ms and string.format('%.1fs', rs.avg_duration_ms / 1000) or 'n/a',
+        rs.avg_credits and string.format('%.2f', rs.avg_credits) or 'n/a (non-credit unit)'
+      ))
     end
   end
   return table.concat(lines, '\n')

@@ -1,0 +1,646 @@
+--- Official Google Antigravity Runtime Adapter (`agy acp` / `agy --print --output-format stream-json`).
+---
+--- Automatically probes the locally installed official `agy` CLI:
+---   1. ACP transport (`agy acp`, JSON-RPC 2.0: `initialize`, `session/new`,
+---      `session/prompt`, `session/update`, `session/request_permission`, `session/cancel`)
+---      when supported by the installed CLI version.
+---   2. Official CLI `stream-json` transport (`agy --print --output-format stream-json
+---      --sandbox [--conversation <id>] [--model <m>] [--effort <e>] [--mode plan]`)
+---      on CLI versions (e.g. `agy 1.1.27`) that expose print-mode NDJSON streaming.
+---
+--- Terms & Auth compliance (Phase 10):
+---   - Uses official Antigravity CLI/ACP harness & user's own authentication only.
+---   - NEVER extracts OAuth tokens, NEVER calls unofficial APIs, NEVER bypasses
+---     the official harness, NEVER passes `--dangerously-skip-permissions` by default.
+---   - Safe `argv` spawning only (no shell interpolation).
+local util = require('coagent.core.util')
+
+local M = {
+  id = 'antigravity',
+  label = 'Antigravity (Official CLI / ACP)',
+  kind = 'external',
+  billing_unit = 'google_antigravity',
+  held = false,
+  capabilities = {
+    streaming = true,
+    session_resume = true,
+    cancellation = true,
+    approval_events = false, -- dynamically upgraded to true when `agy acp` is detected
+    structured_results = true,
+    usage_reporting = false, -- upgraded only when stream actually reports token counts
+    readonly_enforcement = false, -- conservative: external CLI cannot hard-guarantee readonly
+  },
+}
+
+local probe_cache = {}
+
+local function agy_cfg(config)
+  local rt = type(config) == 'table' and type(config.runtime) == 'table' and config.runtime or {}
+  return type(rt.antigravity) == 'table' and rt.antigravity or {}
+end
+
+local function detect_rate_limit(msg)
+  local low = tostring(msg or ''):lower()
+  return low:find('rate limit', 1, true) ~= nil
+    or low:find('quota', 1, true) ~= nil
+    or low:find('resource_exhausted', 1, true) ~= nil
+    or low:find('429', 1, true) ~= nil
+end
+
+---@param config table?
+---@return boolean ok, table info
+function M.available(config)
+  local cfg = agy_cfg(config)
+  if cfg.enabled == false then
+    return false, { reason = 'disabled in config (runtime.antigravity.enabled = false)', capabilities = M.capabilities }
+  end
+  if type(cfg.transport_factory) == 'function' then
+    local mode = cfg.transport or 'acp'
+    local caps = vim.tbl_extend('force', M.capabilities, {
+      approval_events = (mode == 'acp'),
+      usage_reporting = (mode == 'acp'),
+    })
+    return true, { version = cfg.mock_version or 'agy-fixture', transport = mode, capabilities = caps }
+  end
+  local bin = type(cfg.cmd) == 'string' and cfg.cmd ~= '' and cfg.cmd or 'agy'
+  if probe_cache[bin] ~= nil then
+    return probe_cache[bin].ok, probe_cache[bin].info
+  end
+  if vim.fn.executable(bin) ~= 1 then
+    local info = {
+      reason = string.format('`%s` CLI not found in PATH (install official Google Antigravity CLI)', bin),
+      capabilities = M.capabilities,
+    }
+    probe_cache[bin] = { ok = false, info = info }
+    return false, info
+  end
+  local ok_v, vres = pcall(function()
+    return vim.system({ bin, '--version' }, { text = true }):wait(3000)
+  end)
+  local ver = (ok_v and vres and vres.code == 0) and vim.trim(vres.stdout or '') or 'unknown'
+  local ok_h, hres = pcall(function()
+    return vim.system({ bin, '--help' }, { text = true }):wait(3000)
+  end)
+  local help_txt = (ok_h and hres) and ((hres.stdout or '') .. (hres.stderr or '')) or ''
+  local has_acp = help_txt:match('\n%s+acp%s+') ~= nil
+  local transport = (cfg.transport == 'acp' and has_acp) and 'acp'
+    or (cfg.transport == 'stream-json' and 'stream-json')
+    or (has_acp and 'acp' or 'stream-json')
+  local caps = vim.tbl_extend('force', M.capabilities, {
+    approval_events = (transport == 'acp'),
+  })
+  local info = {
+    version = ver ~= '' and ver or 'unknown',
+    transport = transport,
+    capabilities = caps,
+  }
+  probe_cache[bin] = { ok = true, info = info }
+  return true, info
+end
+
+function M._clear_probe_cache()
+  probe_cache = {}
+end
+
+local function spawn_pipe(bin, args, cwd)
+  local uv = vim.uv or vim.loop
+  local stdin = uv.new_pipe(false)
+  local stdout = uv.new_pipe(false)
+  local stderr = uv.new_pipe(false)
+  local on_line_cb, on_exit_cb, on_err_cb
+  local buf = ''
+  local closed = false
+
+  local proc, pid = uv.spawn(bin, {
+    args = args,
+    cwd = cwd,
+    stdio = { stdin, stdout, stderr },
+  }, function(code, signal)
+    closed = true
+    if not stdin:is_closing() then stdin:close() end
+    if not stdout:is_closing() then stdout:close() end
+    if not stderr:is_closing() then stderr:close() end
+    vim.schedule(function()
+      if on_exit_cb then on_exit_cb(code, signal) end
+    end)
+  end)
+
+  if not proc then
+    if not stdin:is_closing() then stdin:close() end
+    if not stdout:is_closing() then stdout:close() end
+    if not stderr:is_closing() then stderr:close() end
+    return nil, 'failed to spawn `' .. bin .. '`: ' .. tostring(pid)
+  end
+
+  stdout:read_start(function(err, chunk)
+    if err or not chunk then return end
+    buf = buf .. chunk
+    while true do
+      local nl = buf:find('\n', 1, true)
+      if not nl then break end
+      local line = buf:sub(1, nl - 1):gsub('\r$', '')
+      buf = buf:sub(nl + 1)
+      if line ~= '' and on_line_cb then
+        vim.schedule(function() on_line_cb(line) end)
+      end
+    end
+  end)
+
+  stderr:read_start(function(_, chunk)
+    if chunk and chunk ~= '' and on_err_cb then
+      vim.schedule(function() on_err_cb(chunk) end)
+    end
+  end)
+
+  return {
+    send = function(msg_tbl)
+      if closed or stdin:is_closing() then return false end
+      local ok_e, line = pcall(vim.json.encode, msg_tbl)
+      if not ok_e then return false end
+      stdin:write(line .. '\n')
+      return true
+    end,
+    close_stdin = function()
+      if not closed and not stdin:is_closing() then
+        stdin:shutdown(function()
+          if not stdin:is_closing() then stdin:close() end
+        end)
+      end
+    end,
+    on_line = function(fn) on_line_cb = fn end,
+    on_stderr = function(fn) on_err_cb = fn end,
+    on_exit = function(fn) on_exit_cb = fn end,
+    kill = function()
+      if not closed and proc and not proc:is_closing() then
+        pcall(proc.kill, proc, 'sigterm')
+      end
+    end,
+  }
+end
+
+--- Run via official ACP JSON-RPC 2.0 (`agy acp`).
+local function start_acp(transport, task, context, callbacks, cfg, version, t0)
+  local cwd = task.cwd or context.cwd or context.workspace_root or vim.fn.getcwd()
+  local timeout_ms = tonumber(task.timeout_ms) or tonumber(cfg.timeout_ms) or 300000
+  local next_id = 0
+  local pending = {}
+  local session_id = task.resume_session_id
+  local loading_session = false
+  local done, cancelled = false, false
+  local text_chunks, approvals_log = {}, {}
+  local approval_timers, responded_approvals = {}, {}
+  local usage_data = nil
+  local model_used = task.model or cfg.model
+  local stderr_buf = {}
+  local timer = nil
+
+  local function send_req(method, params, cb)
+    next_id = next_id + 1
+    local id = next_id
+    pending[id] = cb
+    transport.send({ jsonrpc = '2.0', id = id, method = method, params = params or vim.empty_dict() })
+    return id
+  end
+  local function send_resp(id, result)
+    transport.send({ jsonrpc = '2.0', id = id, result = result })
+  end
+
+  local function finish(status, err_msg)
+    if done then return end
+    done = true
+    if timer and not timer:is_closing() then timer:stop(); timer:close() end
+    for _, at in pairs(approval_timers) do
+      if at and not at:is_closing() then at:stop(); at:close() end
+    end
+    approval_timers = {}
+    pcall(transport.kill)
+    local stderr_txt = #stderr_buf > 0 and util.clip(util.redact(vim.trim(table.concat(stderr_buf, ''))), 500) or nil
+    local combined_err = err_msg
+    if status ~= 'completed' and stderr_txt and stderr_txt ~= '' then
+      combined_err = combined_err and (combined_err .. ': ' .. stderr_txt) or stderr_txt
+    end
+    local res = require('coagent.runtime').normalize_result({
+      version = version,
+      model = model_used,
+      session_id = session_id,
+      status = status,
+      text = table.concat(text_chunks, ''),
+      approvals = approvals_log,
+      usage = usage_data,
+      error = combined_err,
+      rate_limited = detect_rate_limit(combined_err),
+      cancelled = cancelled,
+      duration_ms = util.now() - t0,
+    }, M.id)
+    if callbacks.on_done then callbacks.on_done(res) end
+  end
+
+  if timeout_ms > 0 then
+    timer = vim.defer_fn(function()
+      if done then return end
+      if session_id then
+        pcall(transport.send, { jsonrpc = '2.0', method = 'session/cancel', params = { sessionId = session_id } })
+      end
+      finish('timeout', string.format('Antigravity ACP timed out after %d ms', timeout_ms))
+    end, timeout_ms)
+  end
+
+  local function send_prompt()
+    send_req('session/prompt', {
+      sessionId = session_id,
+      prompt = { { type = 'text', text = tostring(task.prompt or '') } },
+    }, function(res, err)
+      if err then
+        return finish('failed', 'ACP session/prompt failed: ' .. tostring(err.message or vim.inspect(err)))
+      end
+      local stop_reason = type(res) == 'table' and tostring(res.stopReason or 'end_turn') or 'end_turn'
+      if stop_reason == 'cancelled' then
+        cancelled = true
+        finish('cancelled', nil)
+      else
+        finish('completed', nil)
+      end
+    end)
+  end
+
+  transport.on_stderr(function(c) table.insert(stderr_buf, c) end)
+  transport.on_exit(function(code)
+    if not done then
+      finish(cancelled and 'cancelled' or 'failed', cancelled and 'cancelled' or ('Antigravity ACP exited with code ' .. tostring(code)))
+    end
+  end)
+
+  transport.on_line(function(line)
+    if done then return end
+    local ok_d, msg = pcall(vim.json.decode, line)
+    if not ok_d or type(msg) ~= 'table' then return end
+
+    if msg.id ~= nil and msg.method == nil then
+      local cb = pending[msg.id]
+      pending[msg.id] = nil
+      if cb then cb(msg.result, msg.error) end
+      return
+    end
+
+    if msg.id ~= nil and msg.method == 'session/request_permission' then
+      local p = type(msg.params) == 'table' and msg.params or {}
+      local tc = type(p.toolCall) == 'table' and p.toolCall or {}
+      local req_info = {
+        id = tostring(msg.id),
+        runtime = M.id,
+        kind = 'exec',
+        method = msg.method,
+        title = tc.title or p.title,
+        command = tc.command or (tc.rawInput and tc.rawInput.command),
+        path = tc.path or (tc.rawInput and tc.rawInput.path),
+        options = p.options,
+        raw = p,
+      }
+      table.insert(approvals_log, { id = req_info.id, method = msg.method, title = req_info.title })
+      local function reply_once(approved)
+        if done or responded_approvals[req_info.id] then return end
+        responded_approvals[req_info.id] = true
+        local at = approval_timers[req_info.id]
+        approval_timers[req_info.id] = nil
+        if at and not at:is_closing() then at:stop(); at:close() end
+        local chosen = nil
+        for _, opt in ipairs(p.options or {}) do
+          local k = tostring(opt.kind or ''):lower()
+          if approved and (k == 'allow_once' or k == 'allow') then chosen = opt.optionId; break end
+          if (not approved) and (k == 'reject_once' or k == 'reject' or k == 'deny') then chosen = opt.optionId; break end
+        end
+        send_resp(msg.id, {
+          outcome = chosen and { outcome = 'selected', optionId = chosen }
+            or { outcome = approved and 'allow_once' or 'cancelled' },
+        })
+      end
+      if type(callbacks.on_approval) == 'function' then
+        local ap_ms = tonumber(cfg.approval_timeout_ms)
+          or tonumber(context.config and context.config.runtime and context.config.runtime.approval_timeout_ms)
+          or 120000
+        if ap_ms > 0 then
+          approval_timers[req_info.id] = vim.defer_fn(function()
+            reply_once(false)
+          end, ap_ms)
+        end
+        callbacks.on_approval(req_info, reply_once)
+      else
+        reply_once(false)
+      end
+      return
+    end
+
+    if msg.method == 'session/update' then
+      local p = type(msg.params) == 'table' and msg.params or {}
+      local upd = type(p.update) == 'table' and p.update or p
+      local utype = upd.sessionUpdate or upd.type
+      if utype == 'agent_message_chunk' then
+        if not loading_session then
+          local txt = type(upd.content) == 'table' and upd.content.text or upd.text or ''
+          if txt ~= '' then
+            table.insert(text_chunks, txt)
+            if callbacks.on_delta then callbacks.on_delta(txt) end
+          end
+        end
+      elseif utype == 'usage_update' then
+        usage_data = {
+          input_tokens = tonumber(upd.inputTokens or upd.input_tokens),
+          output_tokens = tonumber(upd.outputTokens or upd.output_tokens),
+          total_tokens = tonumber(upd.totalTokens or upd.total_tokens),
+        }
+        if callbacks.on_usage then callbacks.on_usage(usage_data) end
+      elseif callbacks.on_item then
+        callbacks.on_item(tostring(utype or 'session/update'), upd)
+      end
+    end
+  end)
+
+  send_req('initialize', {
+    protocolVersion = 1,
+    clientCapabilities = { fs = { readTextFile = false, writeTextFile = false } },
+    clientInfo = { name = 'coagent.nvim', version = '1.0.0' },
+  }, function(res, err)
+    if err then
+      return finish('failed', 'ACP initialize failed: ' .. tostring(err.message or vim.inspect(err)))
+    end
+    if type(res) == 'table' and type(res.agentInfo) == 'table' and res.agentInfo.version then
+      version = res.agentInfo.version
+    end
+    local function create_new_session()
+      send_req('session/new', { cwd = cwd, mcpServers = {} }, function(sres, serr)
+        if serr then
+          return finish('failed', 'ACP session/new failed: ' .. tostring(serr.message or vim.inspect(serr)))
+        end
+        session_id = type(sres) == 'table' and sres.sessionId or nil
+        send_prompt()
+      end)
+    end
+    if session_id and session_id ~= '' then
+      -- Official ACP requires `session/load` in a new process before `session/prompt`;
+      -- suppress replayed history chunks during load and fall back to `session/new` if expired.
+      loading_session = true
+      send_req('session/load', { sessionId = session_id, cwd = cwd, mcpServers = {} }, function(lres, lerr)
+        loading_session = false
+        if lerr then
+          session_id = nil
+          return create_new_session()
+        end
+        if type(lres) == 'table' and lres.sessionId then
+          session_id = lres.sessionId
+        end
+        send_prompt()
+      end)
+    else
+      create_new_session()
+    end
+  end)
+
+  return {
+    id = M.id,
+    ok = true,
+    cancel = function()
+      if done then return end
+      cancelled = true
+      if session_id then
+        pcall(transport.send, { jsonrpc = '2.0', method = 'session/cancel', params = { sessionId = session_id } })
+      end
+      vim.defer_fn(function()
+        if not done then finish('cancelled', 'cancelled by user') end
+      end, 50)
+    end,
+  }
+end
+
+--- Run via official `agy --print --output-format stream-json --sandbox`.
+local function start_cli_stream(transport, task, callbacks, cfg, version, t0)
+  local timeout_ms = tonumber(task.timeout_ms) or tonumber(cfg.timeout_ms) or 300000
+  local done, cancelled = false, false
+  local text_chunks = {}
+  local session_id = task.resume_session_id
+  local model_used = task.model or cfg.model
+  local usage_data = nil
+  local stderr_buf = {}
+  local timer = nil
+
+  local function finish(status, err_msg)
+    if done then return end
+    done = true
+    if timer and not timer:is_closing() then timer:stop(); timer:close() end
+    pcall(transport.kill)
+    local stderr_txt = #stderr_buf > 0 and util.clip(util.redact(vim.trim(table.concat(stderr_buf, ''))), 500) or nil
+    local combined_err = err_msg
+    if status ~= 'completed' and stderr_txt and stderr_txt ~= '' then
+      combined_err = combined_err and (combined_err .. ': ' .. stderr_txt) or stderr_txt
+    end
+    local res = require('coagent.runtime').normalize_result({
+      version = version,
+      model = model_used,
+      session_id = session_id,
+      status = status,
+      text = table.concat(text_chunks, ''),
+      usage = usage_data,
+      error = combined_err,
+      rate_limited = detect_rate_limit(combined_err),
+      cancelled = cancelled,
+      duration_ms = util.now() - t0,
+    }, M.id)
+    if callbacks.on_done then callbacks.on_done(res) end
+  end
+
+  if timeout_ms > 0 then
+    timer = vim.defer_fn(function()
+      if not done then finish('timeout', string.format('Antigravity CLI timed out after %d ms', timeout_ms)) end
+    end, timeout_ms)
+  end
+
+  transport.on_stderr(function(c) table.insert(stderr_buf, c) end)
+  transport.on_line(function(line)
+    if done then return end
+    local ok_d, ev = pcall(vim.json.decode, line)
+    if not ok_d or type(ev) ~= 'table' then
+      -- Plain text fallback line
+      table.insert(text_chunks, line .. '\n')
+      if callbacks.on_delta then callbacks.on_delta(line .. '\n') end
+      return
+    end
+    local ev_name = ev.event or ev.type
+    local su = type(ev.step_update) == 'table' and ev.step_update or nil
+    local res_obj = type(ev.result) == 'table' and ev.result or nil
+    session_id = ev.conversation_id
+      or ev.session_id
+      or ev.conversationId
+      or (su and su.conversation_id)
+      or (res_obj and res_obj.conversation_id)
+      or session_id
+    model_used = ev.model or (res_obj and res_obj.model) or model_used
+
+    local raw_u = (type(ev.usage) == 'table' and ev.usage)
+      or (su and type(su.usage) == 'table' and su.usage)
+      or (res_obj and type(res_obj.usage) == 'table' and res_obj.usage)
+      or nil
+    if raw_u then
+      usage_data = {
+        input_tokens = tonumber(raw_u.input_tokens or raw_u.inputTokens),
+        output_tokens = tonumber(raw_u.output_tokens or raw_u.outputTokens),
+        cached_tokens = tonumber(raw_u.cache_read_tokens or raw_u.cached_tokens or raw_u.cachedInputTokens),
+        total_tokens = tonumber(raw_u.total_tokens or raw_u.totalTokens),
+      }
+      if callbacks.on_usage then callbacks.on_usage(usage_data) end
+    end
+
+    -- Real `agy 1.1.27` stream-json events:
+    --   `event="step_update"` with `step_update.step_type="agent_response"` & `step_update.text_delta`
+    --   `event="result"` with `result.response` (fallback only if no deltas streamed)
+    local delta = nil
+    if su and type(su.text_delta) == 'string' and su.text_delta ~= '' then
+      delta = su.text_delta
+    elseif ev.delta and type(ev.delta) == 'string' and ev.delta ~= '' then
+      delta = ev.delta
+    elseif ev.text and type(ev.text) == 'string' and ev.text ~= '' then
+      delta = ev.text
+    elseif ev.type == 'message' and (ev.role == nil or ev.role == 'assistant') and type(ev.content) == 'string' and ev.content ~= '' then
+      delta = ev.content
+    elseif type(ev.message) == 'table' and type(ev.message.content) == 'string' and ev.message.content ~= '' then
+      delta = ev.message.content
+    elseif ev.type == 'result' and type(ev.result) == 'string' and ev.result ~= '' and #text_chunks == 0 then
+      delta = ev.result
+    elseif res_obj and type(res_obj.response) == 'string' and res_obj.response ~= '' and #text_chunks == 0 then
+      delta = res_obj.response
+    end
+    if type(delta) == 'string' and delta ~= '' then
+      table.insert(text_chunks, delta)
+      if callbacks.on_delta then callbacks.on_delta(delta) end
+    end
+
+    if ev_name == 'error' or ev.error or (res_obj and res_obj.status and tostring(res_obj.status):upper() ~= 'SUCCESS' and tostring(res_obj.status):upper() ~= 'COMPLETED') then
+      local em = ev.error or (res_obj and (res_obj.error or res_obj.message or ('status=' .. tostring(res_obj.status)))) or ev.message or 'Antigravity CLI error'
+      finish('failed', tostring(em))
+    elseif callbacks.on_item and ev_name and ev_name ~= 'delta' then
+      if su then
+        if su.step_type ~= 'agent_response' and su.step_type ~= 'user_input' then
+          callbacks.on_item(tostring(su.step_type or 'step_update'), su)
+        end
+      elseif ev_name ~= 'result' then
+        callbacks.on_item(tostring(ev_name), ev)
+      end
+    end
+  end)
+
+  transport.on_exit(function(code)
+    if not done then
+      if cancelled then
+        finish('cancelled', 'cancelled by user')
+      elseif code == 0 then
+        finish('completed', nil)
+      else
+        finish('failed', 'Antigravity CLI exited with code ' .. tostring(code))
+      end
+    end
+  end)
+
+  if transport.close_stdin then transport.close_stdin() end
+
+  return {
+    id = M.id,
+    ok = true,
+    cancel = function()
+      if done then return end
+      cancelled = true
+      pcall(transport.kill)
+      vim.defer_fn(function()
+        if not done then finish('cancelled', 'cancelled by user') end
+      end, 50)
+    end,
+  }
+end
+
+---@param task table
+---@param context table
+---@param callbacks table
+---@return table handle
+function M.start(task, context, callbacks)
+  task = task or {}
+  context = context or {}
+  callbacks = callbacks or {}
+  local cfg = agy_cfg(context.config)
+  local cwd = task.cwd or context.cwd or context.workspace_root or vim.fn.getcwd()
+  local t0 = util.now()
+  local ok_av, info = M.available(context.config)
+  if not ok_av then
+    local res = require('coagent.runtime').normalize_result({
+      status = 'failed',
+      error = info and info.reason or 'Antigravity runtime unavailable',
+      duration_ms = 0,
+    }, M.id)
+    if callbacks.on_done then vim.schedule(function() callbacks.on_done(res) end) end
+    return { id = M.id, ok = false, err = res.error, cancel = function() end }
+  end
+
+  local transport_kind = info.transport or 'stream-json'
+  local transport, terr
+  if type(cfg.transport_factory) == 'function' then
+    transport, terr = cfg.transport_factory(task, context, transport_kind)
+  else
+    local bin = type(cfg.cmd) == 'string' and cfg.cmd ~= '' and cfg.cmd or 'agy'
+    if transport_kind == 'acp' then
+      transport, terr = spawn_pipe(bin, { 'acp' }, cwd)
+    else
+      -- Safe argv array; NEVER passes `--dangerously-skip-permissions` by default!
+      -- Note: `agy` takes the prompt as the value of `--print=<prompt>` (Go flag);
+      -- placing `--output-format` and other flags BEFORE `--print=<prompt>` avoids
+      -- `--print` consuming the next flag as prompt text.
+      local args = { '--output-format', 'stream-json' }
+      if cfg.sandbox ~= false then
+        table.insert(args, '--sandbox')
+      end
+      if task.resume_session_id and task.resume_session_id ~= '' then
+        table.insert(args, '--conversation')
+        table.insert(args, tostring(task.resume_session_id))
+      end
+      local model = task.model or cfg.model
+      if model and model ~= '' then
+        table.insert(args, '--model')
+        table.insert(args, tostring(model))
+      end
+      local effort = task.effort or cfg.effort
+      if effort and effort ~= '' and effort ~= 'off' then
+        table.insert(args, '--effort')
+        table.insert(args, tostring(effort))
+      end
+      if task.plan then
+        table.insert(args, '--mode')
+        table.insert(args, 'plan')
+      elseif cfg.mode == 'accept-edits' then
+        table.insert(args, '--mode')
+        table.insert(args, 'accept-edits')
+      end
+      table.insert(args, '--print=' .. tostring(task.prompt or ''))
+      transport, terr = spawn_pipe(bin, args, cwd)
+    end
+  end
+
+  if not transport then
+    local res = require('coagent.runtime').normalize_result({
+      status = 'failed',
+      error = terr or 'could not start Antigravity runtime',
+      duration_ms = util.now() - t0,
+    }, M.id)
+    if callbacks.on_done then vim.schedule(function() callbacks.on_done(res) end) end
+    return { id = M.id, ok = false, err = terr, cancel = function() end }
+  end
+
+  if transport_kind == 'acp' then
+    return start_acp(transport, task, context, callbacks, cfg, info.version, t0)
+  end
+  return start_cli_stream(transport, task, callbacks, cfg, info.version, t0)
+end
+
+function M.cancel(handle)
+  if handle and type(handle.cancel) == 'function' then
+    handle.cancel()
+  end
+end
+
+M.resume = M.start
+
+return M

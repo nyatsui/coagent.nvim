@@ -73,17 +73,30 @@ Answer with ONLY one JSON object, no prose and no code fence:
 local RISKS = { low = true, medium = true, high = true }
 
 --- Effective model for the supervisor role (nil when none is configured).
+--- When an external execution runtime is active, defaults to that runtime ID so
+--- Supervisor can run without a separate Copilot `supervisor_model`.
 ---@param roles CopilotAgent.Roles
+---@param ctrl Coagent.Controller?
 ---@return string?
-function M.model_for(roles)
-  return roles and roles.supervisor_model or nil
+function M.model_for(roles, ctrl)
+  if roles and roles.supervisor_model and roles.supervisor_model ~= '' then
+    return roles.supervisor_model
+  end
+  if ctrl and ctrl.runtime_id then
+    local rt = ctrl:runtime_id()
+    if rt and rt ~= 'native' then
+      return rt
+    end
+  end
+  return nil
 end
 
 --- What is missing for the supervisor to run (nil: ready).
 ---@param roles CopilotAgent.Roles
+---@param ctrl Coagent.Controller?
 ---@return string?
-function M.problem(roles)
-  if not M.model_for(roles) then
+function M.problem(roles, ctrl)
+  if not M.model_for(roles, ctrl) then
     return string.format('no supervisor model: set roles.supervisor_model, roles.critic_model, or roles.strong_model (a model other than %s)', tostring(roles and roles.builder_model or 'the builder'))
   end
   return nil
@@ -100,7 +113,7 @@ function M.enabled(ctrl)
   return ctrl:roles().supervisor == true
 end
 
---- Is Supervisor active right now (enabled, has a model, not planning, not readonly)?
+--- Is Supervisor active right now (enabled, has a model or external runtime, not planning, not readonly)?
 ---@param ctrl Coagent.Controller
 ---@return boolean
 function M.active(ctrl)
@@ -113,36 +126,97 @@ function M.active(ctrl)
   if ctrl.permissions and ctrl.permissions:effective_mode() == 'readonly' then
     return false
   end
-  return M.model_for(ctrl:roles()) ~= nil
+  return M.model_for(ctrl:roles(), ctrl) ~= nil
+end
+
+local function strip_md_decorators(line)
+  local s = vim.trim(tostring(line or ''))
+  -- Strip leading markdown quote / list bullet / heading markers and emphasis/code ticks
+  s = s:gsub('^>+[%s]*', '')
+  s = s:gsub('^[-*+]%s+', '')
+  s = s:gsub('^#+%s*', '')
+  s = s:gsub('^[`*_]+', '')
+  s = vim.trim(s)
+  return s
 end
 
 --- Parse a Supervisor end-of-turn verdict.
+--- Prioritizes structured JSON (`{"verdict":"DONE"|"CONTINUE"|"NEED_USER","reason":"..."}`)
+--- while maintaining full compatibility with legacy plain-text and Markdown-decorated
+--- lines (e.g. `**DONE**: ...`, `` `DONE` ``, `### CONTINUE: ...`).
 ---@param text string?
----@return 'done'|'continue'|'need_user'|nil verdict, string? detail
+---@return 'done'|'continue'|'need_user'|nil verdict, string? detail, 'json'|'text'|nil format
 function M.parse(text)
   local t = vim.trim(text or '')
   if t == '' then
     return nil
   end
-  local first = t:match('^[^\n]*') or ''
-  local up = first:upper()
-  if up:match('^[%*_#%s]*DONE%f[^%w_]') or Advisor.is_lgtm(t) then
-    local detail = vim.trim((t:gsub('^[%*_#%s]*[Dd][Oo][Nn][Ee][%*_]*%s*[:%-]?%s*', '', 1)))
-    if detail == t then
-      detail = vim.trim((t:gsub('^[%*_#%s]*[Ll][Gg][Tt][Mm][%*_]*%s*[:%-]?%s*', '', 1)))
+  -- 1. Structured JSON output (preferred)
+  local obj = util.extract_json(t, 'verdict')
+  if type(obj) == 'table' and type(obj.verdict) == 'string' then
+    local v = vim.trim(obj.verdict):upper():gsub('[%s%-]+', '_')
+    local raw_detail = obj.reason or obj.detail or obj.message or obj.instruction or obj.question
+    local detail = type(raw_detail) == 'string' and vim.trim(raw_detail) or ''
+    if v == 'DONE' or v == 'LGTM' then
+      return 'done', detail ~= '' and detail or 'objective satisfied', 'json'
+    elseif v == 'CONTINUE' then
+      if detail == '' then
+        return nil
+      end
+      return 'continue', detail, 'json'
+    elseif v == 'NEED_USER' then
+      return 'need_user', detail ~= '' and detail or 'user input needed', 'json'
     end
-    return 'done', detail ~= '' and detail or 'objective satisfied'
   end
-  if up:match('^[%*_#%s]*CONTINUE%f[^%w_]') then
-    local detail = vim.trim((t:gsub('^[%*_#%s]*[Cc][Oo][Nn][Tt][Ii][Nn][Uu][Ee][%*_]*%s*[:%-]?%s*', '', 1)))
-    if detail == '' then
-      return nil
+
+  -- 2. Legacy plain-text / Markdown-decorated line parsing
+  local lines = vim.split(t, '\n', { plain = true })
+  local candidates = {}
+  for _, ln in ipairs(lines) do
+    local tr = vim.trim(ln)
+    if tr ~= '' and not tr:match('^```') then
+      table.insert(candidates, tr)
+      if #candidates >= 3 then
+        break
+      end
     end
-    return 'continue', detail
   end
-  if up:match('^[%*_#%s]*NEED[_%s]+USER%f[^%w_]') then
-    local detail = vim.trim((t:gsub('^[%*_#%s]*[Nn][Ee][Ee][Dd][_%s]+[Uu][Ss][Ee][Rr][%*_]*%s*[:%-]?%s*', '', 1)))
-    return 'need_user', detail ~= '' and detail or 'user input needed'
+
+  for idx, raw_line in ipairs(candidates) do
+    local clean = strip_md_decorators(raw_line)
+    local up = clean:upper()
+    if up:match('^DONE%f[^%w_]') or (idx == 1 and Advisor.is_lgtm(clean)) then
+      local tail = vim.trim((clean:gsub('^[Dd][Oo][Nn][Ee][`*_]*%s*[:%-–—]?%s*[`*_]*', '', 1)))
+      if tail == clean then
+        tail = vim.trim((clean:gsub('^[Ll][Gg][Tt][Mm][`*_]*%s*[:%-–—]?%s*[`*_]*', '', 1)))
+      end
+      tail = vim.trim((tail:gsub('[`*_]+$', '')))
+      return 'done', tail ~= '' and tail or 'objective satisfied', 'text'
+    end
+    if up:match('^CONTINUE%f[^%w_]') then
+      local tail = vim.trim((clean:gsub('^[Cc][Oo][Nn][Tt][Ii][Nn][Uu][Ee][`*_]*%s*[:%-–—]?%s*[`*_]*', '', 1)))
+      if tail == '' and idx < #lines then
+        -- Allow instruction on following lines when CONTINUE header sits on its own line
+        local rest = {}
+        for j = idx + 1, #lines do
+          local r = vim.trim(lines[j])
+          if r ~= '' and not r:match('^```') then
+            table.insert(rest, r)
+          end
+        end
+        tail = table.concat(rest, '\n')
+      end
+      tail = vim.trim((tail:gsub('[`*_]+$', '')))
+      if tail == '' then
+        return nil
+      end
+      return 'continue', tail, 'text'
+    end
+    if up:match('^NEED[_%s]+USER%f[^%w_]') then
+      local tail = vim.trim((clean:gsub('^[Nn][Ee][Ee][Dd][_%s]+[Uu][Ss][Ee][Rr][`*_]*%s*[:%-–—]?%s*[`*_]*', '', 1)))
+      tail = vim.trim((tail:gsub('[`*_]+$', '')))
+      return 'need_user', tail ~= '' and tail or 'user input needed', 'text'
+    end
   end
   return nil
 end

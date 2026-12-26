@@ -199,7 +199,8 @@ function Advisor:review(gen, kind, brief, opts)
     return nil
   end
   while true do
-    res, err = ctrl.backend:ask({
+    local backend = (ctrl.orchestration_backend and ctrl:orchestration_backend()) or ctrl.backend
+    res, err = backend:ask({
       messages = self.history,
       system_prompt = spec.prompt or M.PROMPT,
       tools = tools,

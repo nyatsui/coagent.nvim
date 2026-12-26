@@ -222,6 +222,15 @@ M.COMMANDS = {
     end,
   },
   {
+    name = 'runtime',
+    args = '[status|native|codex|antigravity|default|<id> <task>]',
+    desc = 'Execution runtime: switch (native/codex/antigravity), inspect status, or run a one-off task on a runtime',
+    complete = { 'status', 'native', 'codex', 'antigravity', 'default' },
+    run = function(arg)
+      return app().runtime(arg)
+    end,
+  },
+  {
     name = 'model',
     args = '[role]',
     desc = 'Pick the model (of a role: builder | explorer | advisor | lead | strong | gate | critic | supervisor | director | task_director)',

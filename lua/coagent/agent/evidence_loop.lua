@@ -803,16 +803,47 @@ function M.collect_from_controller(ctrl, task, summary, opts)
 
   local applied = {}
   if task and type(task.shared_context) == 'table' and type(task.shared_context.applied_changes) == 'table' then
-    applied = task.shared_context.applied_changes
+    applied = vim.deepcopy(task.shared_context.applied_changes)
   elseif summary and type(summary.changes) == 'table' and type(summary.changes.files) == 'table' then
-    applied = summary.changes.files
+    applied = vim.deepcopy(summary.changes.files)
+  end
+  -- Include objectively observed external runtime filesystem changes
+  local ext_diffs = (task and type(task.external_diff_files) == 'table' and task.external_diff_files)
+    or (summary and type(summary.external_diff_files) == 'table' and summary.external_diff_files)
+    or nil
+  if ext_diffs then
+    local seen = {}
+    for _, f in ipairs(applied) do
+      seen[f] = true
+    end
+    for _, d in ipairs(ext_diffs) do
+      local p = type(d) == 'table' and d.path or tostring(d)
+      if p ~= '' and not seen[p] then
+        seen[p] = true
+        table.insert(applied, p)
+      end
+    end
+  end
+
+  -- External runtime self-reported completion text is strictly `model_inferred`,
+  -- NEVER objective verification.
+  local rt_id = (task and task.runtime_id) or (summary and summary.runtime_id) or 'native'
+  if rt_id ~= 'native' and task and type(task.runtime_result) == 'table' then
+    table.insert(evidence, {
+      type = 'runtime_output',
+      provenance = 'model_inferred',
+      source = 'external_runtime:' .. tostring(rt_id),
+      ok = task.runtime_result.status == 'completed',
+      status = tostring(task.runtime_result.status or ''),
+      summary = util.clip(tostring(task.runtime_result.text or task.runtime_result.error or ''), 300),
+    })
   end
 
   local has_edits = (task and task.edit_seq ~= nil) or (#applied > 0)
   local needs_user = (task and task.supervisor_result and task.supervisor_result.verdict == 'need_user')
     or (summary and (summary.director_clarify == true or summary.director_review == true))
 
-  return M.build_result({
+  local out = M.build_result({
     state = summary and summary.state or 'COMPLETED',
     reason = summary and summary.reason or nil,
     message = summary and summary.message or nil,
@@ -828,6 +859,10 @@ function M.collect_from_controller(ctrl, task, summary, opts)
     applied_changes = applied,
     research_sig = research_sig,
   })
+  out.runtime_id = rt_id
+  out.runtime_version = (task and task.runtime_version) or (summary and summary.runtime_version) or nil
+  out.runtime_session_id = (task and task.runtime_session_id) or (summary and summary.runtime_session_id) or nil
+  return out
 end
 
 --- Create mutable loop state tracking attempts, streaks, and stop guards.

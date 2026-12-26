@@ -962,4 +962,213 @@ M.tool = {
   end,
 }
 
+--- Runtime routing policies (Phase 9: deterministic, transparent, NO quota-avoidance hopping).
+M.RUNTIME_POLICIES = {
+  'manual',
+  'fixed_graph',
+  'node_specified',
+  'capability_based',
+  'empirical_assisted',
+  'independent_verification',
+}
+
+--- Select an Execution Runtime for a task or Task Graph node under the configured
+--- runtime routing policy. Never conflates incompatible billing units and NEVER
+--- hops across providers to circumvent service quotas or rate limits.
+---@param ctx {config:table?, default_runtime:string?, policy:string?, node:table?, readonly:boolean?, require_approvals:boolean?, previous_runtime:string?, task_class:string?, ledger:table?, min_samples:integer?, rate_limited_runtimes:table<string,boolean>?}
+---@return {runtime_id:string, policy:string, reason:string, candidates:string[], quota_blocked:boolean?}
+function M.select_runtime(ctx)
+  ctx = ctx or {}
+  local Runtime = require('coagent.runtime')
+  local cfg = ctx.config or {}
+  local rcfg = cfg.runtime or {}
+  local policy = tostring(ctx.policy or rcfg.routing_policy or 'manual'):lower()
+  local default_rt = tostring(ctx.default_runtime or rcfg.default or 'native')
+  local ws_root = ctx.workspace_root
+  local node = type(ctx.node) == 'table' and ctx.node or nil
+  local need_readonly = ctx.readonly == true or (node and node.readonly == true) or false
+  local need_approvals = ctx.require_approvals == true
+
+  local function is_allowed(rid)
+    return Runtime.check_policy(rid, cfg, {
+      readonly = need_readonly,
+      workspace_root = ws_root,
+    })
+  end
+
+  -- Hard policy guard: never auto-hop away from a rate-limited runtime to dodge quotas
+  if type(ctx.rate_limited_runtimes) == 'table' and ctx.rate_limited_runtimes[default_rt] then
+    return {
+      runtime_id = default_rt,
+      policy = policy,
+      reason = 'runtime `' .. default_rt .. '` reached official rate/quota limit; automatic quota-avoidance hopping is prohibited',
+      candidates = { default_rt },
+      quota_blocked = true,
+    }
+  end
+
+  -- Node-specified / fixed_graph always honor explicit node.runtime ONLY when permitted by project/global policy
+  if node and type(node.runtime) == 'string' and node.runtime ~= '' then
+    local ok_pol, perr = is_allowed(node.runtime)
+    if ok_pol then
+      return {
+        runtime_id = node.runtime,
+        policy = policy,
+        reason = 'node explicitly specified runtime=' .. node.runtime,
+        candidates = { node.runtime },
+      }
+    end
+    local ok_def, derr = is_allowed(default_rt)
+    if ok_def then
+      return {
+        runtime_id = default_rt,
+        policy = policy,
+        reason = string.format('node runtime %s blocked (%s); falling back to permitted default %s', node.runtime, tostring(perr), default_rt),
+        candidates = { default_rt },
+      }
+    end
+    return {
+      runtime_id = nil,
+      policy = policy,
+      policy_blocked = true,
+      reason = string.format('node runtime %s blocked (%s) and default %s also blocked (%s)', node.runtime, tostring(perr), default_rt, tostring(derr)),
+      candidates = {},
+    }
+  end
+
+  -- Enforce project/global policy on default_rt even in manual/fixed_graph/node_specified modes!
+  local def_ok, def_err = is_allowed(default_rt)
+  if policy == 'manual' or policy == 'fixed_graph' or policy == 'node_specified' then
+    if not def_ok then
+      return {
+        runtime_id = nil,
+        policy = policy,
+        policy_blocked = true,
+        reason = string.format('configured runtime %s blocked by policy: %s', default_rt, tostring(def_err)),
+        candidates = {},
+      }
+    end
+    return {
+      runtime_id = default_rt,
+      policy = policy,
+      reason = 'policy=' .. policy .. ' (using configured runtime)',
+      candidates = { default_rt },
+    }
+  end
+
+  -- Collect permitted, available, non-held candidate runtimes that satisfy hard safety & project policies
+  local eligible = {}
+  for _, st in ipairs(Runtime.probe_all(cfg)) do
+    local ok_pol = is_allowed(st.id)
+    local caps = st.capabilities or {}
+    local cap_ok = (not need_readonly or caps.readonly_enforcement == true)
+      and (not need_approvals or caps.approval_events == true)
+      and not (type(ctx.rate_limited_runtimes) == 'table' and ctx.rate_limited_runtimes[st.id])
+    if ok_pol and cap_ok then
+      table.insert(eligible, st)
+    end
+  end
+  local cand_ids = vim.tbl_map(function(s)
+    return s.id
+  end, eligible)
+  if #eligible == 0 then
+    if not def_ok then
+      return {
+        runtime_id = nil,
+        policy = policy,
+        policy_blocked = true,
+        reason = string.format('no eligible runtime satisfies policy/project_policies (default %s blocked: %s)', default_rt, tostring(def_err)),
+        candidates = {},
+      }
+    end
+    return {
+      runtime_id = default_rt,
+      policy = policy,
+      reason = 'no eligible alternative runtime satisfies policy/capabilities; keeping ' .. default_rt,
+      candidates = { default_rt },
+    }
+  end
+
+  if policy == 'independent_verification' then
+    local prev = ctx.previous_runtime
+    local is_ver_node = node and (node.type == 'verify' or (node.research_stage and tostring(node.research_stage):match('review|verify|skeptic')) or tostring(node.title or ''):lower():match('verify|review|audit|check'))
+    if prev and prev ~= '' and (is_ver_node or ctx.force_independent == true) then
+      for _, st in ipairs(eligible) do
+        if st.id ~= prev then
+          return {
+            runtime_id = st.id,
+            policy = policy,
+            reason = string.format('independent verification assigned %s (distinct from producer %s)', st.id, prev),
+            candidates = cand_ids,
+          }
+        end
+      end
+    end
+    local fallback_id = def_ok and default_rt or eligible[1].id
+    return {
+      runtime_id = fallback_id,
+      policy = policy,
+      reason = 'independent_verification: keeping ' .. fallback_id,
+      candidates = cand_ids,
+    }
+  end
+
+  if policy == 'capability_based' then
+    for _, st in ipairs(eligible) do
+      if st.id == default_rt then
+        return {
+          runtime_id = st.id,
+          policy = policy,
+          reason = 'capability_based: default runtime satisfies required capabilities',
+          candidates = cand_ids,
+        }
+      end
+    end
+    return {
+      runtime_id = eligible[1].id,
+      policy = policy,
+      reason = 'capability_based: selected ' .. eligible[1].id .. ' to satisfy readonly/approval/project policy requirements',
+      candidates = cand_ids,
+    }
+  end
+
+  if policy == 'empirical_assisted' and ctx.ledger and ctx.ledger.runtime_stats then
+    local min_n = math.max(1, tonumber(ctx.min_samples) or 3)
+    local stats = ctx.ledger:runtime_stats({ task_class = ctx.task_class })
+    local best, best_q = nil, -1
+    for _, st in ipairs(eligible) do
+      local rs = stats[st.id]
+      if rs and (rs.n_empirical or 0) >= min_n and tonumber(rs.avg_quality) then
+        if rs.avg_quality > best_q then
+          best_q = rs.avg_quality
+          best = st.id
+        end
+      end
+    end
+    if best then
+      return {
+        runtime_id = best,
+        policy = policy,
+        reason = string.format('empirical_assisted: selected %s (avg_Q=%.2f, n>=%d; billing units not conflated)', best, best_q, min_n),
+        candidates = cand_ids,
+      }
+    end
+    local fallback_id = def_ok and default_rt or eligible[1].id
+    return {
+      runtime_id = fallback_id,
+      policy = policy,
+      reason = string.format('empirical_assisted: insufficient empirical samples (<%d); staying on %s', min_n, fallback_id),
+      candidates = cand_ids,
+    }
+  end
+
+  local fallback_id = def_ok and default_rt or eligible[1].id
+  return {
+    runtime_id = fallback_id,
+    policy = policy,
+    reason = 'fallback to ' .. fallback_id,
+    candidates = cand_ids,
+  }
+end
+
 return M

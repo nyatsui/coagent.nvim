@@ -87,19 +87,24 @@ function M.ask_timed(ctrl, req, timeout_ms, opts)
     settled = true
     fut.resolve(val)
   end
+  local backend = (ctrl.orchestration_backend and ctrl:orchestration_backend()) or ctrl.backend
   local timer = vim.defer_fn(function()
     if settled then
       return
     end
     settled = true
-    pcall(ctrl.backend.cancel, ctrl.backend)
+    pcall(backend.cancel, backend)
     fut.resolve({ timeout = true })
   end, timeout_ms)
   ctrl.cancel_fn = function()
+    pcall(backend.cancel, backend)
     settle({ cancelled = true })
   end
   M.run(function()
-    local ok, res, err = pcall(ctrl.backend.ask, ctrl.backend, req)
+    if not req.role and opts.role then
+      req = vim.tbl_extend('force', req, { role = opts.role })
+    end
+    local ok, res, err = pcall(backend.ask, backend, req)
     M.main()
     if not ok then
       res, err = nil, res

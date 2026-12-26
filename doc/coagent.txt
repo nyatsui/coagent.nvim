@@ -114,6 +114,9 @@ Check the setup with |:checkhealth| coagent.
 :CoagentJudge [log [n]|clear]
                          Judge mode: list the judge's decisions / forget
                               cached verdicts. See |coagent-judge|.
+:CoagentRuntime [status|native|codex|antigravity|default|<id> <task>]
+                         Inspect, switch, or run a one-off task on an
+                              official Execution Runtime (|coagent-runtime|).
 :CoagentModel            Pick a tool-calling capable model (per role when roles are on).
                          Models with `usage.rates` show their price per 1M tokens.
 :CoagentRoles [preset]   Model roles: single (default) | advisor | explorers | full
@@ -2038,7 +2041,33 @@ toward the task, session and monthly budgets; at limits.budget_warn_at the
 checkpoints still run but PROGRESS is skipped.
 
 ==============================================================================
-6. LUA API                                                 *coagent-api*
+6. EXECUTION RUNTIMES                                  *coagent-runtime*
+
+coagent.nvim separates its outer orchestration layer (Task Graph, Evidence
+Loop, Research Ledger, Experiment Lifecycle, Runtime-Aware Audit, Verified
+Consolidation, Counterfactual Routing) from pluggable Execution Runtimes:
+
+  native        Existing coagent harness + CopilotChat.nvim (default).
+  codex         Official OpenAI Codex App Server (`codex app-server`).
+  antigravity   Official Google Antigravity (`agy acp` / `agy --print`).
+  claude_code   Held stub (non-executable pending OSS terms confirmation).
+
+Commands:
+  /runtime                 Pick active execution runtime.
+  /runtime status          Show availability, versions, and capabilities.
+  /runtime <id>            Switch session runtime (native|codex|antigravity).
+  /runtime <id> <task>     Run one task on <id> without changing session default.
+  /runtime default         Reset to `runtime.default` from config.
+
+Safety & compliance invariants:
+  - Official CLI/protocol harnesses and user-managed auth only.
+  - External runtime approval requests are never auto-approved.
+  - External runtime self-reports are never treated as objective verification.
+  - Incompatible service billing units are never conflated into one credit unit.
+  - Quota-avoidance hopping across services is prohibited.
+
+==============================================================================
+7. LUA API                                                 *coagent-api*
 
   require('coagent').setup(opts)
   require('coagent').ask(prompt, { range = { l1, l2 } })

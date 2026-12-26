@@ -157,6 +157,9 @@ function View:attach(c)
   on('routing', function()
     self:refresh_bar()
   end)
+  on('runtime', function()
+    self:refresh_bar()
+  end)
   on('graph', function()
     self:refresh_bar()
     self:input_statusline()
@@ -490,6 +493,10 @@ function View:bar()
     end
   end
   local model_text = tostring(c:active_model())
+  local active_rt = c.runtime_id and c:runtime_id() or 'native'
+  if active_rt ~= 'native' then
+    table.insert(segs, { 2.8, 1.8, 'rt:' .. active_rt })
+  end
   local resolved = c.session.resolved_model
   if resolved and resolved ~= '' and resolved ~= model_text then
     model_text = model_text .. ic.arrow .. resolved

@@ -58,14 +58,17 @@ end
 local is_exec_routing = (suite == 'execution' or suite == 'execution_routing')
 local is_graph = (suite == 'graph' or suite == 'graph_loop')
 local is_consolidation = (suite == 'consolidation')
-local run_fn = is_consolidation and Eval.run_consolidation_comparison
-  or (is_graph and Eval.run_graph_comparison
-    or (is_exec_routing and Eval.run_execution_routing_comparison
-      or (suite == 'routing' and Eval.run_routing_comparison
-        or (suite == 'research' and Eval.run_research_comparison
-          or (suite == 'director' and Eval.run_director_comparison or Eval.run)))))
+local is_orchestration = (suite == 'orchestration' or suite == 'runtime')
+local run_fn = is_orchestration and Eval.run_orchestration_comparison
+  or (is_consolidation and Eval.run_consolidation_comparison
+    or (is_graph and Eval.run_graph_comparison
+      or (is_exec_routing and Eval.run_execution_routing_comparison
+        or (suite == 'routing' and Eval.run_routing_comparison
+          or (suite == 'research' and Eval.run_research_comparison
+            or (suite == 'director' and Eval.run_director_comparison or Eval.run))))))
 local report = run_fn({
   mode = mode,
+  preset = vim.env.EVAL_PRESET,
   workflow_mode = workflow_mode,
   branch_workflow_mode = branch_workflow_mode,
   conditions = split_env('EVAL_CONDITIONS'),
@@ -78,10 +81,11 @@ local report = run_fn({
   cheap_model = vim.env.EVAL_CHEAP_MODEL,
 })
 
-local md = is_consolidation and require('coagent.eval.consolidation').format_markdown(report)
-  or (is_graph and require('coagent.eval.graph_loop').format_markdown(report)
-    or (is_exec_routing and require('coagent.eval.execution_routing').format_markdown(report)
-      or (suite == 'routing' and require('coagent.eval.routing').format_markdown(report) or Eval.format_markdown(report))))
+local md = is_orchestration and require('coagent.eval.orchestration').format_markdown(report)
+  or (is_consolidation and require('coagent.eval.consolidation').format_markdown(report)
+    or (is_graph and require('coagent.eval.graph_loop').format_markdown(report)
+      or (is_exec_routing and require('coagent.eval.execution_routing').format_markdown(report)
+        or (suite == 'routing' and require('coagent.eval.routing').format_markdown(report) or Eval.format_markdown(report)))))
 io.stdout:write(md)
 if out_dir then
   io.stdout:write(string.format('\nWrote %s/results.json and %s/report.md\n', out_dir, out_dir))

@@ -101,6 +101,7 @@ I'll find the `add` implementation and its tests.
   running tests. Nothing is added (no tokens) when there is nothing new
 - **Notifications** — bell (tmux aware) or optional desktop notification on approval needed / done / failed (generic text only)
 - **Usage visibility** — per-response token breakdown with prompt-cache hits, per-task totals, optional credit estimate
+- **Runtime-Agnostic Orchestration (`/runtime`)** — two-layer architecture separating coagent's outer orchestration layer (Task Graph, Evidence Loop, Research Ledger, Experiment Lifecycle, Runtime-Aware Ledger Audit, Verified Consolidation, Counterfactual Routing) from pluggable official execution runtimes: `native` (existing CopilotChat harness, default), `codex` (official OpenAI `codex app-server` JSON-RPC 2.0), and `antigravity` (official Google `agy acp` / `agy --print --output-format stream-json --sandbox`). Official authentication, sandboxes, and quotas are strictly respected; `claude_code` remains held pending official OSS integration terms. See [docs/runtime-orchestration.md](docs/runtime-orchestration.md)
 - **Sessions** — saved / restored per project; interrupted tasks can be resumed (tool calls that never ran are not re-run)
 
 ## Requirements
@@ -2467,6 +2468,7 @@ nvim -l scripts/screenshot.lua 80 24
 Design documents (in Japanese):
 
 - [docs/architecture.md](docs/architecture.md) — structure, events, state machine, safety model
+- [docs/runtime-orchestration.md](docs/runtime-orchestration.md) — Runtime-Agnostic Research & Development Orchestration (two-layer architecture, official adapters, A–H evaluation, terms compliance)
 - [docs/extension-design.md](docs/extension-design.md) — design & evaluation of Repository Intelligence, Minimal Harness, and Self-managed Context
 - [docs/manual.md](docs/manual.md) — user manual
 - [docs/ml-workflow.md](docs/ml-workflow.md) — step-by-step guide for ML projects (existing repository / from data only)

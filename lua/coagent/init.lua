@@ -135,10 +135,28 @@ function M.backend()
     else
       local Backend = require('coagent.backend.copilotchat')
       local ok, err = Backend.available()
-      if not ok then
-        notify(err, vim.log.levels.ERROR)
+      local default_rt = config.options.runtime and config.options.runtime.default or 'native'
+      if not ok and default_rt ~= 'native' then
+        -- Allow booting & orchestrating 100% without CopilotChat installed/authenticated
+        state.backend = {
+          unavailable_native = true,
+          default_model = function()
+            return default_rt
+          end,
+          models = function()
+            return {}
+          end,
+          cancel = function() end,
+          ask = function()
+            return nil, 'GitHub CopilotChat is unavailable (' .. tostring(err) .. '). Active runtime is `' .. tostring(default_rt) .. '`.'
+          end,
+        }
+      else
+        if not ok then
+          notify(err, vim.log.levels.ERROR)
+        end
+        state.backend = Backend.new({ hide_ui = config.options.hide_copilotchat_ui })
       end
-      state.backend = Backend.new({ hide_ui = config.options.hide_copilotchat_ui })
     end
   end
   return state.backend
@@ -231,7 +249,9 @@ local function set_controller(c)
   end)
   if config.options.usage.refresh_after_task then
     c.events:on('done', function()
-      M.refresh_usage()
+      if not c.runtime_id or c:runtime_id() == 'native' then
+        M.refresh_usage()
+      end
     end)
   end
   if old and old ~= c then
@@ -3046,6 +3066,7 @@ function M._carry(c)
     research = c.session.research and next(c.session.research) and vim.deepcopy(c.session.research) or nil,
     plotscope_enabled = c.session.plotscope_enabled,
     routing = c.session.routing and next(c.session.routing) and vim.deepcopy(c.session.routing) or nil,
+    runtime = c.session.runtime,
     root = c.ws.root,
     auto_enabled = c.permissions.auto_enabled,
     judge_enabled = c.permissions.judge_enabled,
@@ -3147,6 +3168,12 @@ function M._apply_carry(n, keep)
     n:set_routing(keep.routing)
     local rt = n:routing()
     table.insert(kept, 'routing ' .. tostring(rt.mode))
+  end
+  if keep.runtime and keep.runtime ~= ((cfg.runtime or {}).default or 'native') then
+    local ok_r = n:set_runtime(keep.runtime)
+    if ok_r then
+      table.insert(kept, 'runtime ' .. keep.runtime)
+    end
   end
   if #kept == 0 then
     return nil
@@ -4872,6 +4899,135 @@ function M.route(arg)
   end
 
   c:notice('warn', 'usage: /route [status | mode <disabled|observe|recommend|evaluate|adaptive> | models | recommend | eval [last|<id>] [model] [partial|branch|rescue|control] | budget | policy | rollback | reset | apply | discard]')
+  return false
+end
+
+--- `/runtime [status|native|codex|antigravity|default|<id> <task>]`:
+--- Inspect, switch, or run a one-off task on an official Execution Runtime.
+---@param arg string?
+---@param opts {range:integer[]?, open:boolean?}?
+---@return boolean?
+function M.runtime(arg, opts)
+  opts = opts or {}
+  local c = M.controller()
+  local Runtime = require('coagent.runtime')
+  local raw = vim.trim(arg or '')
+  if raw == 'status' then
+    local lines = { 'Execution Runtimes (active: ' .. tostring(c:runtime_id()) .. '):' }
+    for _, st in ipairs(c:runtime_status()) do
+      local flag = st.active and '* ' or '  '
+      local avail = st.held and 'HELD' or (st.available and 'available' or 'unavailable')
+      local ver = st.version and (' ' .. st.version) or ''
+      local caps = st.capabilities or {}
+      local cap_note = string.format(
+        'streaming=%s approvals=%s readonly=%s billing=%s',
+        tostring(caps.streaming == true),
+        tostring(caps.approval_events == true),
+        tostring(caps.readonly_enforcement == true),
+        tostring(st.billing_unit or 'unknown')
+      )
+      local extra = st.session_id and (' session=' .. tostring(st.session_id):sub(1, 14)) or ''
+      local reason = st.reason and (' — ' .. tostring(st.reason)) or ''
+      table.insert(lines, string.format('%s%-12s [%s%s] (%s)%s%s', flag, st.id, avail, ver, cap_note, extra, reason))
+    end
+    c:notice('info', table.concat(lines, '\n'))
+    return true
+  end
+
+  if raw == '' then
+    local statuses = c:runtime_status()
+    local items = {}
+    for _, st in ipairs(statuses) do
+      table.insert(items, st)
+    end
+    vim.ui.select(items, {
+      prompt = 'Execution Runtime (active: ' .. tostring(c:runtime_id()) .. ')',
+      format_item = function(st)
+        local group = st.id == 'native' and 'Native' or 'External'
+        local state_str = st.held and 'HELD' or (st.available and ('available' .. (st.version and (' ' .. st.version) or '')) or 'unavailable')
+        local mark = st.active and '* ' or '  '
+        return string.format('%s[%-8s] %-12s (%s) — %s', mark, group, st.id, state_str, tostring(st.label or st.id))
+      end,
+    }, function(choice)
+      if not choice then
+        return
+      end
+      local ok, err = c:set_runtime(choice.id)
+      if not ok then
+        c:notice('warn', '/runtime: ' .. tostring(err))
+      else
+        c:notice('info', choice.id == 'native'
+          and 'Execution runtime set to: native (coagent native harness / CopilotChat).'
+          or string.format(
+            'Execution runtime set to: %s (%s). Note: prompts, bounded Ledger digest, and direct read access to workspace `%s` are sent to/accessible by this official external runtime.',
+            choice.id,
+            tostring(choice.label or choice.id),
+            tostring(c.ws and c.ws.root or vim.fn.getcwd())
+          ))
+      end
+    end)
+    return true
+  end
+
+  local first, rest = raw:match('^(%S+)%s*(.*)$')
+  first = (first or ''):lower()
+  rest = vim.trim(rest or '')
+
+  if first == 'default' then
+    local ok, err = c:set_runtime(nil)
+    if not ok then
+      c:notice('warn', '/runtime: ' .. tostring(err))
+      return false
+    end
+    c:notice('info', 'Execution runtime reset to config default: ' .. tostring(c:runtime_id()))
+    return true
+  end
+
+  if Runtime.get(first) then
+    if rest == '' then
+      local ok, err = c:set_runtime(first)
+      if not ok then
+        c:notice('warn', '/runtime: ' .. tostring(err))
+        return false
+      end
+      local st = Runtime.probe(first, c.config)
+      c:notice('info', first == 'native'
+        and 'Execution runtime set to: native (coagent native harness / CopilotChat).'
+        or string.format(
+          'Execution runtime set to: %s (%s). Note: prompts, bounded Ledger digest, and direct workspace access to `%s` are handled by this official external runtime.',
+          first,
+          tostring(st.label or first),
+          tostring(c.ws and c.ws.root or vim.fn.getcwd())
+        ))
+      return true
+    end
+    -- One-off execution on `<runtime> <task>` without changing session default
+    if opts.open then
+      track_editor()
+      capture_selection(opts.range)
+      M.view():open()
+    end
+    c.source = source()
+    local sel = state.selection
+    state.selection = nil
+    local text = rest
+    if sel and opts.range and not text:find('#selection', 1, true) then
+      text = text .. ' #selection'
+    end
+    local ok, err = c:submit(text, {
+      runtime = first,
+      source = c.source,
+      selection = sel,
+      input = '/runtime ' .. raw,
+    })
+    if not ok then
+      c:notice('warn', '/runtime ' .. first .. ': ' .. tostring(err))
+      return false
+    end
+    return true
+  end
+
+  c:notice('warn', 'usage: /runtime [status | native | codex | antigravity | default | <id> <task>]')
   return false
 end
 

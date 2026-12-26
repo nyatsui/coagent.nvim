@@ -277,6 +277,16 @@ end, {
     return { 'log', 'clear' }
   end,
 })
+cmd('CoagentRuntime', function(a)
+  agent().runtime(a.args, { range = a.range > 0 and { a.line1, a.line2 } or nil, open = a.args:find('%s%S') ~= nil })
+end, {
+  nargs = '*',
+  range = true,
+  desc = 'Execution runtime: [status|native|codex|antigravity|default|<id> <task>]',
+  complete = function()
+    return { 'status', 'native', 'codex', 'antigravity', 'default' }
+  end,
+})
 cmd('CoagentModel', function()
   agent().select_model()
 end, {})

@@ -306,7 +306,11 @@ end
 
 ---@return string
 function Controller:model()
-  return self.session.model or self.config.model or self.backend:default_model() or 'gpt-4.1'
+  local rt = self:runtime_id()
+  if rt ~= 'native' then
+    return self.session.model or self.config.model or rt
+  end
+  return self.session.model or self.config.model or (self.backend and self.backend.default_model and self.backend:default_model()) or 'gpt-4.1'
 end
 
 --- Effective model roles (preset 'single' unless the user opted in).
@@ -416,7 +420,7 @@ function Controller:set_supervisor(enabled)
     return false, 'expected on, off, or default'
   end
   if enabled == true then
-    local why = Supervisor.problem(self:roles())
+    local why = Supervisor.problem(self:roles(), self)
     if why then
       return false, why
     end
@@ -678,11 +682,17 @@ function Controller:_routing_after_task(state, summary, t)
 
   local resolved_model = u.models and u.models[model_id] and u.models[model_id].resolved or nil
   local task_id = string.format('%s-T%d', tostring(self.session.id or 'ses'), #(self.session.checkpoints or {}))
+  local rt_id = t.runtime_id or self:runtime_id() or 'native'
+  local Runtime = require('coagent.runtime')
+  local rt_probe = Runtime.probe(rt_id, self.config)
   local actual = ledger:append({
     kind = 'actual',
     empirical = not non_model_failure,
     non_model_failure = non_model_failure or nil,
     purpose = 'primary',
+    runtime_id = rt_id,
+    runtime_version = t.runtime_version or rt_probe.version,
+    billing_unit = rt_probe.billing_unit or (rt_id == 'native' and 'copilot_credits' or 'external_unknown'),
     task_id = task_id,
     task_class = decision.task_class or 'general',
     difficulty = decision.difficulty or 'medium',
@@ -1099,6 +1109,441 @@ function Controller:set_model(model)
   self.events:emit('model', model)
 end
 
+--- Effective execution runtime ID for this session ('native' | 'codex' | 'antigravity' | ...).
+---@return string
+function Controller:runtime_id()
+  local id = self.session and self.session.runtime
+  if type(id) == 'string' and id ~= '' then
+    return id
+  end
+  local rcfg = self.config and self.config.runtime
+  if type(rcfg) == 'table' and type(rcfg.default) == 'string' and rcfg.default ~= '' then
+    return rcfg.default
+  end
+  return 'native'
+end
+
+--- Set the session's execution runtime (nil resets to config default).
+--- Refuses held or unknown runtimes. Never copies private session state across runtimes.
+---@param id string?
+---@return boolean ok, string? err
+function Controller:set_runtime(id)
+  local Runtime = require('coagent.runtime')
+  if id == nil or id == '' or id == 'default' then
+    self.session.runtime = nil
+    self.events:emit('runtime', self:runtime_id())
+    self:save()
+    return true
+  end
+  local rt = Runtime.get(id)
+  if not rt then
+    return false, 'unknown runtime: ' .. tostring(id)
+  end
+  if rt.held then
+    return false, rt.held_reason or (id .. ' runtime is held and cannot be enabled')
+  end
+  local ok_pol, reason = Runtime.check_policy(id, self.config, {
+    workspace_root = self.ws and self.ws.root or nil,
+  })
+  if not ok_pol then
+    return false, reason
+  end
+  self.session.runtime = id
+  self.events:emit('runtime', id)
+  self:save()
+  return true
+end
+
+--- Return the LLM backend used for headless orchestration calls (Prompt Director,
+--- Task Director, Graph Decision/Replan, Supervisor, Critic/Advisor, Review Gate).
+--- When an external runtime is active and `runtime.use_for_orchestration ~= false`,
+--- routes these calls through the external runtime so coagent operates with ZERO
+--- GitHub Copilot dependency.
+---@param rt_override string?
+---@return table backend
+function Controller:orchestration_backend(rt_override, opts)
+  opts = opts or {}
+  local rt_id = rt_override or (self.task and self.task.runtime_id) or self:runtime_id()
+  local rcfg = self.config and self.config.runtime or {}
+  if rt_id and rt_id ~= 'native' and rcfg.use_for_orchestration ~= false then
+    local Runtime = require('coagent.runtime')
+    local ws_root = self.ws and self.ws.root or nil
+    local strict_ro = opts.strict_readonly == true
+      or rcfg.strict_readonly_orchestration == true
+      or (self.permissions and self.permissions.mode == 'readonly')
+    local ok_pol, perr = Runtime.check_policy(rt_id, self.config, {
+      workspace_root = ws_root,
+      readonly = strict_ro,
+    })
+    if not ok_pol then
+      return {
+        is_runtime_bridge = true,
+        policy_blocked = true,
+        runtime_id = rt_id,
+        readonly_guarantee = 'refused',
+        models = function() return {} end,
+        cancel = function() end,
+        ask = function()
+          return nil, 'runtime policy blocked orchestration call for `' .. tostring(rt_id) .. '`: ' .. tostring(perr)
+        end,
+      }
+    end
+    return Runtime.ask_backend(rt_id, self.config, ws_root, { strict_readonly = strict_ro })
+  end
+  return self.backend
+end
+
+--- Probe and return status summaries for all registered runtimes.
+---@return table[]
+function Controller:runtime_status()
+  local Runtime = require('coagent.runtime')
+  local active = self:runtime_id()
+  local sessions = self.session and self.session.runtime_sessions or {}
+  local out = {}
+  for _, p in ipairs(Runtime.probe_all(self.config)) do
+    p.active = (p.id == active)
+    p.session_id = sessions[p.id]
+    table.insert(out, p)
+  end
+  return out
+end
+
+--- Execute a task through a non-native official external Agent Runtime.
+--- Outer coagent orchestration controls context packet, policy, approvals,
+--- workspace observation, and Evidence/Ledger recording; the external runtime
+--- runs its own inner agentic harness.
+---@param gen integer
+---@param rt_id string
+---@param text string
+---@param opts table
+function Controller:_run_external_runtime(gen, rt_id, text, opts)
+  local Runtime = require('coagent.runtime')
+  local rt = Runtime.get(rt_id)
+  if not rt then
+    self:_finish(gen, S.FAILED, { reason = 'runtime_error', message = 'unknown runtime: ' .. tostring(rt_id) })
+    return
+  end
+  local rcfg = (self.config and self.config.runtime) or {}
+  local effective_readonly = (opts.readonly == true) or (self.permissions and self.permissions.mode == 'readonly')
+  local ok_pol, pol_err = Runtime.check_policy(rt_id, self.config, {
+    readonly = effective_readonly,
+    workspace_root = self.ws and self.ws.root or nil,
+  })
+  if not ok_pol then
+    self:_finish(gen, S.FAILED, { reason = 'runtime_policy', message = pol_err or 'runtime blocked by policy' })
+    return
+  end
+
+  local cwd = (type(opts.workspace_root) == 'string' and opts.workspace_root ~= '') and opts.workspace_root or self.ws.root
+  local packet = Runtime.build_context_packet(self, text, {
+    max_bytes = tonumber(rcfg.max_context_bytes) or 12000,
+    share_ledger = rcfg.share_ledger ~= false,
+    share_experiments = rcfg.share_experiments ~= false,
+    task_spec = opts.task_spec,
+    goal = opts.goal,
+    extra = opts.extra,
+  })
+
+  if rcfg.confirm_external_context == true and not opts.confirmed_external_context then
+    local probe_st = Runtime.probe(rt_id, self.config)
+    local item = self:_add({
+      type = 'tool',
+      tool = 'external_context',
+      kind = 'other',
+      title = string.format('Send context & grant workspace access to %s (%s)', rt_id, tostring(probe_st.label or rt_id)),
+      status = 'awaiting_approval',
+      summary = string.format('%d bytes (%s) + direct workspace access to %s', packet.context_bytes or 0, table.concat(packet.shared_sources or {}, ', '), tostring(cwd)),
+      output = string.format(
+        'Destination runtime: %s (%s)\nWorkspace directly readable by external runtime: %s\n\n%s',
+        rt_id,
+        tostring(probe_st.label or rt_id),
+        tostring(cwd),
+        util.clip(packet.prompt or '(prompt only)', 2000)
+      ),
+      expanded = true,
+    })
+    local fut = async.future()
+    self.pending_approval = { item = item, future = fut, external = true }
+    self.machine:to(S.WAITING_APPROVAL, { item = item })
+    self.events:emit('approval_request', item)
+    local decision = fut.wait()
+    async.main()
+    if self.gen ~= gen then
+      return
+    end
+    local approved = type(decision) == 'table' and (decision.action == 'approve' or decision.action == 'approve_always')
+    item.status = approved and 'done' or 'denied'
+    item.expanded = false
+    self:_update(item)
+    if not approved then
+      self.task.denials = (self.task.denials or 0) + 1
+      self:_finish(gen, S.CANCELLED, { reason = 'denied', message = 'External runtime context transfer denied by user' })
+      return
+    end
+    self.machine:to(S.THINKING)
+  end
+
+  local snap_ws = cwd == self.ws.root and self.ws or require('coagent.tools.workspace').new(cwd)
+  local before_snap = Runtime.snapshot_workspace_files(snap_ws)
+
+  self.session.runtime_sessions = self.session.runtime_sessions or {}
+  local prev_sid = (not opts.fresh_session) and self.session.runtime_sessions[rt_id] or nil
+
+  local user_msg = {
+    role = 'user',
+    content = text,
+    from_user = not opts.generated or nil,
+    user_text = not opts.generated and text or nil,
+    runtime = rt_id,
+  }
+  table.insert(self.session.messages, user_msg)
+
+  local t = self.task
+  local probe_info = Runtime.probe(rt_id, self.config)
+  t.runtime_id = rt_id
+  t.runtime_version = probe_info.version
+  t.steps = (t.steps or 0) + 1
+
+  local assistant_item = nil
+  local streamed_chunks = {}
+  local done_future = async.future()
+  local handle = nil
+
+  local rt_task = {
+    prompt = packet.prompt,
+    cwd = cwd,
+    readonly = effective_readonly,
+    resume_session_id = prev_sid,
+    model = opts.model or (rcfg[rt_id] and rcfg[rt_id].model) or nil,
+    effort = opts.effort or (rcfg[rt_id] and rcfg[rt_id].effort) or nil,
+    timeout_ms = opts.timeout_ms or (rcfg[rt_id] and rcfg[rt_id].timeout_ms) or rcfg.default_timeout_ms or 300000,
+    graph_node_id = opts.graph_node_id,
+    context_packet = packet,
+  }
+  local rt_ctx = {
+    config = self.config,
+    cwd = cwd,
+    workspace_root = cwd,
+    workspace = snap_ws,
+    session = self.session,
+  }
+
+  local ok_start, start_res, start_err = pcall(rt.start, rt_task, rt_ctx, {
+    on_delta = function(chunk)
+      if self.gen ~= gen or type(chunk) ~= 'string' or chunk == '' then
+        return
+      end
+      table.insert(streamed_chunks, chunk)
+      if not assistant_item then
+        assistant_item = self:_add({
+          type = 'assistant',
+          text = chunk,
+          streaming = true,
+          runtime = rt_id,
+        })
+        if self.machine:can(S.STREAMING) then
+          self.machine:to(S.STREAMING)
+        end
+      else
+        assistant_item.text = assistant_item.text .. chunk
+        self.events:emit('assistant_delta', { item = assistant_item, delta = chunk })
+      end
+    end,
+    on_item = function(ev_or_kind, payload)
+      if self.gen ~= gen then
+        return
+      end
+      local ev = type(ev_or_kind) == 'table' and ev_or_kind or {
+        kind = tostring(ev_or_kind or 'runtime_event'),
+        title = type(payload) == 'table' and (payload.title or payload.type or payload.command) or tostring(ev_or_kind or 'activity'),
+        summary = type(payload) == 'table' and (payload.summary or payload.status or payload.command) or '',
+        detail = type(payload) == 'table' and vim.json.encode(payload) or tostring(payload or ''),
+      }
+      t.tool_calls = (t.tool_calls or 0) + 1
+      self:_add({
+        type = 'tool',
+        tool = tostring(ev.kind or 'runtime_event'),
+        kind = 'other',
+        title = string.format('[%s] %s', rt_id, tostring(ev.title or ev.kind or 'activity')),
+        status = ev.status == 'running' and 'running' or (ev.status == 'failed' and 'error' or 'done'),
+        summary = util.clip(tostring(ev.summary or ev.detail or ''), 160),
+        output = ev.detail and util.redact(tostring(ev.detail)) or nil,
+      })
+    end,
+    on_approval = function(req, respond)
+      if self.gen ~= gen then
+        respond(false, 'task cancelled')
+        return
+      end
+      -- NEVER auto-approve external runtime approval requests; always route to user UI
+      -- with per-request correlation ID and safe decline on approval timeout.
+      local req_id = tostring(req.id or ('ext-req-' .. tostring(util.now())))
+      local responded = false
+      local function safe_respond(ok_flag, why)
+        if responded then
+          return
+        end
+        responded = true
+        respond(ok_flag, why)
+      end
+      local item = self:_add({
+        type = 'tool',
+        tool = tostring(req.kind or 'runtime_approval'),
+        kind = req.kind == 'fileChange' and 'write' or 'exec',
+        title = string.format('[%s approval #%s] %s', rt_id, req_id, tostring(req.title or req.command or req.kind or 'action')),
+        status = 'awaiting_approval',
+        summary = util.clip(tostring(req.command or req.detail or ''), 160),
+        output = req.detail and util.redact(tostring(req.detail)) or nil,
+        expanded = true,
+      })
+      local fut = async.future()
+      self.pending_approval = { item = item, future = fut, external = true, request_id = req_id }
+      self.machine:to(S.WAITING_APPROVAL, { item = item })
+      self.events:emit('approval_request', item)
+      local approval_timeout = tonumber((rcfg[rt_id] and rcfg[rt_id].approval_timeout_ms) or rcfg.approval_timeout_ms) or 120000
+      local ap_timer = nil
+      if approval_timeout > 0 then
+        ap_timer = vim.defer_fn(function()
+          if responded then
+            return
+          end
+          if self.pending_approval and self.pending_approval.request_id == req_id then
+            self.pending_approval = nil
+          end
+          fut.resolve({ action = 'deny', reason = 'approval timed out (auto-declined safely)' })
+        end, approval_timeout)
+      end
+      async.run(function()
+        local decision = fut.wait()
+        async.main()
+        if ap_timer and not ap_timer:is_closing() then
+          ap_timer:stop()
+          ap_timer:close()
+        end
+        local approved = type(decision) == 'table' and (decision.action == 'approve' or decision.action == 'approve_always')
+        item.status = approved and 'done' or 'denied'
+        item.expanded = false
+        self:_update(item)
+        if not approved then
+          t.denials = (t.denials or 0) + 1
+        end
+        if self.gen == gen and self.machine.current == S.WAITING_APPROVAL then
+          self.machine:to(S.THINKING)
+        end
+        safe_respond(approved, type(decision) == 'table' and decision.reason or (approved and 'approved' or 'denied'))
+      end)
+    end,
+    on_usage = function(u)
+      if self.gen ~= gen or type(u) ~= 'table' then
+        return
+      end
+      t.runtime_usage = u
+    end,
+    on_done = function(result)
+      done_future.resolve(result)
+    end,
+  })
+
+  if not ok_start or not start_res then
+    self:_finish(gen, S.FAILED, {
+      reason = 'runtime_start_failed',
+      message = string.format('%s failed to start: %s', rt_id, tostring(start_err or start_res)),
+    })
+    return
+  end
+
+  handle = start_res
+  self.cancel_fn = function()
+    if type(handle) == 'table' and type(handle.cancel) == 'function' then
+      pcall(handle.cancel)
+    elseif type(rt.cancel) == 'function' then
+      pcall(rt.cancel, handle)
+    end
+  end
+
+  local raw_result = done_future.wait()
+  async.main()
+  self.cancel_fn = nil
+  if self.gen ~= gen then
+    return
+  end
+
+  local res = Runtime.normalize_result(raw_result, rt_id)
+  t.runtime_result = res
+  t.runtime_version = res.version or t.runtime_version
+  t.runtime_session_id = res.session_id
+  if res.session_id and res.session_id ~= '' then
+    self.session.runtime_sessions[rt_id] = res.session_id
+  end
+
+  local after_snap = Runtime.snapshot_workspace_files(snap_ws)
+  local snap_diff = Runtime.diff_workspace_snapshots(before_snap, after_snap)
+  local diff_files = snap_diff.all or {}
+  t.external_diff_files = diff_files
+  if #diff_files > 0 then
+    t.edit_seq = (t.seq or 0) + 1
+    t.seq = t.edit_seq
+  end
+
+  -- Record token usage ONLY when explicitly reported (never fabricate 0 for unknown usage)
+  if res.usage and res.usage.unknown ~= true and (tonumber(res.usage.input_tokens) or tonumber(res.usage.output_tokens) or tonumber(res.usage.total_tokens)) then
+    local used_model = res.model or rt_task.model or rt_id
+    self:_record_role('builder', used_model, {
+      model = used_model,
+      usage = {
+        input_tokens = tonumber(res.usage.input_tokens) or 0,
+        output_tokens = tonumber(res.usage.output_tokens) or 0,
+        cached_tokens = tonumber(res.usage.cached_tokens) or 0,
+        total_tokens = tonumber(res.usage.total_tokens) or ((tonumber(res.usage.input_tokens) or 0) + (tonumber(res.usage.output_tokens) or 0)),
+      },
+    })
+  end
+
+  local reply_text = (res.text and res.text ~= '') and res.text or table.concat(streamed_chunks)
+  if assistant_item then
+    assistant_item.text = reply_text ~= '' and reply_text or assistant_item.text
+    assistant_item.streaming = false
+    self:_update(assistant_item)
+  elseif reply_text ~= '' then
+    assistant_item = self:_add({
+      type = 'assistant',
+      text = reply_text,
+      streaming = false,
+      runtime = rt_id,
+    })
+  end
+  if reply_text ~= '' then
+    table.insert(self.session.messages, {
+      role = 'assistant',
+      content = reply_text,
+      runtime = rt_id,
+    })
+  end
+
+  local final_state = S.COMPLETED
+  local info = { runtime_id = rt_id, runtime_session_id = res.session_id }
+  if res.status == 'cancelled' then
+    final_state = S.CANCELLED
+    info.reason = 'cancelled'
+    info.message = res.error or 'Cancelled'
+  elseif res.status == 'rate_limited' or res.rate_limited == true then
+    final_state = S.PAUSED
+    info.reason = 'rate_limited'
+    info.message = res.error or (rt_id .. ' rate/quota limit reached (official limit respected)')
+    self:notice('warn', info.message)
+  elseif res.status == 'timeout' then
+    final_state = S.FAILED
+    info.reason = 'timeout'
+    info.message = res.error or (rt_id .. ' timed out')
+  elseif res.status ~= 'completed' then
+    final_state = S.FAILED
+    info.reason = 'runtime_error'
+    info.message = res.error or (rt_id .. ' returned status: ' .. tostring(res.status))
+  end
+
+  self:_finish(gen, final_state, info)
+end
+
 ------------------------------------------------------------------------------
 -- Items / events helpers
 ------------------------------------------------------------------------------
@@ -1166,12 +1611,24 @@ function Controller:submit(text, opts)
     end
   end
   if self:busy() then
-    if opts.plan or opts.plan_approved or opts.skill or opts.strong or opts.final_check or opts.supervisor ~= nil or opts.director ~= nil then
+    if opts.plan or opts.plan_approved or opts.skill or opts.strong or opts.final_check or opts.supervisor ~= nil or opts.director ~= nil or opts.runtime ~= nil then
       return false, 'the agent is busy; wait for it or stop it first (<C-c>)'
     end
     -- Follow-up while the agent works: delivered at the next step boundary
     -- (never interrupting a running tool or an approval prompt).
     return self:_enqueue(text, opts)
+  end
+  local effective_rt = opts.runtime or self:runtime_id()
+  if effective_rt and effective_rt ~= 'native' then
+    local Runtime = require('coagent.runtime')
+    local effective_readonly = (opts.readonly == true) or (self.permissions and self.permissions.mode == 'readonly')
+    local ok_pol, pol_err = Runtime.check_policy(effective_rt, self.config, {
+      readonly = effective_readonly,
+      workspace_root = self.ws and self.ws.root or nil,
+    })
+    if not ok_pol then
+      return false, pol_err
+    end
   end
   local strong
   if opts.strong then
@@ -1190,7 +1647,7 @@ function Controller:submit(text, opts)
     end
   end
   if opts.supervisor == true then
-    local why = Supervisor.problem(self:roles())
+    local why = Supervisor.problem(self:roles(), self)
     if why then
       return false, why
     end
@@ -1463,6 +1920,9 @@ function Controller:submit(text, opts)
         self:_finish_now(S.PAUSED, { reason = 'limit', message = tostring(gres.reason or 'budget limit reached before Task Director') })
         return
       elseif gres.action == 'graph' and gres.graph then
+        if effective_rt and effective_rt ~= 'native' and not gres.graph.default_runtime then
+          gres.graph.default_runtime = effective_rt
+        end
         local init_usage = self.task and self.task.usage and vim.deepcopy(self.task.usage) or nil
         local gmode = TaskDirector.mode(self, { graph_mode = opts.graph_mode })
         self:_finish_now(S.COMPLETED, { reason = 'graph_started', graph_started = true })
@@ -1498,6 +1958,16 @@ function Controller:submit(text, opts)
         task_spec = director_spec,
         approved_plan = approved and approved.text or nil,
       })
+    end
+    -- Dispatch to external Execution Runtime AFTER Prompt Director / Task Director
+    -- so Directors & Task Graph work identically with ZERO GitHub Copilot calls!
+    if effective_rt and effective_rt ~= 'native' then
+      local ext_opts = vim.tbl_extend('force', {}, opts, {
+        task_spec = director_spec or opts.task_spec,
+        extra = director_guidance and ((opts.extra and (opts.extra .. '\n\n') or '') .. director_guidance) or opts.extra,
+      })
+      self:_run_external_runtime(gen, effective_rt, clean ~= '' and clean or text, ext_opts)
+      return
     end
     -- Explicit per-task Execution Profile override (e.g. counterfactual branch eval)
     if type(opts.execution_profile) == 'table' then
@@ -1661,10 +2131,12 @@ function Controller:submit(text, opts)
     suppress_supervisor = opts.suppress_supervisor or nil,
     graph_node_id = opts.graph_node_id or nil,
     graph_instance_id = opts.graph_instance_id or nil,
+    runtime_id = effective_rt ~= 'native' and effective_rt or nil,
     node_budget = opts.node_budget or nil,
     require_verification = opts.require_verification or nil,
     multi_perspective_review = opts.multi_perspective_review or nil,
     skip_routing_telemetry = opts.skip_routing_telemetry or nil,
+    on_done = opts.on_done or nil,
   })
 end
 
@@ -2553,7 +3025,7 @@ function Controller:_summarize(from, upto, model, effort)
   local transcript = context.transcript(msgs, from, upto, prev and prev.content, self:_archiver(), kept)
   local target, cap = self:_summary_length(transcript)
   local head = string.format('Length: at most about %d tokens (roughly %d English words); shorter when there is less worth keeping.\n\n# Transcript\n\n', target, math.floor(target * 0.75))
-  local res, err = self.backend:ask({
+  local res, err = self:orchestration_backend():ask({
     messages = { { role = 'user', content = head .. transcript } },
     system_prompt = Controller.SUMMARY_PROMPT,
     tools = {},
@@ -3338,7 +3810,7 @@ function Controller:_review_progress_at_limit(gen, kind, message)
   local input = table.concat(body, '\n')
   local model = (sup_lim and sup_lim.model) or l.review_model or (self.config.judge or {}).model or self:model()
   local role = (sup_lim and sup_lim.role) or 'progress'
-  local res, err = self.backend:ask({
+  local res, err = self:orchestration_backend():ask({
     messages = { { role = 'user', content = input } },
     system_prompt = Controller.PROGRESS_PROMPT,
     tools = {},
@@ -5783,7 +6255,7 @@ function Controller:_verification()
     end
   end
   if not last then
-    return { status = 'unverified' }
+    return { status = 'unverified', external_runtime = (t.runtime_id and t.runtime_id ~= 'native') or nil }
   end
   return { status = last.ok and 'verified' or 'failed', command = last.command, summary = last.summary }
 end
@@ -5835,6 +6307,10 @@ function Controller:_finish_now(state, info)
     director_clarify = info.director_clarify or nil,
     graph_started = info.graph_started or nil,
     graph_node_id = t.graph_node_id or nil,
+    runtime_id = t.runtime_id or self:runtime_id(),
+    runtime_version = t.runtime_version or nil,
+    runtime_session_id = t.runtime_session_id or nil,
+    external_diff_files = (t.external_diff_files and #t.external_diff_files > 0) and t.external_diff_files or nil,
   }
   -- Keep zero overhead and zero extra session state when both evidence_loop and graph are disabled
   local el_on = type(self.config.evidence_loop) == 'table' and self.config.evidence_loop.enabled == true

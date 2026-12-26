@@ -842,7 +842,15 @@ function M.audit(ledger, opts, cb)
       local RL = require('coagent.agent.research_ledger')
       knowledge_audit = RL.audit_integrity(ledger, opts.experiments)
     end
-    return merged_cands, exp_audit, knowledge_audit
+    local runtime_audit = M.runtime_audit(ledger, {
+      analysis = analysis,
+      experiments = opts.experiments,
+      ctrl = ledger.ctrl,
+      session = opts.session or (ledger.ctrl and ledger.ctrl.session) or nil,
+      routing_ledger = opts.routing_ledger or (ledger.ctrl and ledger.ctrl.routing_ledger) or nil,
+      runtime_edits = opts.runtime_edits,
+    })
+    return merged_cands, exp_audit, knowledge_audit, runtime_audit
   end
 
   -- Local-only static audit (0 LLM requests, synchronous, no job lock needed)
@@ -861,7 +869,7 @@ function M.audit(ledger, opts, cb)
       similarity_threshold = cfg.similarity_threshold or 0.45,
       cache_path = cache_path,
     })
-    local candidates, exp_audit, knowledge_audit = run_extended_pillars(analysis)
+    local candidates, exp_audit, knowledge_audit, runtime_audit = run_extended_pillars(analysis)
     ledger:snapshot('audit --local' .. (rel_scope and (' ' .. rel_scope) or ''))
     local proposed = CA.format_local_audit_sections(analysis, scope_label)
 
@@ -897,6 +905,13 @@ function M.audit(ledger, opts, cb)
       for i = 1, math.min(#knowledge_audit.issues, 8) do
         local iss = knowledge_audit.issues[i]
         table.insert(extra_recs, string.format('  * [%s] %s: %s', tostring(iss.kind or 'issue'), tostring(iss.id or ''), tostring(iss.reason or iss.message or '')))
+      end
+    end
+    if runtime_audit and #(runtime_audit.issues or {}) > 0 then
+      table.insert(extra_recs, string.format('- **Runtime-Aware Audit (`runtime_audit`)**: %d issue(s) across runtimes:', #runtime_audit.issues))
+      for i = 1, math.min(#runtime_audit.issues, 10) do
+        local ri = runtime_audit.issues[i]
+        table.insert(extra_recs, string.format('  * [%s/%s] %s', tostring(ri.severity or 'warn'), tostring(ri.kind), tostring(ri.reason)))
       end
     end
     if #extra_recs > 0 then
@@ -974,7 +989,7 @@ function M.audit(ledger, opts, cb)
       similarity_threshold = cfg.similarity_threshold or 0.45,
       cache_path = cache_path,
     })
-    local candidates, exp_audit, knowledge_audit = run_extended_pillars(analysis)
+    local candidates, exp_audit, knowledge_audit, runtime_audit = run_extended_pillars(analysis)
     local deep_targets = {}
     if opts.deep then
       for i = 1, math.min(#candidates, 6) do
@@ -1762,6 +1777,240 @@ function M.check(ledger, opts)
     stale = stale,
     summary_lines = lines,
   }, nil
+end
+
+--- Runtime-Aware Ledger Audit (Phase 8, 0 LLM calls, strictly read-only).
+--- Checks all 8 cross-runtime hygiene & consistency invariants:
+---   1. Cross-runtime code duplication
+---   2. Duplicate experiments across runtimes
+---   3. Cross-runtime knowledge contradictions
+---   4. Unverified self-reported external runtime results
+---   5. Context inflation (oversized digest / repeated blocks)
+---   6. Conflicting edits to the same file across runtimes
+---   7. Under-verified critical changes from external runtimes
+---   8. Runtime lock-in (active external session state unrecorded in Ledger)
+---@param ledger Coagent.Ledger
+---@param opts {analysis:table?, experiments:table?, ctrl:table?, session:table?, routing_ledger:table?, runtime_edits:table[]?, max_context_bytes:integer?}?
+---@return {issues:table[], summary:table}
+function M.runtime_audit(ledger, opts)
+  opts = opts or {}
+  local issues = {}
+  local function add(kind, severity, reason, meta)
+    table.insert(issues, {
+      kind = kind,
+      severity = severity or 'warn',
+      reason = reason,
+      meta = meta,
+    })
+  end
+
+  local RL = require('coagent.agent.research_ledger')
+  local session = opts.session or (opts.ctrl and opts.ctrl.session) or nil
+  local cfg_rt = opts.ctrl and opts.ctrl.config and opts.ctrl.config.runtime or {}
+  local max_ctx = tonumber(opts.max_context_bytes) or tonumber(cfg_rt.max_context_bytes) or 12000
+
+  -- Gather file -> set of runtimes from explicit runtime_edits or graph instances
+  local file_runtimes = {}
+  local function note_edit(path, rt_id, verified)
+    if type(path) ~= 'string' or path == '' then
+      return
+    end
+    local r = tostring(rt_id or 'native')
+    file_runtimes[path] = file_runtimes[path] or { runtimes = {}, verified = false }
+    file_runtimes[path].runtimes[r] = true
+    if verified then
+      file_runtimes[path].verified = true
+    end
+  end
+
+  for _, ed in ipairs(opts.runtime_edits or {}) do
+    if type(ed) == 'table' then
+      note_edit(ed.path, ed.runtime_id or ed.runtime, ed.verified == true)
+    end
+  end
+  if session and type(session.graph_state) == 'table' then
+    for _, inst in ipairs(session.graph_state.instances or {}) do
+      local r = inst.runtime_id or 'native'
+      local res = inst.result
+      local ver = res and res.verification_status == 'passed' and res.objective_verified == true
+      for _, f in ipairs((res and res.external_diff_files) or {}) do
+        local p = type(f) == 'table' and f.path or tostring(f)
+        note_edit(p, r, ver)
+      end
+    end
+  end
+  if session and type(session.items) == 'table' then
+    for _, it in ipairs(session.items) do
+      if it.type == 'summary' and it.runtime_id and it.runtime_id ~= 'native' and type(it.external_diff_files) == 'table' then
+        local ver = it.verification and it.verification.status == 'verified'
+        for _, f in ipairs(it.external_diff_files) do
+          local p = type(f) == 'table' and f.path or tostring(f)
+          note_edit(p, it.runtime_id, ver)
+        end
+      end
+    end
+  end
+
+  -- 1. Cross-runtime code duplication
+  if type(opts.analysis) == 'table' then
+    for _, cl in ipairs(opts.analysis.clusters or {}) do
+      local rts = {}
+      for _, f in ipairs(cl.files or {}) do
+        local info = file_runtimes[f]
+        if info then
+          for r in pairs(info.runtimes) do
+            rts[r] = true
+          end
+        end
+      end
+      local rt_list = vim.tbl_keys(rts)
+      if #rt_list > 1 then
+        table.sort(rt_list)
+        add('cross_runtime_code_duplication', 'warn',
+          string.format('similar-code cluster #%s spans multiple runtimes (%s): %s', tostring(cl.id), table.concat(rt_list, ', '), table.concat(cl.files or {}, ', ')),
+          { files = cl.files, runtimes = rt_list })
+      end
+    end
+  end
+
+  -- 2. Duplicate experiments across runtimes
+  if opts.experiments and opts.experiments.list then
+    local seen_exp = {}
+    for _, e in ipairs(opts.experiments:list() or {}) do
+      local m = e.manifest or {}
+      local r = e.runtime or (m.execution and m.execution.runtime) or 'native'
+      local code_h = (m.source and m.source.snapshot_hash) or e.diff_hash or e.head or ''
+      local sig = string.format('%s|%s|%s', tostring(e.command or ''), vim.json.encode(e.settings or {}), tostring(code_h))
+      local prev = seen_exp[sig]
+      if prev and prev.runtime ~= r then
+        add('cross_runtime_duplicate_experiment', 'warn',
+          string.format('EXP-#%d (%s) duplicates EXP-#%d (%s) across runtimes', e.id, r, prev.id, prev.runtime),
+          { exp_ids = { prev.id, e.id }, runtimes = { prev.runtime, r } })
+      elseif not prev then
+        seen_exp[sig] = { id = e.id, runtime = r }
+      end
+    end
+  end
+
+  -- 3 & 4. Cross-runtime knowledge contradictions + unverified external runtime results
+  local research_raw = ledger and ledger.read and ledger:read('research') or ''
+  local ledger_mentions_session = {}
+  if type(research_raw) == 'string' and research_raw ~= '' then
+    local claims = RL.list(ledger, 'claim') or {}
+    local evs = RL.list(ledger, 'evidence') or {}
+    for _, ev in ipairs(evs) do
+      local f = ev.fields or {}
+      local r = f.runtime or ''
+      local rs = f.runtime_session or ''
+      if rs ~= '' then
+        ledger_mentions_session[rs] = true
+      end
+      local is_ext = (r ~= '' and r ~= 'native') or (f.trust == 'observed_by_external_runtime')
+      if is_ext and f.verification ~= 'verified' then
+        add('unverified_external_result', 'warn',
+          string.format('%s from external runtime (%s) is not objectively verified (verification=%s)', tostring(ev.id), r ~= '' and r or 'external', tostring(f.verification or 'unverified')),
+          { id = ev.id, runtime = r })
+      end
+    end
+    for _, c in ipairs(claims) do
+      local f = c.fields or {}
+      local r = f.runtime or ''
+      if r ~= '' and r ~= 'native' and (f.status == 'unverified' or f.trust == 'observed_by_external_runtime' or f.trust == 'report_claimed') and f.status ~= 'supported' then
+        add('unverified_external_result', 'info',
+          string.format('%s attributed to external runtime (%s) remains unverified (status=%s)', tostring(c.id), r, tostring(f.status or 'unverified')),
+          { id = c.id, runtime = r })
+      end
+    end
+    for i = 1, #claims do
+      for j = i + 1, #claims do
+        local a, b = claims[i], claims[j]
+        local ra = (a.fields and a.fields.runtime) or ''
+        local rb = (b.fields and b.fields.runtime) or ''
+        if ra ~= '' and rb ~= '' and ra ~= rb then
+          local rel = RL.classify_claim_pair and RL.classify_claim_pair(a, b) or nil
+          if rel == 'contradictory' or rel == 'conflict' then
+            add('cross_runtime_knowledge_contradiction', 'warn',
+              string.format('%s (%s) contradicts %s (%s)', tostring(a.id), ra, tostring(b.id), rb),
+              { ids = { a.id, b.id }, runtimes = { ra, rb } })
+          end
+        end
+      end
+    end
+  end
+
+  -- 5. Context inflation
+  if ledger and ledger.exists and ledger:exists() then
+    local ok_d, rdig = pcall(RL.digest, ledger, { max_bytes = max_ctx * 2 })
+    if ok_d and type(rdig) == 'string' and #rdig > max_ctx then
+      add('context_inflation', 'warn',
+        string.format('Research Ledger digest (%d bytes) exceeds runtime.max_context_bytes (%d); trim or normalize ledger entries', #rdig, max_ctx),
+        { bytes = #rdig, limit = max_ctx })
+    end
+  end
+  if session and type(session.messages) == 'table' then
+    local seen_blocks, dup_blocks = {}, 0
+    for _, m in ipairs(session.messages) do
+      if type(m.content) == 'string' and #m.content > 2000 then
+        local h = util.sha256(m.content)
+        if seen_blocks[h] then
+          dup_blocks = dup_blocks + 1
+        else
+          seen_blocks[h] = true
+        end
+      end
+    end
+    if dup_blocks > 0 then
+      add('context_inflation', 'info',
+        string.format('detected %d repeated large prompt/context block(s) in session history', dup_blocks),
+        { duplicate_blocks = dup_blocks })
+    end
+  end
+
+  -- 6 & 7. Conflicting edits across runtimes & under-verified critical changes
+  for path, info in pairs(file_runtimes) do
+    local rts = vim.tbl_keys(info.runtimes)
+    if #rts > 1 then
+      table.sort(rts)
+      add('conflicting_runtime_edits', 'warn',
+        string.format('file `%s` was modified by multiple runtimes (%s) — review diff & run verification', path, table.concat(rts, ', ')),
+        { path = path, runtimes = rts })
+    end
+    local has_ext = false
+    for r in pairs(info.runtimes) do
+      if r ~= 'native' then
+        has_ext = true
+        break
+      end
+    end
+    if has_ext and not info.verified then
+      add('under_verified_critical_change', 'warn',
+        string.format('external runtime modified `%s` without subsequent deterministic verification', path),
+        { path = path, runtimes = rts })
+    end
+  end
+
+  -- 8. Runtime lock-in (external runtime sessions active without Ledger traceability)
+  if session and type(session.runtime_sessions) == 'table' then
+    for r_id, sid in pairs(session.runtime_sessions) do
+      if r_id ~= 'native' and type(sid) == 'string' and sid ~= '' and not ledger_mentions_session[sid] then
+        add('runtime_lock_in', 'info',
+          string.format('external runtime `%s` has active session (%s) with no durable Research Ledger entry — record findings in Ledger so work stays runtime-agnostic', r_id, sid:sub(1, 16)),
+          { runtime = r_id, session_id = sid })
+      end
+    end
+  end
+
+  local by_kind = {}
+  for _, iss in ipairs(issues) do
+    by_kind[iss.kind] = (by_kind[iss.kind] or 0) + 1
+  end
+  return {
+    issues = issues,
+    summary = {
+      total = #issues,
+      by_kind = by_kind,
+    },
+  }
 end
 
 return M

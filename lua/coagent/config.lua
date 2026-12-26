@@ -1163,6 +1163,47 @@ local defaults = {
     table_row_separator = false, -- false | true | 'auto' (thin ├─┼─┤ between table rows in rich markdown)
   },
 
+  -- Execution Runtimes (two-layer orchestration: outer coagent loop + pluggable inner runtime).
+  -- 'native' preserves the existing coagent harness + GitHub Copilot backend unchanged.
+  -- External runtimes use ONLY official CLI/protocol surfaces and official auth/sandboxes.
+  runtime = {
+    default = 'native', -- 'native' | 'codex' | 'antigravity'
+    allowed_runtimes = nil, -- optional global allowlist of permitted external runtime IDs (nil = all enabled non-held)
+    -- Per-project runtime policies keyed by workspace root prefix (longest match wins).
+    -- Example: { ['/path/to/company/repo'] = { allowed_runtimes = { 'native' } } }
+    project_policies = {},
+    use_for_orchestration = true, -- when an external runtime is active, route Director/Graph/Supervisor/Critic LLM calls through it (0 Copilot calls)
+    strict_readonly_orchestration = false, -- when true, refuse orchestration judgment calls on runtimes without OS/sandbox readonly_enforcement (instead of best-effort isolated cwd)
+    share_ledger = true, -- send bounded redacted Research/Project Ledger digest to external runtimes
+    share_experiments = true, -- include concise recent experiment index in external context packet
+    max_context_bytes = 12000, -- strict cap on context packet sent to an external runtime
+    confirm_external_context = false, -- when true, ask before sending workspace/ledger context to external runtime
+    approval_timeout_ms = 120000, -- auto-decline external runtime approval requests safely after this timeout
+    default_timeout_ms = 300000, -- 5 min default timeout per external runtime turn
+    routing_policy = 'manual', -- 'manual' | 'fixed_graph' | 'node_specified' | 'capability_based' | 'empirical_assisted' | 'independent_verification'
+    codex = {
+      enabled = true,
+      cmd = 'codex',
+      args = { 'app-server' },
+      sandbox = 'workspace-write', -- 'read-only' | 'workspace-write'
+      approval_policy = 'on-request', -- NEVER auto-approve by default
+      model = nil,
+      timeout_ms = 300000,
+    },
+    antigravity = {
+      enabled = true,
+      cmd = 'agy',
+      transport = 'auto', -- 'auto' (ACP if supported, else stream-json CLI) | 'acp' | 'stream_json'
+      sandbox = true, -- official --sandbox flag
+      model = nil,
+      effort = nil,
+      timeout_ms = 300000,
+    },
+    claude_code = {
+      enabled = false, -- held pending Anthropic OSS integration terms verification
+    },
+  },
+
   -- Keymaps. Set any to false to disable. Panel keys are buffer-local.
   keymaps = {
     global = {
@@ -1302,6 +1343,12 @@ function M.setup(opts)
   end
   if opts and opts.routing and opts.routing.allowed_models then
     M.options.routing.allowed_models = opts.routing.allowed_models
+  end
+  if opts and opts.runtime and opts.runtime.allowed_runtimes then
+    M.options.runtime.allowed_runtimes = opts.runtime.allowed_runtimes
+  end
+  if opts and opts.runtime and opts.runtime.codex and opts.runtime.codex.args then
+    M.options.runtime.codex.args = opts.runtime.codex.args
   end
   if opts and opts.auto and opts.auto.protected_globs then
     M.options.auto.protected_globs = opts.auto.protected_globs

@@ -334,13 +334,54 @@ function M.changes(handle)
   }
 end
 
---- Apply verified changes from an isolated rescue branch to the live workspace.
---- Conflict-safe: verifies that no target file in `handle.root` diverged since
---- the snapshot baseline (unless `opts.force == true`), and optionally writes
---- backups of overwritten live files under `<state>/coagent/rescue_backups/`.
+--- Inspect live workspace conflicts (both on-disk drift since snapshot baseline
+--- AND unsaved modified Neovim buffers) BEFORE mutating any live file.
 ---@param handle table
 ---@param change_info {changed_files:string[], deleted_files:string[]}?
----@param opts {force:boolean?, backup:boolean?, backup_dir:string?}?
+---@return string[] conflicts, string[] unsaved_buffers
+function M.check_live_conflicts(handle, change_info)
+  local conflicts, unsaved = {}, {}
+  if not handle or not handle.root then
+    return conflicts, unsaved
+  end
+  change_info = change_info or M.changes(handle)
+  local base = handle.baseline_hashes or {}
+  local util = require('coagent.core.util')
+  local all_targets = {}
+  for _, rel in ipairs(change_info.changed_files or {}) do
+    table.insert(all_targets, rel)
+  end
+  for _, rel in ipairs(change_info.deleted_files or {}) do
+    table.insert(all_targets, rel)
+  end
+  for _, rel in ipairs(all_targets) do
+    if not rel:match('^%.coagent/') and not rel:find('%.%.', 1, false) then
+      local abs = handle.root .. '/' .. rel
+      local live_data = read_bytes(abs)
+      local live_hash = live_data ~= nil and vim.fn.sha256(live_data) or nil
+      if live_hash ~= base[rel] then
+        table.insert(conflicts, rel)
+      end
+      local buf = util.find_buf(abs)
+      if buf and vim.bo[buf].modified then
+        table.insert(unsaved, rel)
+      end
+    end
+  end
+  return conflicts, unsaved
+end
+
+--- Apply verified changes from an isolated rescue/graph branch to the live workspace.
+--- Transactional & conflict-safe:
+---   1. Refuses if any target file in `handle.root` diverged on disk since the
+---      snapshot baseline OR has unsaved edits in a Neovim buffer (unless `opts.force == true`).
+---   2. Records pre-apply snapshots of every touched file and AUTOMATICALLY ROLLS
+---      BACK every already-written/deleted file if an I/O error occurs mid-apply.
+---   3. Returns a `rollback()` closure in `meta` so multi-branch callers can roll
+---      back earlier branches atomically if a subsequent branch fails.
+---@param handle table
+---@param change_info {changed_files:string[], deleted_files:string[]}?
+---@param opts {force:boolean?, backup:boolean?, backup_dir:string?, write_fn:fun(path:string, data:string):boolean?}?
 ---@return boolean ok, string? err, table? meta
 function M.apply_to_live(handle, change_info, opts)
   opts = opts or {}
@@ -348,43 +389,39 @@ function M.apply_to_live(handle, change_info, opts)
     return false, 'invalid worktree handle'
   end
   change_info = change_info or M.changes(handle)
-  local base = handle.baseline_hashes or {}
 
-  -- Pre-flight conflict check: refuse if live workspace diverged from snapshot baseline
+  -- Pre-flight conflict check: refuse if live workspace diverged OR has unsaved buffers
   if not opts.force then
-    local conflicts = {}
-    local all_targets = {}
-    for _, rel in ipairs(change_info.changed_files or {}) do
-      table.insert(all_targets, rel)
-    end
-    for _, rel in ipairs(change_info.deleted_files or {}) do
-      table.insert(all_targets, rel)
-    end
-    for _, rel in ipairs(all_targets) do
-      if not rel:match('^%.coagent/') and not rel:find('%.%.', 1, false) then
-        local live_data = read_bytes(handle.root .. '/' .. rel)
-        local live_hash = live_data ~= nil and vim.fn.sha256(live_data) or nil
-        if live_hash ~= base[rel] then
-          table.insert(conflicts, rel)
-        end
-      end
+    local conflicts, unsaved = M.check_live_conflicts(handle, change_info)
+    if #unsaved > 0 then
+      return false, 'live_unsaved_buffer: unsaved buffer(s) in live workspace (' .. table.concat(unsaved, ', ') .. ')'
     end
     if #conflicts > 0 then
       return false, 'live_conflict: live workspace modified since snapshot (' .. table.concat(conflicts, ', ') .. ')'
     end
   end
 
+  local writer = opts.write_fn or write_bytes
   local backup_dir = nil
-  local function backup_live(rel)
-    if opts.backup == false then
+  local function backup_live(rel, live_data)
+    if opts.backup == false or live_data == nil then
       return
     end
-    local live_data = read_bytes(handle.root .. '/' .. rel)
-    if live_data ~= nil then
-      if not backup_dir then
-        backup_dir = opts.backup_dir or string.format('%s/coagent/rescue_backups/%d', vim.fn.stdpath('state'), uv.hrtime())
+    if not backup_dir then
+      backup_dir = opts.backup_dir or string.format('%s/coagent/rescue_backups/%d', vim.fn.stdpath('state'), uv.hrtime())
+    end
+    write_bytes(backup_dir .. '/' .. rel, live_data)
+  end
+
+  local undo_log = {} -- { { path, existed, data } }
+  local function rollback()
+    for i = #undo_log, 1, -1 do
+      local rec = undo_log[i]
+      if rec.existed then
+        write_bytes(rec.path, rec.data)
+      else
+        pcall(os.remove, rec.path)
       end
-      write_bytes(backup_dir .. '/' .. rel, live_data)
     end
   end
 
@@ -392,20 +429,31 @@ function M.apply_to_live(handle, change_info, opts)
     if not rel:match('^%.coagent/') and not rel:find('%.%.', 1, false) then
       local data = read_bytes(handle.dir .. '/' .. rel)
       if data ~= nil then
-        backup_live(rel)
-        if not write_bytes(handle.root .. '/' .. rel, data) then
-          return false, 'failed to write ' .. rel
+        local dst = handle.root .. '/' .. rel
+        local prev = read_bytes(dst)
+        backup_live(rel, prev)
+        table.insert(undo_log, { path = dst, existed = prev ~= nil, data = prev })
+        if not writer(dst, data) then
+          rollback()
+          return false, 'apply_failed_rolled_back: failed to write ' .. rel, { rolled_back = true, backup_dir = backup_dir }
         end
       end
     end
   end
   for _, rel in ipairs(change_info.deleted_files or {}) do
     if not rel:match('^%.coagent/') and not rel:find('%.%.', 1, false) then
-      backup_live(rel)
-      pcall(os.remove, handle.root .. '/' .. rel)
+      local dst = handle.root .. '/' .. rel
+      local prev = read_bytes(dst)
+      backup_live(rel, prev)
+      table.insert(undo_log, { path = dst, existed = prev ~= nil, data = prev })
+      local ok_rm = pcall(os.remove, dst)
+      if not ok_rm then
+        rollback()
+        return false, 'apply_failed_rolled_back: failed to remove ' .. rel, { rolled_back = true, backup_dir = backup_dir }
+      end
     end
   end
-  return true, nil, { backup_dir = backup_dir }
+  return true, nil, { backup_dir = backup_dir, rollback = rollback }
 end
 
 --- Remove isolated worktree / temporary directory cleanly.

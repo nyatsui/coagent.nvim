@@ -29,9 +29,9 @@ M.KINDS = {
   rq = { prefix = 'RQ', section = 'Research Questions', fields = { 'Question', 'Motivation', 'Scope', 'Success criteria', 'Status', 'Updated' } },
   hypothesis = { prefix = 'H', section = 'Hypotheses', fields = { 'RQ', 'Statement', 'Competing', 'Falsification', 'Status', 'Evidence', 'Updated' } },
   prior_work = { prefix = 'PW', section = 'Prior Work', fields = { 'Citation', 'Source', 'Locator', 'Checked scope', 'Verification', 'Summary', 'Limitations', 'Related', 'Updated' } },
-  plan = { prefix = 'EP', section = 'Experiment Plans', fields = { 'RQ', 'Hypothesis', 'Competing', 'Purpose', 'Baseline', 'Independent vars', 'Dependent vars', 'Controlled vars', 'Dataset/Split', 'Ablations', 'Confounders', 'Reproducibility', 'Budget', 'Decision criteria', 'Falsification condition', 'Duplicate check', 'Runs', 'Status', 'Updated' } },
-  evidence = { prefix = 'EV', section = 'Claims and Evidence', fields = { 'Kind', 'Trust', 'RQ', 'Hypothesis', 'Plan', 'Source', 'Locator', 'Commit', 'Summary', 'Statistics', 'Artifacts', 'Source updated', 'Ingested', 'Verification', 'Updated' } },
-  claim = { prefix = 'CLM', section = 'Claims and Evidence', fields = { 'Statement', 'Status', 'Trust', 'Evidence', 'Source', 'Locator', 'RQ', 'Hypothesis', 'Caveats', 'Updated' } },
+  plan = { prefix = 'EP', section = 'Experiment Plans', fields = { 'RQ', 'Hypothesis', 'Competing', 'Purpose', 'Baseline', 'Independent vars', 'Dependent vars', 'Controlled vars', 'Dataset/Split', 'Ablations', 'Confounders', 'Reproducibility', 'Budget', 'Decision criteria', 'Falsification condition', 'Duplicate check', 'Runs', 'Runtime', 'Model', 'Graph node', 'Status', 'Updated' } },
+  evidence = { prefix = 'EV', section = 'Claims and Evidence', fields = { 'Kind', 'Trust', 'RQ', 'Hypothesis', 'Plan', 'Source', 'Locator', 'Commit', 'Runtime', 'Runtime version', 'Runtime session', 'Model', 'Graph node', 'Summary', 'Statistics', 'Artifacts', 'Source updated', 'Ingested', 'Verification', 'Updated' } },
+  claim = { prefix = 'CLM', section = 'Claims and Evidence', fields = { 'Statement', 'Status', 'Trust', 'Evidence', 'Source', 'Locator', 'RQ', 'Hypothesis', 'Runtime', 'Model', 'Graph node', 'Caveats', 'Updated' } },
   limitation = { prefix = 'LIM', section = 'Limitations and Open Questions', fields = { 'Related', 'Description', 'Impact', 'Status', 'Updated' } },
   open_question = { prefix = 'OQ', section = 'Limitations and Open Questions', fields = { 'Related', 'Description', 'Next step', 'Status', 'Updated' } },
   next_action = { prefix = 'NA', section = 'Next Actions', fields = { 'Priority', 'Related', 'Action', 'Stop criteria', 'Status', 'Updated' } },
@@ -52,6 +52,7 @@ M.EVIDENCE_KINDS = {
 
 M.EVIDENCE_TRUST = {
   observed_by_coagent = true,
+  observed_by_external_runtime = true,
   historical_log = true,
   report_claimed = true,
   code_inferred = true,

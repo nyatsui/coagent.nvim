@@ -239,6 +239,12 @@ function GraphEngine:start(graph, opts)
     user_stopped = false,
     timeline_item_id = nil,
     supervisor_checked = false,
+    supervisor_status = nil, -- 'disabled' | 'ok' | 'parse_error' | 'timeout' | 'runtime_error'
+    supervisor_error = nil,
+    require_supervisor = opts.require_supervisor == true
+      or (ctrl.config and ctrl.config.graph and ctrl.config.graph.require_supervisor == true)
+      or (ctrl:roles().supervisor_opts and ctrl:roles().supervisor_opts.required == true)
+      or false,
     research_initial_rq_sig = self:_rq_signature(),
   }
 
@@ -397,6 +403,10 @@ end
 ---@return {model:string?, effort:string?, profile:table?, role_hint:string?}
 function GraphEngine:_resolve_node_routing(run, node)
   local ctrl = self.ctrl
+  local eff_rt = node.runtime or (run.graph and run.graph.default_runtime) or (ctrl.runtime_id and ctrl:runtime_id()) or 'native'
+  if eff_rt ~= 'native' then
+    return { model = node.model, effort = node.effort, role_hint = node.role }
+  end
   local rt_cfg = ctrl:routing()
   local roles_now = ctrl:roles()
   local default_model = ctrl:active_model()
@@ -935,6 +945,15 @@ function GraphEngine:_step_next()
     return self:_finish_graph('failed', berr)
   end
 
+  -- Safe bounded parallel execution for independent ready worktree-isolated external nodes
+  local max_conc = tonumber(run.graph.max_concurrency) or 1
+  if max_conc > 1 and #run.ready_queue >= 2 then
+    local batch = self:_pop_parallel_worktree_batch(run, max_conc)
+    if #batch >= 2 then
+      return self:_run_parallel_worktree_batch(run, batch)
+    end
+  end
+
   local node = self:_pop_ready_node(run)
   if not node then
     return self:_maybe_finish_graph()
@@ -1103,14 +1122,15 @@ function GraphEngine:_step_next()
         prev_result and ('Previous Node Result: ' .. vim.json.encode(prev_result)) or '',
         'Respond with ONLY JSON: {"decision": "<one option>", "reason": "concise rationale"}',
       }, '\n\n')
-      local resp, err = ctrl.backend:ask({
+      local obackend = (ctrl.orchestration_backend and ctrl:orchestration_backend()) or ctrl.backend
+      local resp, err = obackend:ask({
         model = model,
         headless = true,
         role = 'graph_decision',
         system_prompt = 'Return only valid JSON choosing one allowed decision option based strictly on observed evidence.',
         messages = { { role = 'user', content = prompt } },
         tools = {},
-        timeout_ms = 30000,
+        timeout_ms = 60000,
       })
       vim.schedule(function()
         self._busy_verify = false
@@ -1162,8 +1182,57 @@ function GraphEngine:_step_next()
     return
   end
 
-  -- Standard `agent` node: execute on existing Controller Agent Loop!
+  -- Standard `agent` node: execute on selected Runtime (Native or External)
   local resolved = self:_resolve_node_routing(run, node)
+  local node_rt = node.runtime or run.graph.default_runtime or (ctrl.runtime_id and ctrl:runtime_id()) or 'native'
+  local ok_er, ExecRouter = pcall(require, 'coagent.agent.execution_router')
+  if ok_er and ExecRouter.select_runtime and not node.runtime then
+    local prev_rt = nil
+    for _, dep in ipairs(node.depends_on or {}) do
+      local dep_res = run.node_last_result and run.node_last_result[dep]
+      if dep_res and dep_res.runtime_id then
+        prev_rt = dep_res.runtime_id
+      end
+    end
+    local rsel = ExecRouter.select_runtime({
+      config = ctrl.config,
+      default_runtime = node_rt,
+      workspace_root = ctrl.ws and ctrl.ws.root or nil,
+      node = node,
+      previous_runtime = prev_rt,
+      ledger = ctrl.get_routing_ledger and ctrl:get_routing_ledger() or nil,
+    })
+    if rsel and rsel.policy_blocked then
+      local res = EvidenceLoop.build_result({
+        state = 'BLOCKED',
+        attempt = attempt,
+        permission_blocked = true,
+        message = tostring(rsel.reason),
+        summary = 'runtime policy blocked node: ' .. tostring(rsel.reason),
+      })
+      return self:_complete_node_attempt(node, inst, res, {})
+    elseif rsel and rsel.runtime_id then
+      node_rt = rsel.runtime_id
+    end
+  end
+  -- Final mandatory policy check on every execution & retry (even if project_policies tightened mid-session)
+  if node_rt and node_rt ~= 'native' then
+    local ok_pol, perr = require('coagent.runtime').check_policy(node_rt, ctrl.config, {
+      readonly = node.readonly == true,
+      workspace_root = ctrl.ws and ctrl.ws.root or nil,
+    })
+    if not ok_pol then
+      local res = EvidenceLoop.build_result({
+        state = 'BLOCKED',
+        attempt = attempt,
+        permission_blocked = true,
+        message = tostring(perr),
+        summary = 'runtime policy blocked node: ' .. tostring(perr),
+      })
+      return self:_complete_node_attempt(node, inst, res, {})
+    end
+  end
+  inst.runtime_id = node_rt
   inst.model = resolved.model
   inst.role = resolved.role_hint
   local prompt = self:_build_node_prompt(run, node, attempt)
@@ -1175,6 +1244,7 @@ function GraphEngine:_step_next()
     suppress_supervisor = true,
     graph_node_id = node.id,
     graph_instance_id = inst_id,
+    runtime = node_rt,
     readonly = node.readonly == true,
     model = resolved.model,
     effort = resolved.effort,
@@ -1190,6 +1260,453 @@ function GraphEngine:_step_next()
       summary = 'could not start node: ' .. tostring(err),
     })
     self:_complete_node_attempt(node, inst, res, {})
+  end
+end
+
+--- Pop up to `max_conc` independent ready `agent` nodes that explicitly declare
+--- `isolation == 'worktree'` (never running concurrent writes on the live tree!).
+---@param run table
+---@param max_conc integer
+---@return table[] nodes
+function GraphEngine:_pop_parallel_worktree_batch(run, max_conc)
+  local nmap = TaskGraph.node_map(run.graph)
+  local picks, idxs = {}, {}
+  for idx, nid in ipairs(run.ready_queue) do
+    local n = nmap[nid]
+    if n and run.node_states[nid] == 'ready' and n.type == 'agent' and n.isolation == 'worktree' and not n.approval_required and self:_deps_satisfied(run, n) then
+      local rt_id = n.runtime or run.graph.default_runtime or (self.ctrl.runtime_id and self.ctrl:runtime_id()) or 'native'
+      if rt_id ~= 'native' then
+        table.insert(picks, n)
+        table.insert(idxs, idx)
+        if #picks >= max_conc then
+          break
+        end
+      end
+    end
+  end
+  if #picks < 2 then
+    return {}
+  end
+  for i = #idxs, 1, -1 do
+    table.remove(run.ready_queue, idxs[i])
+  end
+  return picks
+end
+
+--- Evaluate node verification specs inside an isolated worktree directory
+--- before adopting its changes into the live workspace.
+---@param specs table[]
+---@param branch_ws Coagent.Workspace
+---@return table[] evidence, boolean all_ok
+function GraphEngine:_verify_in_worktree(specs, branch_ws)
+  local out, all_ok = {}, true
+  local ctrl = self.ctrl
+  for _, spec in ipairs(specs or {}) do
+    if spec.type == 'artifact' then
+      local p = branch_ws.root .. '/' .. tostring(spec.path or '')
+      local st = vim.uv.fs_stat(p)
+      local ok = st ~= nil and st.type == 'file' and (spec.non_empty == false or (st.size or 0) > 0)
+      if not ok then
+        all_ok = false
+      end
+      table.insert(out, {
+        type = 'artifact',
+        provenance = 'deterministic',
+        post_edit = true,
+        path = spec.path,
+        ok = ok,
+        status = ok and 'verified' or 'missing_or_empty',
+        summary = ok and ('artifact verified in worktree: ' .. tostring(spec.path)) or ('missing/empty artifact in worktree: ' .. tostring(spec.path)),
+      })
+    elseif spec.type == 'command' and type(spec.command) == 'string' and spec.command ~= '' then
+      local tool = ctrl.registry and ctrl.registry:get('run_command')
+      if not tool then
+        all_ok = false
+        table.insert(out, { type = 'command_result', provenance = 'deterministic', command = spec.command, ok = false, exit_code = 1, summary = 'run_command unavailable' })
+      else
+        local prepared, perr = tool.prepare({ command = spec.command }, { ws = branch_ws, config = ctrl.config })
+        if not prepared then
+          all_ok = false
+          table.insert(out, { type = 'command_result', provenance = 'deterministic', command = spec.command, ok = false, exit_code = 1, summary = 'prepare failed: ' .. tostring(perr) })
+        else
+          local res = tool.run({ command = spec.command }, { ws = branch_ws, config = ctrl.config, ctrl = ctrl, sandbox = false }, prepared)
+          local exit_code = res and res.meta and tonumber(res.meta.exit_code or res.meta.code)
+          if exit_code == nil then
+            exit_code = (res and res.ok) and 0 or 1
+          end
+          local parsed = EvidenceLoop.parse_command_output(spec.command, res and res.output or '', exit_code)
+          local expect = spec.expect_exit ~= nil and tonumber(spec.expect_exit) or 0
+          local ok = (exit_code == expect) and (parsed.failed == nil or parsed.failed == 0)
+          if not ok then
+            all_ok = false
+          end
+          table.insert(out, {
+            type = parsed.is_test and 'test_result' or 'command_result',
+            provenance = 'deterministic',
+            post_edit = true,
+            command = spec.command,
+            ok = ok,
+            exit_code = exit_code,
+            passed = parsed.passed,
+            failed = parsed.failed,
+            summary = (res and (res.summary or util.clip(res.output or '', 240))) or '',
+          })
+        end
+      end
+    end
+  end
+  return out, all_ok
+end
+
+--- Execute a batch of independent external-runtime nodes in parallel, each
+--- isolated in its own temporary Git worktree, then verify inside each worktree,
+--- check cross-branch conflicts atomically, adopt ONLY verified non-conflicting
+--- artifacts into the live workspace for downstream nodes, and clean up worktrees.
+---@param run table
+---@param nodes table[]
+function GraphEngine:_run_parallel_worktree_batch(run, nodes)
+  local ctrl = self.ctrl
+  local Runtime = require('coagent.runtime')
+  local Worktree = require('coagent.tools.worktree')
+  local remaining = #nodes
+  local results_by_id = {}
+  local insts_by_id = {}
+  local branches_by_id = {} -- { wt, changes, branch_ws, verified_ok }
+
+  local function finalize_batch()
+    self._busy_verify = false
+    -- 1. Collect candidate branches eligible for adoption (completed AND verification did not fail)
+    local adoptable = {}
+    for _, n in ipairs(nodes) do
+      local br = branches_by_id[n.id]
+      local res = results_by_id[n.id]
+      if br and br.wt and res and res.execution_status == 'completed' and br.verified_ok ~= false then
+        local ch = br.changes or { changed_files = {}, deleted_files = {} }
+        if #(ch.changed_files or {}) > 0 or #(ch.deleted_files or {}) > 0 then
+          table.insert(adoptable, { node = n, br = br, ch = ch, res = res })
+        end
+      elseif br and br.wt and res then
+        res.adopted = false
+        res.adoption_reason = res.execution_status ~= 'completed' and 'execution_failed' or 'verification_failed'
+      end
+    end
+
+    -- 2. Cross-branch conflict detection BEFORE mutating live workspace!
+    local touched_by = {}
+    local conflicts = {}
+    local conflict_seen = {}
+    local function mark_touch(rel, nid, wt_dir, is_del)
+      local hash = '__DELETED__'
+      if not is_del then
+        local body = util.read_file(wt_dir .. '/' .. rel)
+        hash = body ~= nil and util.sha256(body) or '__MISSING__'
+      end
+      local prev = touched_by[rel]
+      if prev and prev.node_id ~= nid and prev.hash ~= hash then
+        if not conflict_seen[rel] then
+          conflict_seen[rel] = true
+          table.insert(conflicts, { path = rel, nodes = { prev.node_id, nid } })
+        end
+      else
+        touched_by[rel] = { node_id = nid, hash = hash }
+      end
+    end
+
+    for _, item in ipairs(adoptable) do
+      local wt_dir = item.br.wt.dir or item.br.wt.path
+      for _, rel in ipairs(item.ch.changed_files or {}) do
+        mark_touch(rel, item.node.id, wt_dir, false)
+      end
+      for _, rel in ipairs(item.ch.deleted_files or {}) do
+        mark_touch(rel, item.node.id, wt_dir, true)
+      end
+    end
+
+    if #conflicts > 0 then
+      -- Atomic safety: apply NOTHING partially to live; clean up all worktrees & block graph!
+      for _, br in pairs(branches_by_id) do
+        if br.wt then
+          pcall(br.wt.cleanup, br.wt)
+        end
+      end
+      local cpaths = vim.tbl_map(function(c)
+        return string.format('%s (%s)', c.path, table.concat(c.nodes, ' vs '))
+      end, conflicts)
+      run.conflict_files = conflicts
+      run.state = 'blocked'
+      run.stop_reason = 'Parallel worktree conflict detected — no changes adopted: ' .. table.concat(cpaths, ', ')
+      for _, n in ipairs(nodes) do
+        local res = results_by_id[n.id]
+        if res then
+          res.adopted = false
+          res.adoption_reason = 'cross_branch_conflict'
+        end
+        run.node_states[n.id] = 'blocked'
+        if insts_by_id[n.id] then
+          insts_by_id[n.id].state = 'blocked'
+          insts_by_id[n.id].result = res
+          insts_by_id[n.id].ended_at = os.time()
+        end
+      end
+      ctrl:notice('warn', run.stop_reason)
+      self:_sync_ui()
+      ctrl:save()
+      if self._on_finish then
+        local cb = self._on_finish
+        self._on_finish = nil
+        vim.schedule(function()
+          cb(run)
+        end)
+      end
+      return
+    end
+
+    -- 2b. Pre-flight live workspace conflict check across ALL adoptable branches
+    --     BEFORE modifying a single live file (protects concurrent user edits & unsaved buffers!)
+    local live_conflicts = {}
+    for _, item in ipairs(adoptable) do
+      local lc, lu = Worktree.check_live_conflicts(item.br.wt, item.ch)
+      for _, f in ipairs(lc) do
+        table.insert(live_conflicts, { path = f, node = item.node.id, reason = 'modified_on_disk' })
+      end
+      for _, f in ipairs(lu) do
+        table.insert(live_conflicts, { path = f, node = item.node.id, reason = 'unsaved_buffer' })
+      end
+    end
+    if #live_conflicts > 0 then
+      for _, br in pairs(branches_by_id) do
+        if br.wt then pcall(br.wt.cleanup, br.wt) end
+      end
+      local ldesc = vim.tbl_map(function(c)
+        return string.format('%s (%s: %s)', c.path, c.node, c.reason)
+      end, live_conflicts)
+      run.live_conflicts = live_conflicts
+      run.state = 'blocked'
+      run.stop_reason = 'Live workspace changed while parallel worktrees ran — no changes adopted: ' .. table.concat(ldesc, ', ')
+      for _, n in ipairs(nodes) do
+        local res = results_by_id[n.id]
+        if res then
+          res.adopted = false
+          res.adoption_reason = 'live_conflict'
+        end
+        run.node_states[n.id] = 'blocked'
+        if insts_by_id[n.id] then
+          insts_by_id[n.id].state = 'blocked'
+          insts_by_id[n.id].result = res
+          insts_by_id[n.id].ended_at = os.time()
+        end
+      end
+      ctrl:notice('warn', run.stop_reason)
+      self:_sync_ui()
+      ctrl:save()
+      if self._on_finish then
+        local cb = self._on_finish
+        self._on_finish = nil
+        vim.schedule(function() cb(run) end)
+      end
+      return
+    end
+
+    -- 3. Transactional multi-branch adoption: if ANY branch fails mid-apply,
+    --    roll back all previously applied branches in reverse order!
+    local rollbacks = {}
+    local apply_failed_err = nil
+    for _, item in ipairs(adoptable) do
+      local ok_a, aerr, ameta = Worktree.apply_to_live(item.br.wt, item.ch, {
+        backup = true,
+        write_fn = run._test_write_fn,
+      })
+      if ok_a then
+        if ameta and type(ameta.rollback) == 'function' then
+          table.insert(rollbacks, ameta.rollback)
+        end
+        item.res.adopted = true
+        run.completed_artifacts[item.node.id] = vim.list_extend(
+          vim.deepcopy(item.ch.changed_files or {}),
+          item.ch.deleted_files or {}
+        )
+      else
+        apply_failed_err = string.format('%s: %s', item.node.id, tostring(aerr or 'apply_failed'))
+        break
+      end
+    end
+    if apply_failed_err then
+      for i = #rollbacks, 1, -1 do
+        pcall(rollbacks[i])
+      end
+      for _, item in ipairs(adoptable) do
+        item.res.adopted = false
+        item.res.adoption_reason = 'batch_rolled_back'
+        run.completed_artifacts[item.node.id] = nil
+      end
+      for _, br in pairs(branches_by_id) do
+        if br.wt then pcall(br.wt.cleanup, br.wt) end
+      end
+      run.state = 'blocked'
+      run.stop_reason = 'Worktree live apply failed and was atomically rolled back: ' .. apply_failed_err
+      for _, n in ipairs(nodes) do
+        run.node_states[n.id] = 'blocked'
+        if insts_by_id[n.id] then
+          insts_by_id[n.id].state = 'blocked'
+          insts_by_id[n.id].result = results_by_id[n.id]
+          insts_by_id[n.id].ended_at = os.time()
+        end
+      end
+      ctrl:notice('warn', run.stop_reason)
+      self:_sync_ui()
+      ctrl:save()
+      if self._on_finish then
+        local cb = self._on_finish
+        self._on_finish = nil
+        vim.schedule(function() cb(run) end)
+      end
+      return
+    end
+
+    -- 4. Clean up all temporary worktrees
+    for _, br in pairs(branches_by_id) do
+      if br.wt then
+        pcall(br.wt.cleanup, br.wt)
+      end
+    end
+
+    -- 5. Complete ALL nodes in the batch first before stepping to downstream join nodes!
+    for _, n in ipairs(nodes) do
+      self:_complete_node_attempt(n, insts_by_id[n.id], results_by_id[n.id], { defer_step = true })
+    end
+    if run.state == 'running' then
+      self:_step_next()
+    end
+  end
+
+  self._busy_verify = true
+  for _, node in ipairs(nodes) do
+    local next_seq = (run.node_run_counts[node.id] or 0) + 1
+    run.node_run_counts[node.id] = next_seq
+    local ls = run.node_loop_states[node.id]
+    if not ls then
+      ls = EvidenceLoop.new_state({ max_attempts = node.max_attempts, max_same_failure = 2, max_no_progress = 2 })
+      run.node_loop_states[node.id] = ls
+    end
+    local attempt = (ls.attempt or 0) + 1
+    run.node_attempts[node.id] = attempt
+    local rt_id = node.runtime or run.graph.default_runtime or ctrl:runtime_id()
+    local inst = {
+      instance_id = string.format('%s#%d', node.id, next_seq),
+      node_id = node.id,
+      node_type = node.type,
+      runtime_id = rt_id,
+      isolation = 'worktree',
+      attempt = attempt,
+      revision = run.graph.revision,
+      state = 'running',
+      started_at = os.time(),
+    }
+    table.insert(run.instances, inst)
+    insts_by_id[node.id] = inst
+    run.node_states[node.id] = 'running'
+
+    local wt, wt_err = Worktree.create(ctrl.ws.root, { label = 'graph-' .. node.id })
+    local rt = Runtime.get(rt_id)
+    local ok_pol, pol_err = Runtime.check_policy(rt_id, ctrl.config, {
+      readonly = node.readonly == true,
+      workspace_root = ctrl.ws and ctrl.ws.root or nil,
+    })
+    if not wt or not rt or not ok_pol then
+      if wt then
+        pcall(wt.cleanup, wt)
+      end
+      results_by_id[node.id] = EvidenceLoop.build_result({
+        state = 'FAILED',
+        attempt = attempt,
+        message = tostring(wt_err or pol_err or 'worktree/runtime unavailable'),
+        summary = 'parallel worktree branch failed to start: ' .. tostring(wt_err or pol_err),
+      })
+      results_by_id[node.id].runtime_id = rt_id
+      remaining = remaining - 1
+    else
+      local wt_dir = wt.dir or wt.path
+      local branch_ws = require('coagent.tools.workspace').new(wt_dir)
+      local before_snap = Runtime.snapshot_workspace_files(branch_ws)
+      local prompt = self:_build_node_prompt(run, node, attempt)
+      local packet = Runtime.build_context_packet(ctrl, prompt, {
+        max_bytes = tonumber((ctrl.config.runtime or {}).max_context_bytes) or 12000,
+      })
+      local ok_s, handle, serr = pcall(rt.start, {
+        prompt = packet.prompt,
+        cwd = wt_dir,
+        readonly = node.readonly == true,
+        graph_node_id = node.id,
+        timeout_ms = tonumber((ctrl.config.runtime or {}).default_timeout_ms) or 300000,
+      }, { config = ctrl.config, cwd = wt_dir, workspace_root = wt_dir, workspace = branch_ws, session = ctrl.session }, {
+        on_done = function(raw_res)
+          vim.schedule(function()
+            local after_snap = Runtime.snapshot_workspace_files(branch_ws)
+            local snap_diff = Runtime.diff_workspace_snapshots(before_snap, after_snap)
+            local diff_files = snap_diff.all or {}
+            local norm = Runtime.normalize_result(raw_res, rt_id)
+            local ch = Worktree.changes(wt)
+            local evs = {
+              {
+                type = 'runtime_output',
+                provenance = 'model_inferred',
+                source = 'external_runtime:' .. rt_id,
+                ok = norm.status == 'completed',
+                summary = util.clip(norm.text or norm.error or '', 300),
+              },
+            }
+            local ver_ok = true
+            local has_ver_specs = #(node.verification or {}) > 0
+            if has_ver_specs and norm.status == 'completed' then
+              local vevs, all_v_ok = self:_verify_in_worktree(node.verification, branch_ws)
+              vim.list_extend(evs, vevs)
+              ver_ok = all_v_ok
+            end
+            branches_by_id[node.id] = {
+              wt = wt,
+              changes = ch,
+              branch_ws = branch_ws,
+              verified_ok = ver_ok,
+            }
+            local res = EvidenceLoop.build_result({
+              state = norm.status == 'completed' and 'COMPLETED' or 'FAILED',
+              attempt = attempt,
+              has_edits = #diff_files > 0,
+              applied_changes = diff_files,
+              require_verification = has_ver_specs,
+              explicit_artifacts_verified = has_ver_specs and ver_ok,
+              verification_status = has_ver_specs and (ver_ok and 'passed' or 'failed') or nil,
+              evidence = evs,
+              summary = util.clip(norm.text or norm.error or ('parallel branch ' .. node.id), 400),
+            })
+            res.runtime_id = rt_id
+            res.runtime_version = norm.version
+            res.runtime_session_id = norm.session_id
+            res.external_diff_files = diff_files
+            results_by_id[node.id] = res
+            remaining = remaining - 1
+            if remaining <= 0 then
+              finalize_batch()
+            end
+          end)
+        end,
+      })
+      if not ok_s or not handle then
+        pcall(wt.cleanup, wt)
+        results_by_id[node.id] = EvidenceLoop.build_result({
+          state = 'FAILED',
+          attempt = attempt,
+          message = tostring(serr or handle),
+          summary = 'parallel branch start error: ' .. tostring(serr or handle),
+        })
+        results_by_id[node.id].runtime_id = rt_id
+        remaining = remaining - 1
+      end
+    end
+  end
+  self:_sync_ui()
+  if remaining <= 0 then
+    finalize_batch()
   end
 end
 
@@ -1349,6 +1866,9 @@ function GraphEngine:_complete_node_attempt(node, inst, result, cond_ctx)
     self:_route_outgoing_edges(run, node, result, cond_ctx)
     self:_sync_ui()
     ctrl:save()
+    if cond_ctx.defer_step then
+      return
+    end
     return self:_step_next()
   end
 
@@ -1364,6 +1884,29 @@ function GraphEngine:_complete_node_attempt(node, inst, result, cond_ctx)
     end
     run.node_states[node.id] = 'succeeded'
     run.node_feedback[node.id] = nil
+    run.completed_summaries = run.completed_summaries or {}
+    if not run.completed_summaries[node.id] or node.type == 'verify' or node.type == 'decision' then
+      local ev_briefs = {}
+      for _, e in ipairs(result.evidence or {}) do
+        if e.provenance == 'deterministic' then
+          table.insert(ev_briefs, string.format('%s(ok=%s%s%s)',
+            tostring(e.type),
+            tostring(e.ok),
+            e.command and (', cmd=' .. tostring(e.command)) or '',
+            e.exit_code ~= nil and (', exit=' .. tostring(e.exit_code)) or ''))
+        end
+      end
+      run.completed_summaries[node.id] = util.clip(
+        string.format(
+          '[%s] verification=%s%s%s',
+          tostring(node.type),
+          tostring(result.verification_status or 'unknown'),
+          #ev_briefs > 0 and (' | ' .. table.concat(ev_briefs, '; ')) or '',
+          (result.summary and result.summary ~= '') and (' — ' .. tostring(result.summary)) or ''
+        ),
+        600
+      )
+    end
     run.node_fingerprints = run.node_fingerprints or {}
     run.node_artifact_hashes = run.node_artifact_hashes or {}
     run.node_fingerprints[node.id] = node_fingerprint(node)
@@ -1371,6 +1914,9 @@ function GraphEngine:_complete_node_attempt(node, inst, result, cond_ctx)
     self:_route_outgoing_edges(run, node, result, cond_ctx)
     self:_sync_ui()
     ctrl:save()
+    if cond_ctx.defer_step then
+      return
+    end
     return self:_step_next()
   end
 
@@ -1384,6 +1930,9 @@ function GraphEngine:_complete_node_attempt(node, inst, result, cond_ctx)
     ctrl:notice('info', string.format('Graph node `%s` -> %s (%s)', node.id, dec.action, dec.reason))
     self:_sync_ui()
     ctrl:save()
+    if cond_ctx.defer_step then
+      return
+    end
     return self:_step_next()
   end
 
@@ -1409,6 +1958,9 @@ function GraphEngine:_complete_node_attempt(node, inst, result, cond_ctx)
     run.node_states[node.id] = 'failed'
     self:_sync_ui()
     ctrl:save()
+    if cond_ctx.defer_step then
+      return
+    end
     return self:_step_next()
   end
 
@@ -1616,68 +2168,129 @@ function GraphEngine:_maybe_finish_graph()
   end
 
   -- Graph-level Supervisor final verification (runs AT MOST ONCE per completion pass,
-  -- never competing with node-level execution!)
+  -- never competing with node-level execution!).
+  -- Explicitly distinguishes: `disabled`, `ok`, `parse_error`, `timeout`, `runtime_error`.
   local Supervisor = require('coagent.agent.supervisor')
-  if Supervisor.enabled(ctrl) and not run.supervisor_checked and not run.user_stopped then
+  if not Supervisor.enabled(ctrl) then
+    run.supervisor_status = 'disabled'
+  elseif not run.supervisor_checked and not run.user_stopped then
     local berr = self:_check_graph_budgets(run)
-    if not berr then
-      run.supervisor_checked = true
-      self._busy_verify = true
-      local gen = ctrl.gen
-      async.run(function()
-        local model = Supervisor.model_for(ctrl:roles()) or ctrl:active_model()
-        local prompt = table.concat({
-          'You are the Supervisor evaluating overall completion of a Task Graph.',
-          'Original User Request: ' .. tostring(run.original_request),
-          'Graph Summary:\n' .. TaskGraph.format_status(run.graph, run),
-          'Completed Node Results:\n' .. vim.json.encode(run.completed_summaries),
-          'Respond with ONE line starting with: `DONE` (goal achieved), `NEED_USER: <question>`, or `CONTINUE: <concise missing work for replanning>`.',
-        }, '\n\n')
-        local resp = ctrl.backend:ask({
-          model = model,
-          headless = true,
-          role = 'supervisor',
-          system_prompt = 'Evaluate whether the overall user goal was achieved based strictly on the completed nodes and evidence. Reply with DONE, NEED_USER: ..., or CONTINUE: ...',
-          messages = { { role = 'user', content = prompt } },
-          tools = {},
-          timeout_ms = 30000,
-        })
-        vim.schedule(function()
-          self._busy_verify = false
-          if run.user_stopped or ctrl.gen ~= gen then
-            return
-          end
-          if resp then
-            local u_opts = { rates = ctrl.config and ctrl.config.usage and ctrl.config.usage.rates }
-            Usage.add(run.usage, 'supervisor', model, resp, 'supervisor', u_opts)
-            if ctrl._record_role then
-              ctrl:_record_role('supervisor', model, resp)
+    if berr then
+      run.supervisor_status = 'runtime_error'
+      run.supervisor_error = 'budget exhausted before Supervisor: ' .. tostring(berr)
+      if run.require_supervisor then
+        return self:_finish_graph('failed', 'required Supervisor could not run: ' .. run.supervisor_error)
+      end
+    else
+      local model = Supervisor.model_for(ctrl:roles(), ctrl) or (ctrl.active_model and ctrl:active_model())
+      if not model then
+        run.supervisor_checked = true
+        run.supervisor_status = 'runtime_error'
+        run.supervisor_error = Supervisor.problem(ctrl:roles(), ctrl) or 'no supervisor model configured'
+        ctrl:notice('warn', 'Graph Supervisor skipped (' .. run.supervisor_status .. '): ' .. tostring(run.supervisor_error))
+        if run.require_supervisor then
+          return self:_finish_graph('failed', 'required Supervisor unavailable: ' .. tostring(run.supervisor_error))
+        end
+      else
+        run.supervisor_checked = true
+        self._busy_verify = true
+        local gen = ctrl.gen
+        async.run(function()
+          local prompt = table.concat({
+            'You are the Supervisor evaluating overall completion of a Task Graph.',
+            'Original User Request: ' .. tostring(run.original_request),
+            'Graph Summary:\n' .. TaskGraph.format_status(run.graph, run),
+            'Completed Node Results:\n' .. vim.json.encode(run.completed_summaries),
+            'Return ONLY a JSON object: {"verdict": "DONE" | "NEED_USER" | "CONTINUE", "reason": "<concise rationale or missing work>"}',
+          }, '\n\n')
+          local obackend = (ctrl.orchestration_backend and ctrl:orchestration_backend()) or ctrl.backend
+          local resp, err = obackend:ask({
+            model = model,
+            headless = true,
+            role = 'supervisor',
+            system_prompt = 'Evaluate whether the overall user goal was achieved based strictly on the completed nodes and evidence. Return ONLY JSON: {"verdict": "DONE" | "NEED_USER" | "CONTINUE", "reason": "..."}.',
+            messages = { { role = 'user', content = prompt } },
+            tools = {},
+            timeout_ms = 60000,
+          })
+          vim.schedule(function()
+            self._busy_verify = false
+            if run.user_stopped or ctrl.gen ~= gen then
+              return
             end
-          end
-          local verdict, detail = Supervisor.parse(resp and resp.content or '')
-          run.supervisor_verdict = verdict
-          run.supervisor_reason = detail
-          if verdict == 'need_user' then
-            run.state = 'paused'
-            run.stop_reason = 'Supervisor requested user input: ' .. tostring(detail or '')
-            ctrl:notice('warn', run.stop_reason)
-            self:_sync_ui()
-            ctrl:save()
-            return
-          elseif verdict == 'continue' and (run.replan_count or 0) < (run.max_replans or 0) then
-            local berr2 = self:_check_graph_budgets(run)
-            if berr2 then
-              return self:_finish_graph('failed', berr2)
+            if resp then
+              local u_opts = { rates = ctrl.config and ctrl.config.usage and ctrl.config.usage.rates }
+              Usage.add(run.usage, 'supervisor', model, resp, 'supervisor', u_opts)
+              if ctrl._record_role then
+                ctrl:_record_role('supervisor', model, resp)
+              end
             end
-            run.supervisor_checked = false
-            return self:_trigger_replan(run, {
-              reason = 'Supervisor requested continuation: ' .. tostring(detail or 'additional work needed'),
-            })
-          end
-          self:_finish_graph('completed', 'all reachable nodes completed')
+            local err_str = err and tostring(err) or ''
+            local is_timeout = (resp and resp.timeout == true)
+              or err_str:lower():find('timed out', 1, true) ~= nil
+              or err_str:lower():find('timeout', 1, true) ~= nil
+            if is_timeout then
+              run.supervisor_status = 'timeout'
+              run.supervisor_verdict = nil
+              run.supervisor_error = err_str ~= '' and err_str or 'Supervisor request timed out'
+              ctrl:notice('warn', 'Graph Supervisor timed out: ' .. run.supervisor_error)
+              if run.require_supervisor then
+                return self:_finish_graph('failed', 'required Supervisor judgment timed out: ' .. run.supervisor_error)
+              end
+              return self:_finish_graph('completed', 'all reachable nodes completed (Supervisor timed out)')
+            end
+            if err or not resp or vim.trim(tostring(resp.content or '')) == '' then
+              run.supervisor_status = 'runtime_error'
+              run.supervisor_verdict = nil
+              run.supervisor_error = err_str ~= '' and err_str or 'Supervisor returned empty response'
+              ctrl:notice('warn', 'Graph Supervisor runtime error: ' .. run.supervisor_error)
+              if run.require_supervisor then
+                return self:_finish_graph('failed', 'required Supervisor runtime error: ' .. run.supervisor_error)
+              end
+              return self:_finish_graph('completed', 'all reachable nodes completed (Supervisor runtime error)')
+            end
+            local verdict, detail, fmt = Supervisor.parse(resp.content)
+            if not verdict then
+              run.supervisor_status = 'parse_error'
+              run.supervisor_verdict = nil
+              run.supervisor_error = 'could not parse Supervisor verdict: ' .. util.clip(tostring(resp.content), 160)
+              ctrl:notice('warn', 'Graph Supervisor parse error: ' .. run.supervisor_error)
+              if run.require_supervisor then
+                return self:_finish_graph('failed', 'required Supervisor verdict parse failed: ' .. run.supervisor_error)
+              end
+              return self:_finish_graph('completed', 'all reachable nodes completed (Supervisor parse error)')
+            end
+            run.supervisor_status = 'ok'
+            run.supervisor_verdict = verdict
+            run.supervisor_reason = detail
+            run.supervisor_format = fmt
+            run.supervisor_error = nil
+            if verdict == 'need_user' then
+              run.state = 'paused'
+              run.stop_reason = 'Supervisor requested user input: ' .. tostring(detail or '')
+              ctrl:notice('warn', run.stop_reason)
+              self:_sync_ui()
+              ctrl:save()
+              return
+            elseif verdict == 'continue' then
+              if (run.replan_count or 0) < (run.max_replans or 0) then
+                local berr2 = self:_check_graph_budgets(run)
+                if berr2 then
+                  return self:_finish_graph('failed', berr2)
+                end
+                run.supervisor_checked = false
+                return self:_trigger_replan(run, {
+                  reason = 'Supervisor requested continuation: ' .. tostring(detail or 'additional work needed'),
+                })
+              elseif run.require_supervisor then
+                return self:_finish_graph('failed', 'Supervisor requested continuation (max_replans reached): ' .. tostring(detail or 'additional work needed'))
+              end
+            end
+            self:_finish_graph('completed', 'all reachable nodes completed')
+          end)
         end)
-      end)
-      return
+        return
+      end
     end
   end
 

@@ -91,6 +91,7 @@ I'll find the `add` implementation and its tests.
 - **編集後の新しい診断** — `write_file` / `edit_file` の後に言語サーバー（pyright など）の結果を少し待ち、その編集で
   **新たに出たエラーだけ**をツール結果に付ける。テストを実行しなくても型エラーや未定義名に気づける。新しいものが無ければ何も付けない（トークン消費なし）
 - **通知** — 承認待ち・完了・失敗をベル（tmux 対応）や任意のデスクトップ通知で知らせる（文面は定型文のみ）
+- **Runtime 非依存オーケストレーション（`/runtime`）** — coagent の外側オーケストレーション層（Task Graph・Evidence Loop・Research Ledger・Experiment Lifecycle・Runtime-Aware Ledger Audit・Verified Consolidation・Counterfactual Routing）と、差し替え可能な公式 Execution Runtime（既定 `native` / OpenAI 公式 `codex app-server` / Google 公式 `agy acp`・`agy --print --output-format stream-json --sandbox`）を分離。公式の認証・サンドボックス・利用枠を厳格に尊重し、`claude_code` は公式 OSS 規約確認待ちとして保留（held）としています。詳細は [docs/runtime-orchestration.md](docs/runtime-orchestration.md)
 - **セッション** — プロジェクト単位で保存/復元、中断タスクの再開（未実行の tool call は再実行しない）
 
 ## 要件
@@ -2352,6 +2353,7 @@ nvim -l scripts/screenshot.lua 80 24
 `scripts/screenshot.lua` はデモを子 Neovim で動かし、UI プロトコル経由で実際の画面をテキストとして出力します。
 
 - [docs/architecture.md](docs/architecture.md) — 構成・イベント・状態機械・安全性モデル
+- [docs/runtime-orchestration.md](docs/runtime-orchestration.md) — Runtime 非依存の研究・開発オーケストレーション設計・公式アダプター・A〜H 評価・規約遵守記録
 - [docs/extension-design.md](docs/extension-design.md) — Repository Intelligence / Minimal Harness / Self-managed Context 設計・評価ドキュメント
 - [docs/manual.md](docs/manual.md) — 操作マニュアル
 - [docs/ml-workflow.md](docs/ml-workflow.md) — 機械学習プロジェクトでの使い方（既存リポジトリへの適用 / データからの新規実装）

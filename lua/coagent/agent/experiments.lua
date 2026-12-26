@@ -1458,6 +1458,9 @@ function M.evaluate_reproducibility(manifest, root)
   if exec.remote or src.remote then
     table.insert(missing, 'remote_host_snapshot_unverified')
   end
+  if exec.unobserved_internals == true then
+    table.insert(missing, 'execution.external_runtime_internals_unobserved')
+  end
 
   local source_unavailable = false
   if src.vcs == 'git' then
@@ -2152,6 +2155,11 @@ function Log:begin(command, cwd, opts)
     host = opts.host, -- where it ran (the attached terminal's host, else this machine)
     python = opts.python,
     source = opts.source or 'agent',
+    runtime = opts.runtime,
+    runtime_version = opts.runtime_version,
+    runtime_session_id = opts.runtime_session_id,
+    model = opts.model,
+    graph_node_id = opts.graph_node_id,
     name = name,
     detected = detected,
     status = 'running',
@@ -2171,6 +2179,12 @@ function Log:begin(command, cwd, opts)
       host = opts.host,
       remote = opts.host ~= nil and tostring(opts.host) ~= '',
       seed = settings.seed,
+      runtime = opts.runtime or 'native',
+      runtime_version = opts.runtime_version,
+      runtime_session_id = opts.runtime_session_id,
+      model = opts.model,
+      graph_node_id = opts.graph_node_id,
+      unobserved_internals = opts.unobserved_internals == true or nil,
     },
     source = snap,
     environment = env_fp,
