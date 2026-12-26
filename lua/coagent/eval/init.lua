@@ -488,4 +488,11 @@ function M.run_graph_comparison(opts)
   return require('coagent.eval.graph_loop').run(opts)
 end
 
+--- Run 5-condition Continuous Code & Research Consolidation comparison.
+---@param opts table?
+---@return table report
+function M.run_consolidation_comparison(opts)
+  return require('coagent.eval.consolidation').run(opts)
+end
+
 return M

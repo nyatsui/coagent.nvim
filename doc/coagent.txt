@@ -1061,6 +1061,12 @@ Append-only (last record of an id wins), compacted automatically, at most
   /exp watch [id]     Hand a running /exp run to the agent for
                       monitoring (|coagent-monitor|); needs an idle agent.
   /exp unwatch [id]   End the agent's monitoring; the run keeps going.
+  /exp manifest <id>  Show Experiment Manifest v1 & reproducibility breakdown.
+  /exp reproduce <id> [--confirm]
+                      Inspect or run approval-gated isolated worktree
+                      reproduction (separates code vs result reproduction).
+  /exp archive [n]    Move older runs losslessly to experiments-archive.jsonl
+                      (preserving IDs and /exp show/search).
 
 "Best" is the highest value, the lowest for names in `lower_is_better`
 (loss, mae, rmse, ...); `neutral` names (epoch, lr, step) only show the
@@ -1790,6 +1796,8 @@ Research Loop) without changing normal mode behavior.
                                      Hybrid onboarding into research.md
     /research refresh [--dry-run|--local|--apply|--path <dir>]
                                      Incremental update (0 LLM if unchanged)
+    /research audit [--normalize]    0-LLM Knowledge + Experiment + Repro audit
+    /research normalize [--dry-run]  Non-destructive duplicate claim linking
     /research mode <advisory|planning|execution|iterative>
     /research rq <question>          Record/list Research Questions (RQ-*)
     /research plan [topic]           Design non-duplicate falsifiable EP-* plan
@@ -1805,6 +1813,23 @@ Research Loop) without changing normal mode behavior.
   - Scientific validity criteria in Critic & Supervisor (+ optional Skeptic pass)
   - Research Loop guards: max_iterations, max_duration_ms, budgets, hypothesis
     resolved stop, consecutive no-new-insight brake, RQ-change approval gate
+
+                                                  *coagent-consolidation*
+`consolidation` (automatic consolidation OFF by default: `auto = false`,
+`builtin_skills = false`) extends Prompt Director, Experiment Log, Ledger Audit,
+and Research Ledger with Lean Coding, lossless Experiment Manifests/Archiving,
+4-pillar read-only audit (`CON-NNN`), Verified Consolidation (SHA-256 frozen
+tests + independent verification + acceptance gate), Research Ledger knowledge
+normalization, and `EVAL_SUITE=consolidation make eval`.
+
+  Commands:
+    /ledger audit --local | --deep [path]
+    /ledger consolidate list | show <CON-NNN>
+    /ledger consolidate --freeze <CON-NNN> [--tests f1,f2] [--cmd <cmd>]
+    /ledger consolidate <CON-NNN> [--strategy refactor|rebuild|archive]
+    /ledger consolidate --verify <CON-NNN> | --accept <CON-NNN> | --reject <CON-NNN>
+    /exp manifest <id> | reproduce <id> [--confirm] | archive [keep_n]
+    /research audit [--normalize] | normalize [--dry-run]
 
                                                       *coagent-routing*
 `routing` (opt-in, default `mode = 'disabled'`) provides Budget-Aware

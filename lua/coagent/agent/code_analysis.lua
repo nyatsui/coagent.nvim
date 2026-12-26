@@ -1562,6 +1562,21 @@ function M.analyze_repo(ws, paths, opts)
     end
   end
 
+  -- Optional incremental per-file cache keyed by (path, size, mtime, ctime, mode)
+  local CACHE_VERSION = 2
+  local cache_path = type(opts.cache_path) == 'string' and opts.cache_path ~= '' and opts.cache_path or nil
+  local cache_in = {}
+  if cache_path then
+    local raw_cache = util.read_file(cache_path)
+    local dec = raw_cache and util.json_decode(raw_cache) or nil
+    if type(dec) == 'table' and dec.version == CACHE_VERSION and type(dec.files) == 'table' then
+      cache_in = dec.files
+    end
+  end
+  local cache_out = {}
+  local cache_hits, cache_misses = 0, 0
+  local cache_dirty = false
+
   -- Collect stat info & batch-parse Python files in one python3 stdlib AST call
   local entries = {}
   local py_batch_items = {}
@@ -1570,14 +1585,23 @@ function M.analyze_repo(ws, paths, opts)
     local info = ws:check(p)
     local st = info.inside and not info.protected and vim.uv.fs_stat(info.real)
     if st and st.type == 'file' and (st.size or 0) <= max_read then
+      local mtime_sec = (st.mtime and st.mtime.sec) or 0
+      local mtime_nsec = (st.mtime and st.mtime.nsec) or 0
+      local ctime_sec = (st.ctime and st.ctime.sec) or 0
+      local ctime_nsec = (st.ctime and st.ctime.nsec) or 0
+      local sz = st.size or 0
+      local fp = string.format('%d:%d.%d:%d.%d:%s', sz, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, opts.force_fallback and 'fb' or 'ast')
+      local cached = cache_in[p]
       local entry = {
         path = p,
         real = info.real,
         lang = M.lang_for_path(p),
-        mtime = (st.mtime and st.mtime.sec) or 0,
+        mtime = mtime_sec,
+        fp = fp,
+        cached = (type(cached) == 'table' and cached.fp == fp and type(cached.card) == 'table') and cached.card or nil,
       }
       table.insert(entries, entry)
-      if entry.lang == 'python' and not opts.force_fallback and not opts.no_python_ast then
+      if not entry.cached and entry.lang == 'python' and not opts.force_fallback and not opts.no_python_ast then
         table.insert(py_batch_items, { path = p, real = info.real })
       end
     else
@@ -1591,30 +1615,103 @@ function M.analyze_repo(ws, paths, opts)
   local by_path = {}
   local parser_counts = { python_ast = 0, treesitter = 0, fallback = 0 }
 
+  local function serialize_card_for_cache(card)
+    local skeys = {}
+    for h in pairs(card.shingles or {}) do
+      table.insert(skeys, h)
+    end
+    return {
+      path = card.path,
+      lang = card.lang,
+      parser = card.parser,
+      lines = card.lines,
+      bytes = card.bytes,
+      mtime = card.mtime,
+      summary = card.summary,
+      symbols = card.symbols,
+      imports = card.imports,
+      cli_flags = card.cli_flags,
+      is_entrypoint = card.is_entrypoint,
+      is_test = card.is_test,
+      token_count = card.token_count,
+      shingle_count = card.shingle_count,
+      minhash = card.minhash,
+      shingle_keys = skeys,
+    }
+  end
+
+  local function hydrate_cached_card(c)
+    local sh = {}
+    for _, h in ipairs(c.shingle_keys or {}) do
+      sh[h] = true
+    end
+    return {
+      path = c.path,
+      lang = c.lang,
+      parser = c.parser or 'fallback',
+      lines = tonumber(c.lines) or 0,
+      bytes = tonumber(c.bytes) or 0,
+      mtime = tonumber(c.mtime) or 0,
+      summary = c.summary,
+      symbols = type(c.symbols) == 'table' and vim.deepcopy(c.symbols) or {},
+      imports = type(c.imports) == 'table' and vim.deepcopy(c.imports) or {},
+      cli_flags = type(c.cli_flags) == 'table' and vim.deepcopy(c.cli_flags) or {},
+      is_entrypoint = c.is_entrypoint == true,
+      is_test = c.is_test == true,
+      token_count = tonumber(c.token_count) or 0,
+      shingles = sh,
+      shingle_count = tonumber(c.shingle_count) or 0,
+      minhash = type(c.minhash) == 'table' and vim.deepcopy(c.minhash) or {},
+      deps = {},
+      dependents = {},
+      in_degree = 0,
+    }
+  end
+
   for _, entry in ipairs(entries) do
-    local pre = py_parsed[entry.path]
-    if pre and pre.ok == true then
-      local card = M.analyze_file(entry.path, nil, {
-        mtime = entry.mtime,
-        preparsed = pre,
-      })
+    local card
+    if entry.cached then
+      card = hydrate_cached_card(entry.cached)
+      cache_hits = cache_hits + 1
+      cache_out[entry.path] = cache_in[entry.path]
+    else
+      cache_misses = cache_misses + 1
+      local pre = py_parsed[entry.path]
+      if pre and pre.ok == true then
+        card = M.analyze_file(entry.path, nil, {
+          mtime = entry.mtime,
+          preparsed = pre,
+        })
+      else
+        local content = util.read_file(entry.real)
+        if content and not content:find('\0', 1, true) then
+          card = M.analyze_file(entry.path, content, {
+            mtime = entry.mtime,
+            force_fallback = opts.force_fallback,
+          })
+        else
+          skipped = skipped + 1
+        end
+      end
+      if card and cache_path then
+        cache_out[entry.path] = { fp = entry.fp, card = serialize_card_for_cache(card) }
+        cache_dirty = true
+      end
+    end
+    if card then
       table.insert(cards, card)
       by_path[entry.path] = card
       parser_counts[card.parser] = (parser_counts[card.parser] or 0) + 1
-    else
-      local content = util.read_file(entry.real)
-      if content and not content:find('\0', 1, true) then
-        local card = M.analyze_file(entry.path, content, {
-          mtime = entry.mtime,
-          force_fallback = opts.force_fallback,
-        })
-        table.insert(cards, card)
-        by_path[entry.path] = card
-        parser_counts[card.parser] = (parser_counts[card.parser] or 0) + 1
-      else
-        skipped = skipped + 1
-      end
     end
+  end
+
+  if cache_path and cache_dirty then
+    pcall(function()
+      vim.fn.mkdir(vim.fs.dirname(cache_path), 'p')
+      local tmp = cache_path .. '.tmp'
+      util.write_file(tmp, vim.json.encode({ version = CACHE_VERSION, updated_at = os.time(), files = cache_out }))
+      vim.uv.fs_rename(tmp, cache_path)
+    end)
   end
 
   -- Build local dependency graph across all analyzed files
@@ -1723,6 +1820,51 @@ function M.analyze_repo(ws, paths, opts)
     return a.basename < b.basename
   end)
 
+  -- Compute quantitative codebase metrics (token count is deterministic byte/4 estimate)
+  local total_lines, total_bytes, dep_edges = 0, 0, 0
+  local thin_wrappers = {}
+  for _, card in ipairs(cards) do
+    total_lines = total_lines + (tonumber(card.lines) or 0)
+    total_bytes = total_bytes + (tonumber(card.bytes) or 0)
+    dep_edges = dep_edges + #(card.deps or {})
+    -- Heuristic for thin pass-through wrapper modules: small non-test file with
+    -- >=1 local dep and very low code-to-dep ratio (candidate only; verify callers!)
+    if not card.is_test and (card.lines or 0) <= 35 and #(card.deps or {}) >= 1 and #(card.symbols or {}) <= 2 and card.in_degree <= 1 then
+      table.insert(thin_wrappers, { path = card.path, lines = card.lines, deps = card.deps })
+    end
+  end
+  table.sort(thin_wrappers, function(a, b)
+    return a.path < b.path
+  end)
+
+  -- Detect config-splittable experiment script families (high-similarity clusters
+  -- whose filenames look like versioned/phase experiment variants)
+  local config_splittable = {}
+  for _, cl in ipairs(clusters) do
+    if (cl.avg_similarity or 0) >= 0.65 and #cl.files >= 2 then
+      table.insert(config_splittable, {
+        cluster_id = cl.id,
+        files = cl.files,
+        representative = cl.representative,
+        avg_similarity = cl.avg_similarity,
+        shared_symbols = cl.shared_symbols,
+      })
+    end
+  end
+
+  local metrics = {
+    source_files = #cards,
+    total_lines = total_lines,
+    total_bytes = total_bytes,
+    code_tokens_est = math.ceil(total_bytes / 4),
+    exact_tokenizer = false,
+    cluster_count = #clusters,
+    duplicate_symbol_count = #duplicate_symbols,
+    dependency_edges = dep_edges,
+    isolated_count = #isolated,
+    thin_wrapper_count = #thin_wrappers,
+  }
+
   -- Free raw shingle tables after clustering to keep memory lean
   for _, card in ipairs(cards) do
     card.shingles = nil
@@ -1734,6 +1876,8 @@ function M.analyze_repo(ws, paths, opts)
     total_code_files = #code_paths,
     analyzed_files = #cards,
     skipped_files = skipped,
+    cache_hits = cache_hits,
+    cache_misses = cache_misses,
     parsers = parser_counts,
     files = cards,
     by_path = by_path,
@@ -1744,6 +1888,9 @@ function M.analyze_repo(ws, paths, opts)
     cluster_by_path = cluster_by_path,
     duplicate_symbols = duplicate_symbols,
     shared_basenames = shared_basenames,
+    thin_wrappers = thin_wrappers,
+    config_splittable = config_splittable,
+    metrics = metrics,
   }
 end
 
@@ -1974,14 +2121,18 @@ end
 ---@return table<string,string> sections
 function M.format_local_audit_sections(analysis, scope_label)
   local existing = {}
+  local m = analysis.metrics or {}
   table.insert(existing, string.format(
-    '- Analyzed **%d** code file(s) statically (%s): **%d** shared hub(s), **%d** standalone script(s) (%d isolated), **%d** similar-script cluster(s).',
+    '- Analyzed **%d** code file(s) statically (%s): **%d** lines, ~**%d** estimated code tokens (heuristic `bytes/4`, not an exact model tokenizer), **%d** shared hub(s), **%d** standalone script(s) (%d isolated), **%d** similar-script cluster(s), **%d** dependency edge(s).',
     analysis.analyzed_files,
     format_parsers(analysis.parsers),
+    m.total_lines or 0,
+    m.code_tokens_est or 0,
     #analysis.hubs,
     #analysis.standalone,
     #analysis.isolated,
-    #analysis.clusters
+    #analysis.clusters,
+    m.dependency_edges or 0
   ))
   if #analysis.hubs > 0 then
     table.insert(existing, string.format('- **Shared modules / dependency hubs** (%d, sorted by dependent count):', #analysis.hubs))
@@ -2032,15 +2183,24 @@ function M.format_local_audit_sections(analysis, scope_label)
   end
 
   local consistency = {}
+  if #(analysis.thin_wrappers or {}) > 0 then
+    table.insert(consistency, string.format(
+      '- **%d thin wrapper candidate(s)** (`candidate_only` — static analysis cannot prove unused/dead status when dynamic callers or historical experiments exist):',
+      #analysis.thin_wrappers
+    ))
+    for _, tw in ipairs(analysis.thin_wrappers) do
+      table.insert(consistency, string.format('  * `%s` (%dL -> %s)', tw.path, tw.lines or 0, table.concat(tw.deps or {}, ', ')))
+    end
+  end
   if #analysis.isolated > 0 then
     table.insert(consistency, string.format(
-      '- **%d isolated script(s)** neither import any local module nor are imported by any other file (check whether they reimplement shared logic or are one-off probes):',
+      '- **%d isolated script(s)** (`candidate_only` — neither import nor are imported statically; verify dynamic/CLI/experiment callers before treating as unused):',
       #analysis.isolated
     ))
     for _, iso in ipairs(analysis.isolated) do
       table.insert(consistency, string.format('  * `%s` (%dL)', iso.path, iso.lines))
     end
-  else
+  elseif #consistency == 0 then
     table.insert(consistency, '- All non-test modules participate in the local dependency graph.')
   end
 
@@ -2065,6 +2225,274 @@ function M.format_local_audit_sections(analysis, scope_label)
     ['Consistency'] = table.concat(consistency, '\n'),
     ['Recommendations'] = table.concat(recs, '\n'),
   }
+end
+
+--- Build structured consolidation candidates (`CON-NNN`) from deterministic
+--- static analysis, optional Capability Catalog, and optional Experiment Log.
+--- Strictly tags every candidate with `provenance = 'static_analysis'` (never
+--- confusing static hints with verified execution facts).
+---@param analysis table
+---@param opts {capabilities:table[]?, experiments:table?}?
+---@return table[] candidates
+function M.build_candidates(analysis, opts)
+  opts = opts or {}
+  local out = {}
+  local next_n = 0
+  local function next_id()
+    next_n = next_n + 1
+    return string.format('CON-%03d', next_n)
+  end
+
+  -- Map file paths referenced in experiments (to flag affected experiments!)
+  local file_to_exps = {}
+  if opts.experiments and opts.experiments.list then
+    for _, e in ipairs(opts.experiments:list({ include_archived = true })) do
+      local cmd = tostring(e.command or '')
+      for _, f in ipairs(analysis.files or {}) do
+        local base = vim.fs.basename(f.path)
+        if cmd:find(f.path, 1, true) or (base and #base >= 6 and cmd:find(base, 1, true)) then
+          file_to_exps[f.path] = file_to_exps[f.path] or {}
+          table.insert(file_to_exps[f.path], 'EXP-#' .. tostring(e.id))
+        end
+      end
+    end
+  end
+
+  local function affected_for(targets)
+    local res, seen = {}, {}
+    for _, t in ipairs(targets) do
+      for _, eid in ipairs(file_to_exps[t] or {}) do
+        if not seen[eid] then
+          seen[eid] = true
+          table.insert(res, eid)
+        end
+      end
+    end
+    return res
+  end
+
+  local function target_fp_for(targets)
+    local sorted = vim.deepcopy(targets or {})
+    table.sort(sorted)
+    local parts = {}
+    for _, p in ipairs(sorted) do
+      local card = analysis.by_path and analysis.by_path[p]
+      if card then
+        table.insert(parts, string.format('%s:%d:%d:%d:%s', p, card.lines or 0, card.bytes or 0, card.mtime or 0, table.concat(card.symbols or {}, ',')))
+      else
+        table.insert(parts, p .. ':MISSING')
+      end
+    end
+    return vim.fn.sha256(table.concat(parts, '\n'))
+  end
+
+  -- 1. Similar-script / duplicated pipeline clusters
+  for _, cl in ipairs(analysis.clusters or {}) do
+    local total_lines, rep_lines, total_bytes, rep_bytes = 0, 0, 0, 0
+    for _, p in ipairs(cl.files) do
+      local card = analysis.by_path and analysis.by_path[p]
+      if card then
+        total_lines = total_lines + (card.lines or 0)
+        total_bytes = total_bytes + (card.bytes or 0)
+        if p == cl.representative then
+          rep_lines = card.lines or 0
+          rep_bytes = card.bytes or 0
+        end
+      end
+    end
+    local est_saved_lines = math.max(0, math.floor((total_lines - rep_lines) * (cl.avg_similarity or 0.5)))
+    local est_saved_tokens = math.max(0, math.floor(((total_bytes - rep_bytes) * (cl.avg_similarity or 0.5)) / 4))
+    local aff = affected_for(cl.files)
+    table.insert(out, {
+      id = next_id(),
+      kind = 'code_consolidation',
+      targets = vim.deepcopy(cl.files),
+      representative = cl.representative,
+      reason = string.format(
+        'Duplicated logic across %d files (~%d%% Jaccard similarity%s)',
+        #cl.files,
+        math.floor((cl.avg_similarity or 0) * 100 + 0.5),
+        #(cl.shared_symbols or {}) > 0 and ('; shared defs: ' .. table.concat(cl.shared_symbols, ', ')) or ''
+      ),
+      preserve = {
+        'Existing CLI flags and entrypoints',
+        'Public function signatures and return formats',
+        'Numerical outputs, metrics, and experiment reproducibility',
+      },
+      risk = #aff > 0 and 'high' or ((cl.avg_similarity or 0) >= 0.75 and 'low' or 'medium'),
+      strategy = 'refactor',
+      provenance = 'static_analysis',
+      evidence = {
+        string.format('static cluster #%d: avg_similarity=%.2f, files=%d', cl.id, cl.avg_similarity or 0, #cl.files),
+      },
+      affected_experiments = aff,
+      verification_requirements = {
+        'Freeze baseline tests/outputs before refactoring',
+        'Verify identical behavior across all merged targets',
+      },
+      estimated_reduction = {
+        files = math.max(0, #cl.files - 1),
+        lines = est_saved_lines,
+        code_tokens_est = est_saved_tokens,
+        exact_tokenizer = false,
+      },
+      target_fingerprint = target_fp_for(cl.files),
+      status = 'proposed',
+    })
+  end
+
+  -- 2. Capability Catalog potential reimplementations
+  if type(opts.capabilities) == 'table' and #opts.capabilities > 0 then
+    local cap_files = {}
+    local cap_by_sym = {}
+    for _, cap in ipairs(opts.capabilities) do
+      local cap_label = cap.id or cap.name or cap.title or 'capability'
+      for _, f in ipairs(cap.files or {}) do
+        cap_files[f] = cap_label
+      end
+      if type(cap.implementation) == 'string' then
+        for ticked in cap.implementation:gmatch('`([^`]+)`') do
+          local p = vim.trim(ticked):gsub('^%./', ''):gsub(':%d+.*$', '')
+          if p ~= '' then cap_files[p] = cap_label end
+        end
+      end
+      for _, s in ipairs(cap.symbols or {}) do
+        if type(s) == 'string' and #s >= 5 then
+          cap_by_sym[s] = cap
+        end
+      end
+      if type(cap.entry_point) == 'string' then
+        local cleaned = cap.entry_point:gsub('`', '')
+        for sym in cleaned:gmatch('([%a_][%w_]*)%s*%(') do
+          if #sym >= 5 then cap_by_sym[sym] = cap end
+        end
+      end
+    end
+    for _, d in ipairs(analysis.duplicate_symbols or {}) do
+      local cap = cap_by_sym[d.symbol]
+      if cap then
+        local extras = {}
+        for _, f in ipairs(d.files) do
+          if not cap_files[f] then
+            table.insert(extras, f)
+          end
+        end
+        if #extras > 0 then
+          table.insert(out, {
+            id = next_id(),
+            kind = 'code_consolidation',
+            targets = extras,
+            reason = string.format('Potential reimplementation of cataloged capability `%s` (symbol `%s` also defined outside catalog files)', tostring(cap.id or cap.name), d.symbol),
+            preserve = { 'Behavior of cataloged capability `' .. tostring(cap.id or cap.name) .. '`' },
+            risk = 'medium',
+            strategy = 'refactor',
+            provenance = 'static_analysis',
+            evidence = { string.format('symbol `%s` found in %d files', d.symbol, #d.files) },
+            affected_experiments = affected_for(extras),
+            verification_requirements = { 'Confirm semantic equivalence before delegating to cataloged capability' },
+            estimated_reduction = nil,
+            target_fingerprint = target_fp_for(extras),
+            status = 'proposed',
+          })
+        end
+      end
+    end
+  end
+
+  -- 3. Thin pass-through wrappers (candidate only)
+  for _, tw in ipairs(analysis.thin_wrappers or {}) do
+    table.insert(out, {
+      id = next_id(),
+      kind = 'code_consolidation',
+      targets = { tw.path },
+      reason = string.format('Thin wrapper candidate (%d lines, delegates to %s)', tw.lines or 0, table.concat(tw.deps or {}, ', ')),
+      preserve = { 'External callers / dynamic imports (verify before removing)' },
+      risk = 'medium',
+      strategy = 'refactor',
+      provenance = 'static_analysis',
+      evidence = { string.format('static check: %d lines, in_degree<=1', tw.lines or 0) },
+      affected_experiments = affected_for({ tw.path }),
+      verification_requirements = { 'Search dynamic references & historical experiment commands before removing' },
+      estimated_reduction = { files = 1, lines = tw.lines or 0, code_tokens_est = nil, exact_tokenizer = false },
+      target_fingerprint = target_fp_for({ tw.path }),
+      status = 'proposed',
+    })
+  end
+
+  -- 4. High-recurrence non-generic duplicate symbol helpers (requires semantic review)
+  local GENERIC_METHOD_NAMES = {
+    add = true, get = true, set = true, open = true, close = true, list = true,
+    new = true, init = true, parse = true, cfg = true, path = true, enabled = true,
+    finish = true, status = true, reset = true, read = true, write = true, save = true,
+    load = true, run = true, start = true, stop = true, clear = true, update = true,
+    format = true, render = true, build = true, check = true, setup = true, apply = true,
+    count = true, merge = true, split = true, clean = true, match = true, find = true,
+    filter = true, score = true, search = true, select = true, validate = true,
+    record = true, log = true, emit = true, ['on'] = true, ['off'] = true,
+    info = true, text = true, lines = true, items = true, summary = true,
+    state = true, refresh = true, resolve = true, normalize = true, remove = true,
+    delete = true, create = true, destroy = true, handle = true, execute = true,
+    describe = true, show = true, hide = true, toggle = true, copy = true,
+  }
+  local dup_sym_added = 0
+  for _, d in ipairs(analysis.duplicate_symbols or {}) do
+    if dup_sym_added >= 12 then break end
+    local sym_low = tostring(d.symbol or ''):lower()
+    if #sym_low >= 5 and not GENERIC_METHOD_NAMES[sym_low] and #(d.files or {}) >= 3 then
+      dup_sym_added = dup_sym_added + 1
+      local aff = affected_for(d.files)
+      -- Conservative heuristic: ~15 lines / ~120 tokens per duplicated helper copy beyond 1 shared implementation
+      local copies = #d.files - 1
+      table.insert(out, {
+        id = next_id(),
+        kind = 'duplicate_symbol_candidate',
+        symbol = d.symbol,
+        targets = vim.deepcopy(d.files),
+        reason = string.format(
+          'Helper symbol `%s` defined in %d files (requires semantic verification via `/ledger audit --deep` to confirm equivalence before extracting)',
+          d.symbol,
+          #d.files
+        ),
+        preserve = {
+          'Caller-specific edge cases and error handling for `' .. d.symbol .. '`',
+          'Existing module public interfaces',
+        },
+        risk = #aff > 0 and 'high' or 'low',
+        strategy = 'refactor',
+        provenance = 'static_analysis',
+        needs_semantic_review = true,
+        evidence = {
+          string.format('static symbol scan: `%s` appears in %d non-test files', d.symbol, #d.files),
+        },
+        affected_experiments = aff,
+        verification_requirements = {
+          'Inspect all definitions semantically to verify identical contract',
+          'Run frozen unit/regression tests covering all callers',
+        },
+        estimated_reduction = {
+          files = 0,
+          lines = copies * 12,
+          code_tokens_est = copies * 100,
+          exact_tokenizer = false,
+          note = 'rough_static_estimate_pending_semantic_review',
+        },
+        target_fingerprint = target_fp_for(d.files),
+        status = 'proposed',
+      })
+    end
+  end
+
+  return out
+end
+
+--- Compute deterministic quantitative metrics snapshot for a workspace/scope.
+---@param ws Coagent.Workspace
+---@param paths string[]
+---@param opts table?
+---@return table metrics, table analysis
+function M.measure_workspace(ws, paths, opts)
+  local analysis = M.analyze_repo(ws, paths, opts)
+  return analysis.metrics, analysis
 end
 
 return M

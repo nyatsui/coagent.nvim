@@ -113,9 +113,9 @@ M.COMMANDS = {
   },
   {
     name = 'research',
-    args = '[on|off|default|init|refresh|mode|rq|plan|analyze|review|status|next|report|loop ...]',
-    desc = 'Research Mode: repository onboarding (init/refresh), domain-agnostic research skills, Evidence Ledger, planning/analysis, scientific review & bounded loop',
-    complete = { 'on', 'off', 'default', 'init', 'refresh', 'mode', 'rq', 'plan', 'analyze', 'review', 'status', 'next', 'report', 'loop' },
+    args = '[on|off|default|init|refresh|audit|normalize|mode|rq|plan|analyze|review|status|next|report|loop ...]',
+    desc = 'Research Mode: repository onboarding (init/refresh), knowledge/experiment audit & normalization, research skills, Evidence Ledger & bounded loop',
+    complete = { 'on', 'off', 'default', 'init', 'refresh', 'audit', 'normalize', 'mode', 'rq', 'plan', 'analyze', 'review', 'status', 'next', 'report', 'loop' },
     run = function(arg)
       return app().research(arg)
     end,
@@ -152,9 +152,9 @@ M.COMMANDS = {
   },
   {
     name = 'exp',
-    args = '[show|diff|note|compare|run|watch|unwatch ...]',
-    desc = 'Experiment log: table, details, diff, notes, Markdown comparison (local, no request); watch hands a run to the agent',
-    complete = { 'show', 'diff', 'note', 'compare', 'run', 'watch', 'unwatch' },
+    args = '[show|diff|note|compare|manifest|reproduce|archive|run|watch|unwatch ...]',
+    desc = 'Experiment log: table, details, diff, manifest, isolated reproduce, archive, notes, Markdown comparison (local, no request)',
+    complete = { 'show', 'diff', 'note', 'compare', 'manifest', 'reproduce', 'archive', 'run', 'watch', 'unwatch' },
     run = function(arg)
       local ok = app().exp(arg)
       return ok
@@ -172,7 +172,7 @@ M.COMMANDS = {
   {
     name = 'ledger',
     args = '[init|audit|exclude|search|consolidate|check|refresh|note|decision|update|review|log|open|bundle|info ...]',
-    desc = 'Project ledger & repository intelligence: open, init [--audit], audit [--local], exclude, search, consolidate, check, refresh',
+    desc = 'Project ledger & repository intelligence: open, init [--audit], audit [--local|--deep], exclude, search, consolidate [list|CON-NNN], check, refresh',
     complete = function()
       return require('coagent').LEDGER_ARGS
     end,

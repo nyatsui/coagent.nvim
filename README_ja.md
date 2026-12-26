@@ -2023,6 +2023,17 @@ opts = {
 }
 ```
 
+### 継続的コード・研究資産の統合（`consolidation`、`/ledger`、`/exp`、`/research`）
+
+既存の Prompt Director・Experiment Log・Ledger Audit・Research Ledger を拡張し、コードの肥大化予防・実験の完全再現性・検証付き統合（Verified Consolidation）・研究知識の正規化を一貫して扱う仕組みです（`nanolize` 着想、詳細は [`docs/continuous-consolidation.md`](docs/continuous-consolidation.md)）。自動統合は**既定でオフ**（`consolidation.auto = false`）です。
+
+- **Lean Coding**: Prompt Director の `TaskSpec.lean_guidance`（実行タスクのみ）および既定プロンプトに既存機能の再利用・最小実装・意図的に異なる研究手法の分離方針を組み込み。任意で同梱スキル（`consolidation.builtin_skills = true` → `skills/consolidation/verified-consolidation/SKILL.md`）も有効化可能。
+- **実験ライフサイクルと非破壊アーカイブ（`/exp manifest|reproduce|archive`）**: Experiment Manifest v1（非破壊の未コミットパッチ＋秘密鍵・モデル重みを除外した未追跡スナップショット、環境指紋、4 段階の再現性 `complete|unverified|partial|unavailable`）を記録。古い実験を削除せず `experiments-archive.jsonl` へ移動して ID・検索を維持し、承認制の隔離 worktree 再現実行（`code_reproduced` と `result_reproduced` を分離記録）に対応。
+- **拡張 4 領域読み取り専用 Audit（`/ledger audit --local|--deep`、`/research audit`）**: Code Audit（定量指標・差分キャッシュ・薄いラッパー・Capability 再実装検出）、Experiment Audit、Knowledge Audit（棄却仮説の再提案・主張矛盾・適用条件欠落・解決済み RQ の残タスク）を統合し、構造化候補 `CON-NNN`（`candidates.json`）を生成。
+- **Verified Consolidation（`/ledger consolidate list|show|--freeze|--verify|--accept|--reject|<CON-NNN>`）**: ベースラインと検証テストの SHA-256 凍結・改ざん検出、独立検証、定量削減ゲートを経て Ledger へ反映。
+- **研究知識の正規化とダイジェスト軽量化（`/research normalize`）**: 重複 `CLM-*` を代表 Claim へ非破壊リンク（`superseded`）し、全 `CLM-*`/`EV-*` ID と否定的結果・反証を保持したまま通常タスクのコンテキスト消費を削減。
+- **定量評価**: `EVAL_SUITE=consolidation make eval` で 5 条件（`Baseline` / `LeanCoding` / `Consolidated` / `LedgerOptimized` / `Full`）× 10 指標と損益分岐タスク数を比較可能。
+
 ### Budget-Aware Counterfactual Model Routing（`routing`、`/route`）
 
 タスク達成率と成果物品質を維持・向上させながら、再試行・レビュー・反実仮想評価の追加コストを含む**長期的な総実行コストを削減**するためのオプトイン機能です（既定 `routing.mode = 'disabled'`。通常コーディング・調査・分析・Research Mode に共通して利用可能。設計詳細は [`docs/counterfactual-routing.md`](docs/counterfactual-routing.md)）。

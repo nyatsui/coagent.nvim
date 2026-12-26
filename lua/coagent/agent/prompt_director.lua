@@ -74,6 +74,12 @@ Your job is to clarify WHAT should be achieved and assemble concise project cont
 2. Fill in omitted premises or constraints from recent conversation history when clearly implied.
 3. Reference relevant project goals, current status, past decisions, existing capabilities (Capability Catalog / Ledger), and matching Skills or project conventions.
 4. Highlight relevant reuse, consistency, or verification conditions implied by the user's request.
+   For `intent: "execution"` ONLY (never for `consultation`, `explanation`, or `review`), briefly consider:
+   - existing capabilities/modules to reuse instead of reimplementing,
+   - duplication risk and whether a new file/module is truly needed,
+   - affected callers/tests to preserve, and avoiding speculative abstractions or compatibility layers,
+   - (for research tasks) past similar experiments to avoid redundant runs.
+   Include concise `lean_guidance` items only when genuinely helpful; never trigger unrequested large refactors.
 5. Derive reasonable acceptance criteria and verification methods strictly scoped to what the user asked for, without restricting Lead/Builder's adaptability to facts discovered during execution.
 6. Surface genuine ambiguities or decisions that require the user's choice BEFORE execution (`action: "clarify"`).
 
@@ -105,6 +111,7 @@ Respond with ONLY a single valid JSON object (no surrounding commentary):
   "constraints": ["..."],
   "relevant_capabilities": ["..."],
   "relevant_skills": ["..."],
+  "lean_guidance": ["optional concise reuse/minimal-scope notes for execution tasks only"],
   "acceptance_criteria": ["..."],
   "verification_methods": ["..."],
   "assumptions": ["..."],

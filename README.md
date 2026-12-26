@@ -2113,6 +2113,17 @@ opts = {
 }
 ```
 
+### Continuous Code & Research Consolidation (`consolidation`, `/ledger`, `/exp`, `/research`)
+
+Continuous, verification-gated code and research asset management extending the existing Prompt Director, Experiment Log, Ledger Audit, and Research Ledger (inspired by `nanolize`; see [`docs/continuous-consolidation.md`](docs/continuous-consolidation.md)). Automatic consolidation is **OFF by default** (`consolidation.auto = false`).
+
+- **Lean Coding**: Concise reuse/minimal-scope guidance built into default prompts and Prompt Director `TaskSpec.lean_guidance` (execution tasks only), plus optional bundled skill (`consolidation.builtin_skills = true` → `skills/consolidation/verified-consolidation/SKILL.md`).
+- **Experiment Lifecycle & Lossless Archiving (`/exp manifest|reproduce|archive`)**: Records Experiment Manifest v1 (non-destructive dirty patch + safe untracked snapshots excluding secrets/weights, environment fingerprint, 4-state reproducibility `complete|unverified|partial|unavailable`), moves older runs losslessly to `experiments-archive.jsonl` (preserving IDs), and runs approval-gated isolated worktree reproduction separating `code_reproduced` from `result_reproduced`.
+- **Extended 4-Pillar Read-Only Audit (`/ledger audit --local|--deep`, `/research audit`)**: Combines Code Audit (metrics, incremental file cache, thin wrappers, capability reimplementations), Experiment Audit, and Knowledge Audit (reproposed refuted hypotheses, contradictory claims, missing caveats, stale actions on resolved RQs) and writes structured `CON-NNN` candidates to `candidates.json`.
+- **Verified Consolidation (`/ledger consolidate list|show|--freeze|--verify|--accept|--reject|<CON-NNN>`)**: Enforces baseline & test freezing with SHA-256 tamper detection, independent deterministic verification, quantitative reduction gating, and Ledger updates.
+- **Research Knowledge Normalization (`/research normalize`)**: Non-destructively links duplicate `CLM-*` entries under canonical representatives (`superseded`), preserving all `CLM-*`/`EV-*` IDs and refutations while slimming query-relevant digests.
+- **Evaluation**: `EVAL_SUITE=consolidation make eval` compares `Baseline`, `LeanCoding`, `Consolidated`, `LedgerOptimized`, and `Full` across 10 metrics plus break-even task count.
+
 ### Budget-Aware Counterfactual Model Routing (`routing`, `/route`)
 
 Opt-in (`routing.mode = 'disabled'` by default) admission-level & role-boundary model routing designed to reduce **long-term total execution cost** (including retries, supervision, switching/cache penalties, and counterfactual evaluation overhead) while preserving task completion and quality. Works across general coding, analysis, and Research Mode alike. See [`docs/counterfactual-routing.md`](docs/counterfactual-routing.md) for the full literature survey, cost model, and design.

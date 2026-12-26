@@ -798,7 +798,7 @@ end
 ---     writes the deterministic static analysis report directly to `audit.md`.
 --- Source code is never touched.
 ---@param ledger Coagent.Ledger
----@param opts {path:string?, local_only:boolean?, exclude_dirs:string[]?}?
+---@param opts {path:string?, local_only:boolean?, deep:boolean?, exclude_dirs:string[]?, experiments:table?}?
 ---@param cb fun(ok:boolean, res:any)?
 ---@return boolean started, string? err
 function M.audit(ledger, opts, cb)
@@ -813,8 +813,37 @@ function M.audit(ledger, opts, cb)
   ledger:ensure()
   local Ledger = ledger_mod()
   local CA = code_analysis()
+  local Consolidation = require('coagent.agent.consolidation')
   local cfg = ri_cfg(ledger)
   local scope_label = rel_scope or 'entire repository'
+  local cache_path = ledger:dir() .. '/.analysis_cache.json'
+
+  local function run_extended_pillars(analysis)
+    local caps = M.parse_capabilities(ledger:read('capabilities'))
+    local raw_cands = CA.build_candidates(analysis, {
+      capabilities = caps,
+      experiments = opts.experiments,
+    })
+    local existing_cands, prev_max_id = Consolidation.load_candidates(ledger)
+    local merged_cands, max_id = Consolidation.merge_candidates(existing_cands, raw_cands, {
+      prev_max_id = prev_max_id,
+      full_scope = (rel_scope == nil),
+    })
+    Consolidation.save_candidates(ledger, merged_cands, max_id)
+
+    local exp_audit = nil
+    if opts.experiments and opts.experiments.enabled and opts.experiments:enabled() then
+      local Experiments = require('coagent.agent.experiments')
+      exp_audit = Experiments.audit(opts.experiments, ledger)
+    end
+    local knowledge_audit = nil
+    local research_raw = ledger:read('research')
+    if type(research_raw) == 'string' and not Ledger.is_placeholder(Ledger.strip_comments(research_raw)) then
+      local RL = require('coagent.agent.research_ledger')
+      knowledge_audit = RL.audit_integrity(ledger, opts.experiments)
+    end
+    return merged_cands, exp_audit, knowledge_audit
+  end
 
   -- Local-only static audit (0 LLM requests, synchronous, no job lock needed)
   if opts.local_only then
@@ -830,9 +859,50 @@ function M.audit(ledger, opts, cb)
     local analysis = CA.analyze_repo(ledger.ws, scoped_paths, {
       max_files = cfg.analysis_max_files or 1000,
       similarity_threshold = cfg.similarity_threshold or 0.45,
+      cache_path = cache_path,
     })
+    local candidates, exp_audit, knowledge_audit = run_extended_pillars(analysis)
     ledger:snapshot('audit --local' .. (rel_scope and (' ' .. rel_scope) or ''))
     local proposed = CA.format_local_audit_sections(analysis, scope_label)
+
+    -- Append structured candidate, experiment audit, and knowledge audit summaries
+    local extra_recs = {}
+    if #candidates > 0 then
+      table.insert(extra_recs, string.format('- **Structured Consolidation Candidates (`candidates.json`)**: %d candidate(s). Inspect with `/ledger consolidate list` or start Verified Consolidation with `/ledger consolidate <CON-NNN>`.', #candidates))
+      for i = 1, math.min(#candidates, 8) do
+        local c = candidates[i]
+        local est = c.estimated_reduction and c.estimated_reduction.code_tokens_est
+        table.insert(extra_recs, string.format(
+          '  * `%s` [%s · risk:%s · %s]: %s (%s%s)',
+          c.id,
+          tostring(c.strategy or 'refactor'),
+          tostring(c.risk or 'medium'),
+          tostring(c.status or 'proposed'),
+          tostring(c.reason or ''),
+          table.concat(c.targets or {}, ', '),
+          est and (string.format(' · est -%d tokens', est)) or ''
+        ))
+      end
+    end
+    if exp_audit and #(exp_audit.issues or {}) > 0 then
+      local es = exp_audit.summary or {}
+      table.insert(extra_recs, string.format('- **Experiment Audit**: %d issue(s) across %d experiments (%d active, %d archived):', #exp_audit.issues, es.total or 0, es.active or 0, es.archived or 0))
+      for i = 1, math.min(#exp_audit.issues, 8) do
+        local iss = exp_audit.issues[i]
+        table.insert(extra_recs, string.format('  * [%s] %s: %s', tostring(iss.kind or 'issue'), tostring(iss.id or ''), tostring(iss.reason or iss.message or '')))
+      end
+    end
+    if knowledge_audit and #(knowledge_audit.issues or {}) > 0 then
+      table.insert(extra_recs, string.format('- **Knowledge Audit** (`research.md`): %d issue(s) (run `/research audit` for details):', #knowledge_audit.issues))
+      for i = 1, math.min(#knowledge_audit.issues, 8) do
+        local iss = knowledge_audit.issues[i]
+        table.insert(extra_recs, string.format('  * [%s] %s: %s', tostring(iss.kind or 'issue'), tostring(iss.id or ''), tostring(iss.reason or iss.message or '')))
+      end
+    end
+    if #extra_recs > 0 then
+      proposed['Recommendations'] = (proposed['Recommendations'] or '') .. '\n' .. table.concat(extra_recs, '\n')
+    end
+
     local audit_res = ledger:update_sections('audit', proposed)
     local meta = ledger:_meta()
     meta.audit = {
@@ -842,6 +912,8 @@ function M.audit(ledger, opts, cb)
       analyzed_files = analysis.analyzed_files,
       hubs = #analysis.hubs,
       clusters = #analysis.clusters,
+      candidates = #candidates,
+      metrics = analysis.metrics,
       mode = 'local',
       model = 'static',
     }
@@ -849,15 +921,22 @@ function M.audit(ledger, opts, cb)
     ledger:add_subtask({
       kind = 'note',
       title = 'Local static audit (' .. scope_label .. ')',
-      note = string.format('Analyzed %d code files statically (0 LLM requests): %d hubs, %d standalone (%d isolated), %d similar-script clusters.',
-        analysis.analyzed_files, #analysis.hubs, #analysis.standalone, #analysis.isolated, #analysis.clusters),
+      note = string.format('Analyzed %d code files statically (0 LLM requests, cache %d hit/%d miss): %d hubs, %d standalone (%d isolated), %d clusters, %d CON candidates.',
+        analysis.analyzed_files, analysis.cache_hits or 0, analysis.cache_misses or 0, #analysis.hubs, #analysis.standalone, #analysis.isolated, #analysis.clusters, #candidates),
     })
     local lines = {
-      string.format('Ledger local static audit done (%s, %d code files, 0 LLM requests):', scope_label, analysis.analyzed_files),
-      string.format('- Dependency graph: %d shared hub(s), %d standalone (%d isolated)', #analysis.hubs, #analysis.standalone, #analysis.isolated),
-      string.format('- Duplication signals: %d similar-script cluster(s), %d duplicate symbol(s)', #analysis.clusters, #analysis.duplicate_symbols),
+      string.format('Ledger local static audit done (%s, %d code files, ~%d est. code tokens, 0 LLM requests):', scope_label, analysis.analyzed_files, (analysis.metrics and analysis.metrics.code_tokens_est) or 0),
+      string.format('- Dependency graph: %d shared hub(s), %d standalone (%d isolated), %d thin wrapper candidate(s)', #analysis.hubs, #analysis.standalone, #analysis.isolated, #(analysis.thin_wrappers or {})),
+      string.format('- Duplication signals: %d similar-script cluster(s), %d duplicate symbol(s), %d CON candidate(s) saved to candidates.json', #analysis.clusters, #analysis.duplicate_symbols, #candidates),
       string.format('- audit.md: %s', #audit_res.applied > 0 and table.concat(audit_res.applied, ', ') or 'no change'),
     }
+    if exp_audit then
+      local es = exp_audit.summary or {}
+      table.insert(lines, string.format('- Experiment audit: %d total (%d active, %d archived), %d issue(s)', es.total or 0, es.active or 0, es.archived or 0, #(exp_audit.issues or {})))
+    end
+    if knowledge_audit then
+      table.insert(lines, string.format('- Knowledge audit: %d issue(s) in research.md', #(knowledge_audit.issues or {})))
+    end
     local pend = {}
     for _, sec in ipairs(audit_res.pending or {}) do
       table.insert(pend, 'audit.md#' .. sec)
@@ -865,9 +944,18 @@ function M.audit(ledger, opts, cb)
     if #pend > 0 then
       table.insert(lines, '- waiting for /ledger review (edited by you): ' .. table.concat(pend, ', '))
     end
-    table.insert(lines, '/ledger open audit | /ledger audit (add LLM semantic summary & capabilities) | /ledger consolidate | /ledger undo')
+    table.insert(lines, '/ledger open audit | /ledger consolidate list | /ledger audit --deep (targeted semantic audit) | /ledger undo')
     ledger:_notice(#pend > 0 and 'warn' or 'info', table.concat(lines, '\n'))
-    local res = { audit = audit_res, analysis = analysis, scope = scope_label, files = analysis.analyzed_files, local_only = true }
+    local res = {
+      audit = audit_res,
+      analysis = analysis,
+      candidates = candidates,
+      experiment_audit = exp_audit,
+      knowledge_audit = knowledge_audit,
+      scope = scope_label,
+      files = analysis.analyzed_files,
+      local_only = true,
+    }
     if cb then
       cb(true, res)
     end
@@ -884,8 +972,25 @@ function M.audit(ledger, opts, cb)
     local analysis = CA.analyze_repo(ledger.ws, scoped_paths, {
       max_files = cfg.analysis_max_files or 1000,
       similarity_threshold = cfg.similarity_threshold or 0.45,
+      cache_path = cache_path,
     })
-    local scorer = analysis.analyzed_files > 0 and CA.audit_file_scorer(analysis, Ledger.score) or Ledger.score
+    local candidates, exp_audit, knowledge_audit = run_extended_pillars(analysis)
+    local deep_targets = {}
+    if opts.deep then
+      for i = 1, math.min(#candidates, 6) do
+        for _, t in ipairs(candidates[i].targets or {}) do
+          deep_targets[t] = true
+        end
+      end
+    end
+    local base_scorer = analysis.analyzed_files > 0 and CA.audit_file_scorer(analysis, Ledger.score) or Ledger.score
+    local scorer = opts.deep and function(p)
+      local s = base_scorer(p)
+      if s > 0 and deep_targets[p] then
+        return s + 120
+      end
+      return s
+    end or base_scorer
     local files, considered = ledger:_read_files(scoped_paths, {
       max_bytes = cfg.audit_max_bytes or ledger.config.init_max_bytes or 180 * 1024,
       max_file_bytes = ledger.config.max_file_bytes or 24 * 1024,
@@ -900,8 +1005,11 @@ function M.audit(ledger, opts, cb)
       table.insert(file_blocks, string.format('<file path="%s"%s>\n%s\n</file>', f.path, f.truncated and ' truncated="true"' or '', f.content))
     end
     local focus = M.detect_repo_profile(scoped_paths)
+    if opts.deep then
+      table.insert(focus, 1, 'DEEP AUDIT MODE (strictly read-only): prioritize evaluating the high-impact consolidation and duplicate-symbol candidates in `<consolidation_candidates>` for semantic equivalence vs intentional differences, concrete refactoring risks, estimated code reduction, and preservation requirements. Never assume same-named symbols are equivalent without inspecting their implementations.')
+    end
     local parts = {
-      string.format('Audit project "%s" (scope: %s).', vim.fs.basename(ledger.ws.root), scope_label),
+      string.format('Audit project "%s" (scope: %s%s).', vim.fs.basename(ledger.ws.root), scope_label, opts.deep and ', deep targeted mode' or ''),
       '<audit_focus>\n- ' .. table.concat(focus, '\n- ') .. '\n</audit_focus>',
       string.format('<directory_tree files="%d">\n%s\n</directory_tree>', #scoped_paths, Ledger.tree(scoped_paths, ledger.config.tree_max_entries or 300)),
     }
@@ -914,6 +1022,9 @@ function M.audit(ledger, opts, cb)
         #analysis.clusters,
         CA.format_for_prompt(analysis, cfg.analysis_max_bytes or 36 * 1024)
       ))
+    end
+    if #candidates > 0 then
+      table.insert(parts, '<consolidation_candidates>\n' .. util.clip(Consolidation.format_candidates(candidates), 8000) .. '\n</consolidation_candidates>')
     end
     table.insert(parts, string.format('<files read="%d" candidates="%d">\n%s\n</files>', #files, considered, table.concat(file_blocks, '\n')))
     local existing_caps = Ledger.strip_comments(ledger:read('capabilities'))
@@ -1019,7 +1130,17 @@ function M.audit(ledger, opts, cb)
     end
     table.insert(lines, '/ledger open audit | /ledger open capabilities | /ledger consolidate | /ledger undo')
     ledger:_notice(#pend > 0 and 'warn' or 'info', table.concat(lines, '\n'))
-    return true, { audit = audit_res, capabilities = cap_res, analysis = analysis, scope = scope_label, files = #files }
+    return true, {
+      audit = audit_res,
+      capabilities = cap_res,
+      analysis = analysis,
+      candidates = candidates,
+      experiment_audit = exp_audit,
+      knowledge_audit = knowledge_audit,
+      scope = scope_label,
+      files = #files,
+      deep = opts.deep == true,
+    }
   end, cb)
   return true
 end
@@ -1108,14 +1229,128 @@ function M.consolidate_prompt(ledger, opts)
   return table.concat(parts, '\n'), nil
 end
 
---- Launch `/ledger consolidate [path]` as a plan-first task obeying all user
---- permissions, mode restrictions, and approval workflows.
+--- Launch `/ledger consolidate ...`:
+---   - `/ledger consolidate list`                  list CON-NNN candidates (0 LLM)
+---   - `/ledger consolidate show <CON-NNN>`        show candidate details (0 LLM)
+---   - `/ledger consolidate --freeze <CON-NNN> [--tests f1,f2] [--cmd <cmd>]`
+---   - `/ledger consolidate --verify <CON-NNN>`    independent verification (0 LLM)
+---   - `/ledger consolidate --accept <CON-NNN>`    acceptance gate + ledger update (0 LLM)
+---   - `/ledger consolidate --reject <CON-NNN> [reason]`
+---   - `/ledger consolidate <CON-NNN> [--strategy refactor|rebuild|archive]`
+---   - `/ledger consolidate [path]`                plan-first repo consolidation (legacy)
 ---@param ctrl Coagent.Controller
----@param path string?
----@return boolean ok, string? err
-function M.consolidate(ctrl, path)
+---@param arg string?
+---@return boolean ok, any err_or_res
+function M.consolidate(ctrl, arg)
   local l = ctrl and ctrl.ledger
-  local prompt, err = M.consolidate_prompt(l, { path = path })
+  local Consolidation = require('coagent.agent.consolidation')
+  local trimmed = vim.trim(tostring(arg or ''))
+  local first, rest = trimmed:match('^(%S+)%s*(.-)$')
+  first = first or ''
+  rest = vim.trim(rest or '')
+
+  if first == 'list' then
+    local cands = Consolidation.load_candidates(l)
+    ctrl:notice('info', Consolidation.format_candidates(cands))
+    return true, cands
+  elseif first == 'show' then
+    local cand = Consolidation.get_candidate(l, rest)
+    if not cand then
+      return false, 'unknown consolidation candidate: ' .. rest
+    end
+    local lines = {
+      string.format('# %s (%s · %s · risk:%s · status:%s)', cand.id, tostring(cand.kind), tostring(cand.strategy), tostring(cand.risk), tostring(cand.status)),
+      '- Reason: ' .. tostring(cand.reason or ''),
+      '- Provenance: `' .. tostring(cand.provenance or 'static_analysis') .. '`',
+      '- Targets: `' .. table.concat(cand.targets or {}, '`, `') .. '`',
+      '- Preserve: ' .. table.concat(cand.preserve or {}, '; '),
+    }
+    if #(cand.affected_experiments or {}) > 0 then
+      table.insert(lines, '- Affected experiments: ' .. table.concat(cand.affected_experiments, ', '))
+    end
+    ctrl:notice('info', table.concat(lines, '\n'))
+    return true, cand
+  elseif first == '--freeze' then
+    local con_id, extra = rest:match('^(%S+)%s*(.-)$')
+    local cand = Consolidation.get_candidate(l, con_id or '')
+    if not cand then
+      return false, 'unknown consolidation candidate: ' .. tostring(con_id)
+    end
+    local frozen_tests, frozen_configs, frozen_expected, commands = {}, {}, {}, {}
+    local tests_csv = extra:match('%-%-tests%s+(%S+)')
+    if tests_csv then
+      for p in tests_csv:gmatch('[^,]+') do table.insert(frozen_tests, vim.trim(p)) end
+    end
+    local configs_csv = extra:match('%-%-configs%s+(%S+)')
+    if configs_csv then
+      for p in configs_csv:gmatch('[^,]+') do table.insert(frozen_configs, vim.trim(p)) end
+    end
+    local expected_csv = extra:match('%-%-expected%s+(%S+)')
+    if expected_csv then
+      for p in expected_csv:gmatch('[^,]+') do table.insert(frozen_expected, vim.trim(p)) end
+    end
+    local cmd = extra:match('%-%-cmd%s+(.+)$')
+    if cmd and vim.trim(cmd) ~= '' then
+      table.insert(commands, vim.trim(cmd))
+    end
+    local res = Consolidation.freeze_baseline(ctrl, cand, {
+      frozen_tests = frozen_tests,
+      frozen_configs = frozen_configs,
+      frozen_expected = frozen_expected,
+      commands = commands,
+    })
+    if not res.ok then
+      return false, res.err
+    end
+    ctrl:notice('info', string.format('Baseline frozen for %s (%d test file(s) hashed, %d command(s) passed).', cand.id, #frozen_tests, #commands))
+    return true, res.baseline
+  elseif first == '--verify' then
+    local res = Consolidation.verify_independent(ctrl, rest)
+    if not res.ok then
+      ctrl:notice('warn', string.format('Verification FAILED for %s: %s', rest, tostring(res.err)))
+      return false, res.err
+    end
+    local red = res.reduction or {}
+    ctrl:notice('info', string.format(
+      'Independent verification PASSED for %s (target token Δ=%+d, repo token Δ=%+d, cluster Δ=%+d). Run `/ledger consolidate --accept %s` to accept.',
+      res.candidate_id,
+      red.target_tokens_delta or 0,
+      red.repo_tokens_delta or 0,
+      red.repo_clusters_delta or 0,
+      res.candidate_id
+    ))
+    return true, res
+  elseif first == '--accept' then
+    local ok, err = Consolidation.accept_candidate(l, rest)
+    if not ok then
+      return false, err
+    end
+    ctrl:notice('info', string.format('Consolidation %s accepted and recorded in Ledger.', rest:upper()))
+    return true
+  elseif first == '--reject' then
+    local con_id, reason = rest:match('^(%S+)%s*(.-)$')
+    local ok, err = Consolidation.reject_candidate(l, con_id or '', reason ~= '' and reason or 'rejected by user')
+    if not ok then
+      return false, err
+    end
+    ctrl:notice('info', string.format('Consolidation %s marked rejected.', tostring(con_id):upper()))
+    return true
+  elseif first:upper():match('^CON%-%d+$') then
+    local cand = Consolidation.get_candidate(l, first)
+    if not cand then
+      return false, 'unknown consolidation candidate: ' .. first
+    end
+    local strat = rest:match('%-%-strategy%s+(%S+)')
+    local bpath = Consolidation.baseline_path(l, cand.id)
+    local baseline = util.json_decode(util.read_file(bpath) or '')
+    local prompt = Consolidation.build_consolidation_prompt(l, cand, baseline, { strategy = strat })
+    if ctrl.permissions and ctrl.permissions.mode == 'readonly' then
+      ctrl:notice('warn', 'Ledger consolidate: currently in readonly mode. Drafting a read-only consolidation plan; switch to supervised/auto/judge mode to apply edits.')
+    end
+    return ctrl:submit(prompt, { plan = true, skip_director = true })
+  end
+
+  local prompt, err = M.consolidate_prompt(l, { path = trimmed ~= '' and trimmed or nil })
   if not prompt then
     return false, err
   end

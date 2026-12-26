@@ -79,6 +79,7 @@ M.CLAIM_STATUS = {
   tentative = true,
   refuted = true,
   unverified = true,
+  superseded = true,
 }
 
 local function is_fence(line)
@@ -350,7 +351,7 @@ function M.upsert(ledger, kind, opts)
     fields.verification = (fields.verification and tostring(fields.verification):lower()) or 'verified'
   elseif kind == 'claim' then
     if fields.status and not M.CLAIM_STATUS[tostring(fields.status):lower()] then
-      return nil, 'invalid claim status: ' .. tostring(fields.status) .. ' (supported|tentative|refuted|unverified)'
+      return nil, 'invalid claim status: ' .. tostring(fields.status) .. ' (supported|tentative|refuted|unverified|superseded)'
     end
     -- Guardrail: a claim without any backing evidence cannot be marked 'supported'
     if (fields.status == 'supported') and not clean_val(fields.evidence) then
@@ -717,12 +718,15 @@ function M.audit_integrity(ledger, exp_log)
   for kind, list in pairs(parsed.by_kind or {}) do
     local seen = {}
     for _, it in ipairs(list) do
-      local key = norm_sig(it.fields.statement or it.fields.question or it.fields.summary or it.title)
-      if key ~= '' then
-        if seen[key] then
-          table.insert(issues, { id = it.id, severity = 'minor', reason = string.format('Possible duplicate %s entry (matches %s).', kind, seen[key]) })
-        else
-          seen[key] = it.id
+      local st = tostring(it.fields.status or ''):lower()
+      if st ~= 'superseded' and st ~= 'archived' then
+        local key = norm_sig(it.fields.statement or it.fields.question or it.fields.summary or it.title)
+        if key ~= '' then
+          if seen[key] then
+            table.insert(issues, { id = it.id, severity = 'minor', reason = string.format('Possible duplicate %s entry (matches %s).', kind, seen[key]) })
+          else
+            seen[key] = it.id
+          end
         end
       end
     end
@@ -807,7 +811,439 @@ function M.audit_integrity(ledger, exp_log)
     end
   end
 
+  -- 8. Contradictory claims / hypotheses & re-proposed refuted hypotheses (Knowledge Audit)
+  local function norm_tokens(s)
+    local toks = RepoIntel.tokenize(s or '')
+    local set = {}
+    for _, tk in ipairs(toks) do
+      if #tk >= 3 then
+        set[tk] = true
+      end
+    end
+    return set
+  end
+  local function jaccard_sets(a, b)
+    local inter, union = 0, 0
+    for k in pairs(a) do
+      union = union + 1
+      if b[k] then inter = inter + 1 end
+    end
+    for k in pairs(b) do
+      if not a[k] then union = union + 1 end
+    end
+    return union > 0 and (inter / union) or 0
+  end
+
+  local refuted_hyps = {}
+  for _, h in ipairs(parsed.by_kind.hypothesis or {}) do
+    if (h.fields.status or 'open') == 'refuted' then
+      table.insert(refuted_hyps, { item = h, toks = norm_tokens((h.fields.statement or '') .. ' ' .. (h.title or '')) })
+    end
+  end
+  for _, h in ipairs(parsed.by_kind.hypothesis or {}) do
+    if (h.fields.status or 'open') == 'open' then
+      local htoks = norm_tokens((h.fields.statement or '') .. ' ' .. (h.title or ''))
+      for _, rh in ipairs(refuted_hyps) do
+        if jaccard_sets(htoks, rh.toks) >= 0.55 then
+          table.insert(issues, {
+            id = h.id,
+            kind = 'reproposed_refuted_hypothesis',
+            severity = 'major',
+            reason = string.format('Open hypothesis closely overlaps previously refuted %s; differentiate explicitly or cite new conditions.', rh.item.id),
+          })
+          break
+        end
+      end
+    end
+  end
+
+  -- Contradictory claims (supported vs refuted on overlapping topic/RQ)
+  local active_claims = {}
+  for _, c in ipairs(parsed.by_kind.claim or {}) do
+    local st = c.fields.status or 'unverified'
+    if st ~= 'superseded' and st ~= 'archived' then
+      table.insert(active_claims, { item = c, status = st, toks = norm_tokens((c.fields.statement or '') .. ' ' .. (c.title or '')) })
+    end
+  end
+  for i = 1, #active_claims do
+    for j = i + 1, #active_claims do
+      local a, b = active_claims[i], active_claims[j]
+      local opp = (a.status == 'supported' and b.status == 'refuted') or (a.status == 'refuted' and b.status == 'supported')
+      if opp and jaccard_sets(a.toks, b.toks) >= 0.45 then
+        table.insert(issues, {
+          id = b.item.id,
+          kind = 'contradictory_claims',
+          severity = 'major',
+          reason = string.format('Potential contradiction between %s (%s) and %s (%s); record distinguishing applicability conditions or caveats.', a.item.id, a.status, b.item.id, b.status),
+        })
+      end
+    end
+  end
+
+  -- Conflated applicability conditions: supported claim missing caveats when linked evidence/plan specifies dataset/split scope
+  for _, c in ipairs(parsed.by_kind.claim or {}) do
+    if (c.fields.status or '') == 'supported' and not c.fields.caveats and c.fields.evidence then
+      local ev_id = c.fields.evidence:match('(EV%-%d+)')
+      local ev = ev_id and parsed.by_id[ev_id] or nil
+      if ev and ev.fields.summary and (ev.fields.summary:lower():match('split') or ev.fields.summary:lower():match('subset') or ev.fields.summary:lower():match('only on')) then
+        table.insert(issues, {
+          id = c.id,
+          kind = 'missing_applicability_caveat',
+          severity = 'minor',
+          reason = string.format('Supported claim omits Caveats even though linked %s mentions scoped conditions; document applicability limits.', ev.id),
+        })
+      end
+    end
+  end
+
+  -- Resolved RQ with lingering open questions or next actions
+  local resolved_rq = {}
+  for _, rq in ipairs(parsed.by_kind.rq or {}) do
+    local st = (rq.fields.status or 'active'):lower()
+    if st == 'resolved' or st == 'closed' or st == 'answered' then
+      resolved_rq[rq.id] = true
+    end
+  end
+  for _, k in ipairs({ 'open_question', 'next_action' }) do
+    for _, it in ipairs(parsed.by_kind[k] or {}) do
+      if (it.fields.status or 'open') == 'open' and it.fields.related then
+        for rqid in it.fields.related:gmatch('(RQ%-%d+)') do
+          if resolved_rq[rqid] then
+            table.insert(issues, {
+              id = it.id,
+              kind = 'stale_action_on_resolved_rq',
+              severity = 'minor',
+              reason = string.format('Still open even though related %s is resolved; close or re-scope.', rqid),
+            })
+            break
+          end
+        end
+      end
+    end
+  end
+
   return { issues = issues }
+end
+
+local NEGATION_WORDS = {
+  'not', 'no', 'never', 'without', 'fails', 'failed', 'cannot', 'worsens', 'degrades', 'degraded', 'does not', 'did not',
+}
+
+local function has_negation_word(s)
+  local low = ' ' .. tostring(s or ''):lower() .. ' '
+  for _, w in ipairs(NEGATION_WORDS) do
+    if low:find('%f[%a]' .. w .. '%f[%A]') then
+      return true
+    end
+  end
+  return false
+end
+
+local function extract_inline_condition(s)
+  local low = tostring(s or ''):lower()
+  local pats = {
+    '(%f[%a]split%s+[%w_%-]+)',
+    '(%f[%a]dataset%s+[%w_%-]+)',
+    '(%f[%a]subset%s+[%w_%-]+)',
+    '(%f[%a]only%s+on%s+[%w_%-%s]+)',
+    '(%f[%a]when%s+[%w_%-%s]+)',
+    '(%f[%a]under%s+[%w_%-%s]+)',
+  }
+  for _, pat in ipairs(pats) do
+    local m = low:match(pat)
+    if m then
+      return vim.trim(m)
+    end
+  end
+  return nil
+end
+
+--- Classify the semantic relationship between two Claims conservatively:
+---   - 'identical'            : exact normalized duplicate (or >=0.92 token overlap with identical
+---                              numeric values, polarity, RQ/Hypothesis, and applicability conditions)
+---   - 'contradictory'        : opposite status (supported vs refuted), flipped negation polarity,
+---                              or conflicting numeric values on the same statement
+---   - 'different_conditions' : different RQ/Hypothesis or differing applicability caveats /
+---                              dataset/split/subset condition clauses
+---   - 'subset'               : one claim's tokens are strongly contained in the other with
+---                              meaningfully different specificity/length
+---   - 'similar'              : overlapping topic but not provably identical
+---   - 'unrelated'            : low token overlap
+---@param a table claim item
+---@param b table claim item
+---@return string relation, table details
+function M.classify_claim_pair(a, b)
+  local sa = vim.trim(tostring(a.fields and a.fields.statement or a.title or ''))
+  local sb = vim.trim(tostring(b.fields and b.fields.statement or b.title or ''))
+  local na = norm_sig(sa)
+  local nb = norm_sig(sb)
+
+  local sta = (a.fields and a.fields.status or 'unverified'):lower()
+  local stb = (b.fields and b.fields.status or 'unverified'):lower()
+
+  local function tok_set(s)
+    local set, n = {}, 0
+    for _, tk in ipairs(RepoIntel.tokenize(s)) do
+      if #tk >= 3 and not set[tk] then
+        set[tk] = true
+        n = n + 1
+      end
+    end
+    return set, n
+  end
+  local ta, ca = tok_set(sa)
+  local tb, cb = tok_set(sb)
+  local inter, uni = 0, 0
+  for k in pairs(ta) do
+    uni = uni + 1
+    if tb[k] then inter = inter + 1 end
+  end
+  for k in pairs(tb) do
+    if not ta[k] then uni = uni + 1 end
+  end
+  local jaccard = uni > 0 and (inter / uni) or 0
+  local min_c = math.min(ca, cb)
+  local max_c = math.max(ca, cb)
+  local containment = min_c > 0 and (inter / min_c) or 0
+
+  -- Opposite supported/refuted status on overlapping topic -> contradictory
+  local opp_status = (sta == 'supported' and stb == 'refuted') or (sta == 'refuted' and stb == 'supported')
+  if opp_status and jaccard >= 0.45 then
+    return 'contradictory', { jaccard = jaccard, reason = 'opposite_status' }
+  end
+
+  if jaccard < 0.45 and containment < 0.80 then
+    return 'unrelated', { jaccard = jaccard }
+  end
+
+  -- Check negation polarity difference on overlapping statements
+  if has_negation_word(sa) ~= has_negation_word(sb) and jaccard >= 0.50 then
+    return 'contradictory', { jaccard = jaccard, reason = 'negation_polarity_mismatch' }
+  end
+
+  -- Check numeric values (different quantitative results on overlapping claim -> contradictory)
+  local function nums_of(s)
+    local out = {}
+    for num in tostring(s or ''):gmatch('%d+%.?%d*') do
+      table.insert(out, num)
+    end
+    table.sort(out)
+    return table.concat(out, ',')
+  end
+  local numa, numb = nums_of(sa), nums_of(sb)
+  if numa ~= '' and numb ~= '' and numa ~= numb and jaccard >= 0.55 then
+    return 'contradictory', { jaccard = jaccard, reason = 'numeric_value_mismatch' }
+  end
+
+  -- Check RQ / Hypothesis scope difference -> different_conditions
+  local rqa, rqb = vim.trim(tostring(a.fields and a.fields.rq or '')), vim.trim(tostring(b.fields and b.fields.rq or ''))
+  if rqa ~= '' and rqb ~= '' and rqa ~= rqb then
+    return 'different_conditions', { jaccard = jaccard, reason = 'different_rq' }
+  end
+  local ha, hb = vim.trim(tostring(a.fields and a.fields.hypothesis or '')), vim.trim(tostring(b.fields and b.fields.hypothesis or ''))
+  if ha ~= '' and hb ~= '' and ha ~= hb then
+    return 'different_conditions', { jaccard = jaccard, reason = 'different_hypothesis' }
+  end
+
+  -- Check applicability caveats / condition clauses -> different_conditions
+  local function norm_cond(s)
+    return vim.trim(tostring(s or '')):lower():gsub('%s+', ' ')
+  end
+  local cava, cavb = norm_cond(a.fields and a.fields.caveats), norm_cond(b.fields and b.fields.caveats)
+  if cava ~= '' and cavb ~= '' and cava ~= cavb then
+    local cta = tok_set(cava)
+    local ctb = tok_set(cavb)
+    local ci, cu = 0, 0
+    for k in pairs(cta) do cu = cu + 1; if ctb[k] then ci = ci + 1 end end
+    for k in pairs(ctb) do if not cta[k] then cu = cu + 1 end end
+    local cj = cu > 0 and (ci / cu) or 0
+    if cj < 0.75 or nums_of(cava) ~= nums_of(cavb) then
+      return 'different_conditions', { jaccard = jaccard, caveats_jaccard = cj, reason = 'different_caveats' }
+    end
+  end
+  local cla, clb = extract_inline_condition(sa), extract_inline_condition(sb)
+  if (cla or clb) and cla ~= clb then
+    return 'different_conditions', { jaccard = jaccard, reason = 'different_inline_condition' }
+  end
+
+  -- Subset / subsumption check: one claim has significantly more specificity while containing the other
+  if containment >= 0.85 and max_c >= min_c + 3 and jaccard < 0.85 then
+    return 'subset', { jaccard = jaccard, containment = containment }
+  end
+
+  -- Strict identical criterion: exact normalized statement OR >= 0.92 Jaccard with matching numbers & status
+  if sta == stb and ((na ~= '' and na == nb) or (jaccard >= 0.92 and numa == numb)) then
+    return 'identical', { jaccard = jaccard }
+  end
+
+  return 'similar', { jaccard = jaccard }
+end
+
+--- Non-destructive Knowledge Normalization (Phase 5):
+--- Conservatively links ONLY provably `'identical'` duplicate active `CLM-*`
+--- claims under a canonical representative (`status = 'superseded'`), while
+--- keeping `'similar'`, `'different_conditions'`, `'subset'`, and `'contradictory'`
+--- pairs untouched and surfacing them in `review_candidates`.
+--- Preserves ALL original Claim IDs, Evidence IDs (`EV-*`), refutations, and Caveats.
+---@param ledger Coagent.Ledger
+---@param opts {dry_run:boolean?}?
+---@return {normalized:table[], review_candidates:table[], canonical_count:integer, superseded_count:integer}
+function M.normalize_knowledge(ledger, opts)
+  opts = opts or {}
+  local parsed = M.read(ledger)
+  local claims = parsed.by_kind.claim or {}
+
+  local active = {}
+  for _, c in ipairs(claims) do
+    local st = (c.fields.status or 'unverified'):lower()
+    if st ~= 'superseded' and st ~= 'archived' then
+      table.insert(active, c)
+    end
+  end
+
+  local handled = {}
+  local normalized = {}
+  local review_candidates = {}
+  local superseded_count = 0
+  for i = 1, #active do
+    local rep = active[i]
+    local rep_st = (rep.fields.status or 'unverified'):lower()
+    if not handled[rep.id] then
+      local dups = {}
+      for j = i + 1, #active do
+        local cand = active[j]
+        if not handled[cand.id] then
+          local rel, det = M.classify_claim_pair(rep, cand)
+          -- NEVER collapse refuted claims or non-identical pairs!
+          if rel == 'identical' and rep_st ~= 'refuted' then
+            handled[cand.id] = true
+            table.insert(dups, cand)
+          elseif rel == 'similar' or rel == 'different_conditions' or rel == 'subset' or rel == 'contradictory' then
+            table.insert(review_candidates, {
+              a = rep.id,
+              b = cand.id,
+              relation = rel,
+              details = det,
+            })
+          end
+        end
+      end
+      if #dups > 0 then
+        -- Merge unique Evidence IDs and Caveats onto representative without losing anything
+        local ev_set, ev_list = {}, {}
+        local cav_set, cav_list = {}, {}
+        local function add_ev(s)
+          for id in tostring(s or ''):gmatch('(EV%-%d+)') do
+            if not ev_set[id] then ev_set[id] = true; table.insert(ev_list, id) end
+          end
+        end
+        local function add_cav(s)
+          local t = vim.trim(tostring(s or ''))
+          if t ~= '' and not cav_set[t] then cav_set[t] = true; table.insert(cav_list, t) end
+        end
+        add_ev(rep.fields.evidence)
+        add_cav(rep.fields.caveats)
+        local dup_ids = {}
+        for _, d in ipairs(dups) do
+          add_ev(d.fields.evidence)
+          add_cav(d.fields.caveats)
+          table.insert(dup_ids, d.id)
+        end
+        table.insert(normalized, {
+          canonical = rep.id,
+          superseded = dup_ids,
+          merged_evidence = ev_list,
+          merged_caveats = cav_list,
+        })
+        superseded_count = superseded_count + #dups
+        if not opts.dry_run then
+          M.upsert(ledger, 'claim', {
+            id = rep.id,
+            title = rep.title,
+            statement = rep.fields.statement,
+            status = rep.fields.status,
+            trust = rep.fields.trust,
+            evidence = #ev_list > 0 and table.concat(ev_list, ', ') or rep.fields.evidence,
+            source = rep.fields.source,
+            locator = rep.fields.locator,
+            rq = rep.fields.rq,
+            hypothesis = rep.fields.hypothesis,
+            caveats = #cav_list > 0 and table.concat(cav_list, '; ') or rep.fields.caveats,
+          })
+          for _, d in ipairs(dups) do
+            M.upsert(ledger, 'claim', {
+              id = d.id,
+              title = d.title,
+              statement = d.fields.statement,
+              status = 'superseded',
+              trust = d.fields.trust,
+              evidence = d.fields.evidence,
+              source = d.fields.source,
+              locator = d.fields.locator,
+              rq = d.fields.rq,
+              hypothesis = d.fields.hypothesis,
+              caveats = string.format('Superseded by canonical %s%s', rep.id, d.fields.caveats and ('; ' .. d.fields.caveats) or ''),
+            })
+          end
+        end
+      end
+    end
+  end
+
+  return {
+    normalized = normalized,
+    review_candidates = review_candidates,
+    canonical_count = #normalized,
+    superseded_count = superseded_count,
+  }
+end
+
+--- Combined 0-LLM Research Audit report (`/research audit`):
+--- Knowledge Audit + Experiment Audit + Consistency & Reproducibility summary.
+---@param ledger Coagent.Ledger
+---@param exp_log Coagent.Experiments?
+---@return {text:string, knowledge:table, experiments:table}
+function M.full_audit_report(ledger, exp_log)
+  local k_audit = M.audit_integrity(ledger, exp_log)
+  local e_audit = exp_log and require('coagent.agent.experiments').audit(exp_log, ledger) or { issues = {}, summary = { total = 0, active = 0, archived = 0 } }
+  local lines = {
+    '# Research Audit (0 LLM requests)',
+    string.format(
+      '- **Knowledge integrity**: %d issue(s) across `research.md`',
+      #(k_audit.issues or {})
+    ),
+    string.format(
+      '- **Experiments**: %d total (%d active, %d archived), %d audit finding(s)',
+      e_audit.summary.total or 0,
+      e_audit.summary.active or 0,
+      e_audit.summary.archived or 0,
+      #(e_audit.issues or {})
+    ),
+  }
+  if e_audit.summary.reproducibility then
+    local rc = e_audit.summary.reproducibility
+    table.insert(lines, string.format(
+      '- **Reproducibility**: complete=%d · unverified=%d · partial=%d · unavailable=%d',
+      rc.complete or 0, rc.unverified or 0, rc.partial or 0, rc.unavailable or 0
+    ))
+  end
+  if #(k_audit.issues or {}) > 0 then
+    table.insert(lines, '\n## Knowledge & Consistency Findings')
+    for _, is in ipairs(k_audit.issues) do
+      table.insert(lines, string.format('- [%s] **%s**: %s', tostring(is.severity), tostring(is.id), tostring(is.reason)))
+    end
+  end
+  if #(e_audit.issues or {}) > 0 then
+    table.insert(lines, '\n## Experiment & Reproducibility Findings')
+    for _, is in ipairs(e_audit.issues) do
+      table.insert(lines, string.format('- [%s] **%s** (%s): %s', tostring(is.severity), tostring(is.id), tostring(is.kind or 'exp'), tostring(is.reason)))
+    end
+  end
+  return {
+    text = table.concat(lines, '\n'),
+    knowledge = k_audit,
+    experiments = e_audit,
+  }
 end
 
 --- Local 0-LLM duplicate-experiment detector comparing a proposed experiment
@@ -976,26 +1412,66 @@ function M.digest(ledger, opts)
     push('Hypotheses:\n' .. table.concat(slice, '\n'))
   end
 
-  -- 3. Recent Claims & Negative/Key Evidence
+  -- 3. Relevant & Active Claims + Key/Negative Evidence (Phase 5 context slimming:
+  --    prioritize query-relevant active canonical claims & refutations; exclude
+  --    superseded/archived duplicates from default digest while keeping all IDs
+  --    searchable via `research_trace` and Artifact Index!)
   local meta = (ledger and ledger._meta) and ledger:_meta() or {}
   local stale_entries = (type(meta.research_init) == 'table' and type(meta.research_init.stale_entries) == 'table')
       and meta.research_init.stale_entries
     or {}
+  local q_toks = (opts.query and opts.query ~= '') and RepoIntel.tokenize(opts.query) or {}
+  local q_set = {}
+  for _, tk in ipairs(q_toks) do
+    q_set[tk] = true
+  end
+  local function relevance_score(text, idx)
+    local sc = idx * 0.001 -- slight recency tie-breaker
+    if #q_toks > 0 then
+      for _, tk in ipairs(RepoIntel.tokenize(text or '')) do
+        if q_set[tk] then
+          sc = sc + 1
+        end
+      end
+    end
+    return sc
+  end
+
   local ev_lines = {}
   local evs = parsed.by_kind.evidence or {}
-  for i = math.max(1, #evs - 4), #evs do
-    local it = evs[i]
+  local scored_ev = {}
+  for i, it in ipairs(evs) do
+    table.insert(scored_ev, { it = it, score = relevance_score((it.fields.summary or '') .. ' ' .. (it.title or ''), i) })
+  end
+  table.sort(scored_ev, function(a, b) return a.score > b.score end)
+  for i = 1, math.min(5, #scored_ev) do
+    local it = scored_ev[i].it
     local stale_tag = stale_entries[it.id] and ' [STALE SOURCE - REVERIFY]' or ''
     table.insert(ev_lines, string.format('- %s [%s/%s]%s: %s%s', it.id, it.fields.kind or 'fact', it.fields.verification or '?', stale_tag, it.fields.summary or it.title, it.fields.source and (' (' .. it.fields.source .. ')') or ''))
   end
+
   local clms = parsed.by_kind.claim or {}
-  for i = math.max(1, #clms - 4), #clms do
-    local it = clms[i]
+  local scored_clm, hidden_superseded = {}, 0
+  for i, it in ipairs(clms) do
+    local st = (it.fields.status or 'unverified'):lower()
+    if st == 'superseded' or st == 'archived' then
+      hidden_superseded = hidden_superseded + 1
+    else
+      local boost = (st == 'refuted') and 0.5 or 0
+      table.insert(scored_clm, { it = it, score = boost + relevance_score((it.fields.statement or '') .. ' ' .. (it.title or ''), i) })
+    end
+  end
+  table.sort(scored_clm, function(a, b) return a.score > b.score end)
+  for i = 1, math.min(5, #scored_clm) do
+    local it = scored_clm[i].it
     local stale_tag = stale_entries[it.id] and ' [STALE SOURCE - REVERIFY]' or ''
     table.insert(ev_lines, string.format('- %s [%s]%s: %s%s', it.id, it.fields.status or '?', stale_tag, it.fields.statement or it.title, it.fields.evidence and (' [ev: ' .. it.fields.evidence .. ']') or ' [NO EVIDENCE]'))
   end
+  if hidden_superseded > 0 then
+    table.insert(ev_lines, string.format('- (%d superseded claim(s) omitted; use `research_trace` for history)', hidden_superseded))
+  end
   if #ev_lines > 0 then
-    push('Recent Evidence & Claims:\n' .. table.concat(ev_lines, '\n'))
+    push('Active Evidence & Claims:\n' .. table.concat(ev_lines, '\n'))
   end
 
   -- 4. Open Questions & High-priority Next Actions
@@ -1015,8 +1491,8 @@ function M.digest(ledger, opts)
     push('Open Questions & Next Actions:\n' .. table.concat(slice, '\n'))
   end
 
-  -- 5. Integrity warnings (if any ungrounded claims / unverified citations)
-  local audit = M.audit_integrity(ledger, exp_log)
+  -- 5. Integrity warnings (fixes pre-existing undefined `exp_log` via `opts.exp_log`)
+  local audit = M.audit_integrity(ledger, opts.exp_log)
   if #audit.issues > 0 then
     local warn_lines = {}
     for i = 1, math.min(4, #audit.issues) do

@@ -1281,6 +1281,34 @@ function M.research(arg, opts)
     return true
   end
 
+  if sub == 'audit' then
+    local res = ResearchLedger.full_audit_report(c.ledger, c.experiments)
+    local report = res.text
+    if rest:find('%-%-normalize', 1, false) then
+      local norm = ResearchLedger.normalize_knowledge(c.ledger)
+      report = report .. string.format('\n\nNormalized duplicate claims: %d superseded across %d canonical group(s) (all CLM-*/EV-* IDs preserved).', norm.superseded_count or 0, norm.canonical_count or 0)
+    end
+    c:notice('info', report)
+    return true, res
+  end
+
+  if sub == 'normalize' then
+    local dry = rest:find('%-%-dry%-run', 1, false) ~= nil
+    local res = ResearchLedger.normalize_knowledge(c.ledger, { dry_run = dry })
+    if (res.superseded_count or 0) == 0 then
+      c:notice('info', 'Research Ledger knowledge normalization: no duplicate claims detected.')
+    else
+      local lines = {
+        string.format('Research Ledger knowledge normalization (%s): %d duplicate claim(s) linked under %d canonical entry/entries (all CLM-*/EV-* IDs preserved):', dry and 'dry-run' or 'applied', res.superseded_count, res.canonical_count),
+      }
+      for _, grp in ipairs(res.normalized or {}) do
+        table.insert(lines, string.format('  - %s -> canonical %s', table.concat(grp.superseded or {}, ', '), tostring(grp.canonical)))
+      end
+      c:notice('info', table.concat(lines, '\n'))
+    end
+    return true, res
+  end
+
   if sub == 'init' or sub == 'refresh' then
     local ResearchInit = require('coagent.agent.research_init')
     local words = vim.split(rest, '%s+', { trimempty = true })
@@ -1523,7 +1551,7 @@ function M.research(arg, opts)
     return ok
   end
 
-  c:notice('error', '/research: unknown subcommand "' .. sub .. '" (on | off | default | mode | rq | plan | analyze | review | status | next | report | loop)')
+  c:notice('error', '/research: unknown subcommand "' .. sub .. '" (on | off | default | init | refresh | audit | normalize | mode | rq | plan | analyze | review | status | next | report | loop)')
   return false
 end
 
@@ -1997,7 +2025,7 @@ end
 -- Experiment log (/exp)
 ------------------------------------------------------------------------------
 
-M.EXP_USAGE = '/exp [show <id> | diff <a> [b] | note <id> <text> | compare [ids] | run <command> | watch [id] | unwatch [id]]'
+M.EXP_USAGE = '/exp [show <id> | diff <a> [b] | note <id> <text> | compare [ids] | manifest <id> | reproduce <id> [--confirm] | archive [keep_n] | run <command> | watch [id] | unwatch [id]]'
 
 --- Put text into the + register (the unnamed one too, when no clipboard).
 ---@param text string
@@ -2285,6 +2313,96 @@ function M.exp(arg)
     return exp_watch(c, rest)
   elseif verb == 'unwatch' then
     return exp_unwatch(c, rest)
+  elseif verb == 'manifest' then
+    if rest == '' then
+      c:notice('error', '/exp manifest <id>')
+      return false
+    end
+    local lines, err = Exp.manifest_text(log, rest)
+    if not lines then
+      c:notice('error', '/exp manifest: ' .. tostring(err))
+      return false
+    end
+    return true, ui.open('experiment-manifest-' .. tostring(rest):gsub('[^%w%-_]', ''), lines, { ft = 'markdown' })
+  elseif verb == 'archive' then
+    local keep_n = tonumber(rest)
+    local res = log:archive({ keep_n = keep_n })
+    c:notice('info', string.format('Archived %d older experiment(s) (%d active kept). Archive: %s (IDs preserved; `/exp show <id>` still works).', res.archived_count, res.kept_count, res.archive_path))
+    return true, res
+  elseif verb == 'reproduce' then
+    local id_tok, flag = rest:match('^(%S+)%s*(.-)$')
+    if not id_tok then
+      c:notice('error', '/exp reproduce <id> [--confirm]')
+      return false
+    end
+    local plan = log:reproduce_plan(id_tok)
+    if not plan.ok then
+      c:notice('warn', '/exp reproduce: ' .. tostring(plan.err or ('unavailable: ' .. table.concat(plan.missing or {}, ', '))))
+      return false
+    end
+    if flag ~= '--confirm' then
+      local ext_warn = #(plan.unsafe_external_paths or {}) > 0
+          and ('\nWARNING: command references external/live paths (' .. table.concat(plan.unsafe_external_paths, ', ') .. ') and will be blocked unless rewritten.')
+        or ''
+      c:notice(
+        'info',
+        string.format(
+          'Reproduction check for EXP-#%d: status=`%s`%s\nCommand: `%s`\nWill run inside an isolated worktree/temp copy (live workspace untouched).%s\nRe-run `/exp reproduce %d --confirm` to approve and execute.',
+          plan.entry.id,
+          tostring(plan.status),
+          #(plan.missing or {}) > 0 and (' · missing: ' .. table.concat(plan.missing, ', ')) or '',
+          tostring(plan.command),
+          ext_warn,
+          plan.entry.id
+        )
+      )
+      return true, plan
+    end
+    -- Respect existing permission policy & budgets (never bypass!)
+    if c.permissions and c.permissions.mode == 'readonly' then
+      c:notice('error', '/exp reproduce: refused in readonly mode (switch to supervised/auto/judge mode to execute).')
+      return false
+    end
+    if c.permissions and c.registry then
+      local tool = c.registry:get('start_process')
+      if tool and tool.prepare then
+        local prep, perr = tool.prepare({ command = plan.command }, { ws = c.ws, config = c.config, processes = c.processes })
+        if not prep then
+          c:notice('error', '/exp reproduce: command rejected: ' .. tostring(perr))
+          return false
+        end
+        local dec = c.permissions:decide(tool, { command = plan.command }, prep)
+        if dec and dec.action == 'deny' then
+          c:notice('error', '/exp reproduce: denied by permission policy: ' .. tostring(dec.reason))
+          return false
+        end
+      end
+    end
+    if c.monthly and c.monthly.exceeded and c.monthly:exceeded() then
+      c:notice('warn', '/exp reproduce: monthly budget limit reached; adjust /budget before running reproduction.')
+      return false
+    end
+    c:notice('info', string.format('Running isolated reproduction of EXP-#%d...', plan.entry.id))
+    require('coagent.core.async').run(function()
+      local res = log:reproduce(plan.entry.id, { approved = true })
+      vim.schedule(function()
+        if not res.ok then
+          c:notice('warn', string.format('Reproduction of EXP-#%d failed: %s', plan.entry.id, tostring(res.err or ('exit=' .. tostring(res.record and res.record.exit_code)))))
+        else
+          c:notice(
+            'info',
+            string.format(
+              'Reproduction of EXP-#%d complete: code_reproduced=%s · result_reproduced=%s · status=`%s`',
+              plan.entry.id,
+              tostring(res.code_reproduced),
+              tostring(res.result_reproduced),
+              tostring(res.status)
+            )
+          )
+        end
+      end)
+    end)
+    return true
   end
   c:notice('error', '/exp: unknown argument "' .. arg .. '". Usage: ' .. M.EXP_USAGE)
   return false
@@ -2294,7 +2412,7 @@ end
 -- Project ledger (/ledger)
 ------------------------------------------------------------------------------
 
-M.LEDGER_USAGE = '/ledger [init [--audit [path]] | audit [--local] [--exclude <dirs>] [path] | exclude [add|rm|clear] [dirs...] | search <query> | consolidate [path] | check [--exclude <dirs>] [path] | refresh[!] | capture [chat|sessions|code|docs|all] [paths] | note <text> | decision <title> [-- reason [-- alternatives]] | finding <title> [-- evidence] | update | review | undo | log [decisions|findings|subtasks] | open <file> | bundle | info]'
+M.LEDGER_USAGE = '/ledger [init [--audit [path]] | audit [--local|--deep] [--exclude <dirs>] [path] | exclude [add|rm|clear] [dirs...] | search <query> | consolidate [list|show <CON-NNN>|--freeze|--verify|--accept|--reject|<CON-NNN>|path] | check [--exclude <dirs>] [path] | refresh[!] | capture [chat|sessions|code|docs|all] [paths] | note <text> | decision <title> [-- reason [-- alternatives]] | finding <title> [-- evidence] | update | review | undo | log [decisions|findings|subtasks] | open <file> | bundle | info]'
 M.LEDGER_ARGS = { 'init', 'audit', 'exclude', 'search', 'consolidate', 'check', 'refresh', 'capture', 'note', 'decision', 'finding', 'update', 'review', 'undo', 'log', 'open', 'bundle', 'info' }
 
 --- Conversations for /ledger capture: this session, and the newest saved
@@ -2350,6 +2468,7 @@ local function ledger_cmd(arg)
   local verb, rest = arg:match('^(%S+)%s*(.-)$')
   local function parse_audit_check_args(text, allow_local)
     local local_only = false
+    local deep = false
     local excludes, path_tokens = {}, {}
     local raw = {}
     for tok in tostring(text or ''):gmatch('%S+') do
@@ -2369,6 +2488,9 @@ local function ledger_cmd(arg)
       if allow_local and tok == '--local' then
         local_only = true
         i = i + 1
+      elseif allow_local and tok == '--deep' then
+        deep = true
+        i = i + 1
       elseif tok == '--exclude' or tok == '-x' then
         if raw[i + 1] then
           push_csv(raw[i + 1])
@@ -2386,6 +2508,7 @@ local function ledger_cmd(arg)
     end
     return {
       local_only = local_only,
+      deep = deep,
       exclude_dirs = #excludes > 0 and excludes or nil,
       path = #path_tokens > 0 and table.concat(path_tokens, ' ') or nil,
     }
@@ -2417,6 +2540,7 @@ local function ledger_cmd(arg)
     return ok
   elseif verb == 'audit' then
     local parsed = parse_audit_check_args(rest, true)
+    parsed.experiments = c.experiments
     local ok, res_or_err = l:audit(parsed)
     if not ok then
       notice('error', '/ledger audit: ' .. tostring(res_or_err))

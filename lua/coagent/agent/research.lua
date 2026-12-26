@@ -100,12 +100,22 @@ end
 ---@param session table?
 ---@return string[]
 function M.builtin_skill_paths(config, session)
+  local paths = {}
   local r = M.resolve(config, session)
-  if not r.enabled or r.builtin_skills == false then
-    return {}
+  if r.enabled and r.builtin_skills ~= false then
+    local d = M.builtin_skills_dir()
+    if d then
+      table.insert(paths, d)
+    end
   end
-  local d = M.builtin_skills_dir()
-  return d and { d } or {}
+  if config and type(config.consolidation) == 'table' and config.consolidation.builtin_skills == true then
+    local d = M.builtin_skills_dir()
+    local cdir = d and (vim.fs.dirname(d) .. '/consolidation') or nil
+    if cdir and vim.fn.isdirectory(cdir) == 1 then
+      table.insert(paths, cdir)
+    end
+  end
+  return paths
 end
 
 --- Deterministic signature fragment for system-prompt cache invalidation when

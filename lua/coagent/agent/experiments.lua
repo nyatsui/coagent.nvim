@@ -386,18 +386,32 @@ local function ensure_dir(dir)
   vim.uv.fs_chmod(dir, tonumber('700', 8))
 end
 
---- All entries, oldest first (re-read when the file changed).
----@return Coagent.ExperimentEntry[]
-function Log:list()
-  local path = self:path()
+---@return string archive JSONL path for older experiments (never deleted on compaction)
+function Log:archive_path()
+  return (self:path():gsub('%.jsonl$', '.archive.jsonl'))
+end
+
+---@return string artifact index JSON path (lightweight refs; never duplicates weights/datasets)
+function Log:artifact_index_path()
+  return (self:path():gsub('%.jsonl$', '.artifacts.json'))
+end
+
+---@param id integer|string
+---@return string snapshot directory for a single experiment
+function Log:snapshot_dir(id)
+  local base = vim.fs.dirname(self:path())
+  local key = vim.fn.sha256(self.ws.root):sub(1, 12)
+  return base .. '/snapshots/' .. key .. '/exp-' .. tostring(id)
+end
+
+local function read_jsonl(path, cache_ref)
   local st = vim.uv.fs_stat(path)
   if not st then
-    self.cache = nil
-    return {}
+    return {}, {}, 0, nil
   end
   local stamp = st.size .. ':' .. st.mtime.sec .. ':' .. st.mtime.nsec
-  if self.cache and self.cache.stamp == stamp then
-    return self.cache.entries
+  if cache_ref and cache_ref.stamp == stamp then
+    return cache_ref.entries, cache_ref.by_id, cache_ref.lines, stamp
   end
   local by_id, order, lines = {}, {}, 0
   local text = util.read_file(path) or ''
@@ -421,19 +435,97 @@ function Log:list()
   for _, id in ipairs(order) do
     table.insert(entries, by_id[id])
   end
-  self.cache = { stamp = stamp, entries = entries, by_id = by_id, lines = lines }
+  return entries, by_id, lines, stamp
+end
+
+--- Archived entries, oldest first (cached by mtime+size).
+---@return Coagent.ExperimentEntry[]
+function Log:list_archived()
+  local path = self:archive_path()
+  local entries, by_id, lines, stamp = read_jsonl(path, self.archive_cache)
+  if not stamp then
+    self.archive_cache = nil
+    return {}
+  end
+  for _, e in ipairs(entries) do
+    e.archived = true
+  end
+  self.archive_cache = { stamp = stamp, entries = entries, by_id = by_id, lines = lines }
   return entries
+end
+
+--- Active entries (default), or merged Active + Archived when `opts.include_archived == true`.
+---@param opts {include_archived:boolean?}?
+---@return Coagent.ExperimentEntry[]
+function Log:list(opts)
+  local path = self:path()
+  local entries, by_id, lines, stamp = read_jsonl(path, self.cache)
+  if not stamp then
+    self.cache = nil
+    entries = {}
+  else
+    self.cache = { stamp = stamp, entries = entries, by_id = by_id, lines = lines }
+  end
+  if opts and opts.include_archived then
+    local arch = self:list_archived()
+    if #arch == 0 then
+      return entries
+    end
+    local merged, order = {}, {}
+    for _, e in ipairs(arch) do
+      if not merged[e.id] then
+        table.insert(order, e.id)
+      end
+      merged[e.id] = e
+    end
+    for _, e in ipairs(entries) do
+      if not merged[e.id] then
+        table.insert(order, e.id)
+      end
+      merged[e.id] = e
+    end
+    table.sort(order)
+    local out = {}
+    for _, id in ipairs(order) do
+      table.insert(out, merged[id])
+    end
+    return out
+  end
+  return entries
+end
+
+--- Next monotonically increasing ID across BOTH Active and Archived logs.
+---@return integer
+function Log:_next_id()
+  local max_id = 0
+  for _, e in ipairs(self:list()) do
+    if e.id and e.id > max_id then
+      max_id = e.id
+    end
+  end
+  for _, e in ipairs(self:list_archived()) do
+    if e.id and e.id > max_id then
+      max_id = e.id
+    end
+  end
+  return max_id + 1
 end
 
 ---@param id integer|string
 ---@return Coagent.ExperimentEntry?
 function Log:get(id)
-  id = tonumber(tostring(id or ''):match('^[#e]?(%d+)$'))
+  local s = vim.trim(tostring(id or ''))
+  id = tonumber(s:match('^[Ee][Xx][Pp]%-#?(%d+)$') or s:match('^[#eE]?(%d+)$'))
   if not id then
     return nil
   end
   self:list()
-  return self.cache and self.cache.by_id[id] or nil
+  local active = self.cache and self.cache.by_id[id] or nil
+  if active then
+    return active
+  end
+  self:list_archived()
+  return self.archive_cache and self.archive_cache.by_id[id] or nil
 end
 
 local function encode(e)
@@ -474,7 +566,7 @@ function Log:_write(e)
 end
 
 --- Link an experiment entry to Research Ledger metadata (RQ, Hypothesis, Plan,
---- seed, dataset split, outcome). Persisted in experiments.jsonl.
+--- seed, dataset split, outcome). Persisted in active or archived JSONL without duplicating IDs.
 ---@param id integer|string
 ---@param meta {rq_id:string?, hypothesis_id:string?, plan_id:string?, seed:string|number?, dataset_split:string?, outcome:string?}
 ---@return Coagent.ExperimentEntry?, string?
@@ -483,24 +575,93 @@ function Log:link_research(id, meta)
   if not e then
     return nil, 'unknown experiment: ' .. tostring(id)
   end
+  e = vim.deepcopy(e)
   meta = meta or {}
   for _, k in ipairs({ 'rq_id', 'hypothesis_id', 'plan_id', 'seed', 'dataset_split', 'outcome' }) do
     if meta[k] ~= nil then
       e[k] = tostring(meta[k])
     end
   end
-  self:_write(e)
+  if e.archived then
+    self:_append_archive({ e })
+  else
+    self:_write(e)
+  end
   return e
 end
 
---- Rewrite the file with one line per entry (keeping the newest max_entries).
+--- Append/upsert entries into the Archived Experiment Log atomically (temp + rename),
+--- deduplicating by ID so crashes mid-archive can never corrupt JSONL or duplicate IDs.
+---@param entries table[]
+---@return boolean
+function Log:_append_archive(entries)
+  if type(entries) ~= 'table' or #entries == 0 then
+    return true
+  end
+  local apath = self:archive_path()
+  ensure_dir(vim.fs.dirname(apath))
+  local existing = self:list_archived()
+  local by_id, order = {}, {}
+  for _, e in ipairs(existing) do
+    if not by_id[e.id] then
+      table.insert(order, e.id)
+    end
+    by_id[e.id] = e
+  end
+  for _, e in ipairs(entries) do
+    local copy = vim.deepcopy(e)
+    copy.archived = true
+    if not by_id[copy.id] then
+      table.insert(order, copy.id)
+    end
+    by_id[copy.id] = copy
+  end
+  table.sort(order)
+  local lines = {}
+  for _, id in ipairs(order) do
+    table.insert(lines, encode(by_id[id]))
+  end
+  local tmp = apath .. '.tmp'
+  local fd = vim.uv.fs_open(tmp, 'w', tonumber('600', 8))
+  if not fd then
+    return false
+  end
+  vim.uv.fs_write(fd, table.concat(lines, '\n') .. (#lines > 0 and '\n' or ''))
+  vim.uv.fs_close(fd)
+  vim.uv.fs_chmod(tmp, tonumber('600', 8))
+  local ok_ren = vim.uv.fs_rename(tmp, apath)
+  if not ok_ren then
+    pcall(vim.uv.fs_unlink, tmp)
+    return false
+  end
+  self.archive_cache = nil
+  return true
+end
+
+--- Rewrite the active file with one line per entry; non-running entries older than
+--- `max_entries` are moved atomically to the Archived Experiment Log (NEVER deleted).
+--- Running experiments always remain in Active.
 function Log:_compact()
   local entries = self:list()
   local max = self.config.max_entries or 500
   local first = math.max(1, #entries - max + 1)
+  local displaced, kept = {}, {}
+  for i, e in ipairs(entries) do
+    if i < first and e.status ~= 'running' then
+      table.insert(displaced, e)
+    else
+      table.insert(kept, e)
+    end
+  end
+  if #displaced > 0 then
+    -- Commit archive FIRST atomically; if archive fails, abort compaction to prevent data loss!
+    if not self:_append_archive(displaced) then
+      return
+    end
+  end
   local out = {}
-  for i = first, #entries do
-    table.insert(out, encode(entries[i]))
+  for _, e in ipairs(kept) do
+    table.insert(out, encode(e))
   end
   local path = self:path()
   local tmp = path .. '.tmp'
@@ -513,6 +674,96 @@ function Log:_compact()
   vim.uv.fs_chmod(tmp, tonumber('600', 8))
   vim.uv.fs_rename(tmp, path)
   self.cache = nil
+end
+
+--- Archive older non-running experiments into `.archive.jsonl` while keeping
+--- `keep_n` newest runs and runs linked to active research items. IDs never change.
+---@param opts {keep_n:integer?, keep_ids:table<integer,boolean>?}?
+---@return {archived_count:integer, kept_count:integer, archive_path:string, ok:boolean}
+function Log:archive(opts)
+  opts = opts or {}
+  local entries = self:list()
+  local keep_n = math.max(0, tonumber(opts.keep_n) or 50)
+  local keep_ids = opts.keep_ids or {}
+  local cutoff = math.max(1, #entries - keep_n + 1)
+  local to_archive, to_keep = {}, {}
+  for i, e in ipairs(entries) do
+    local keep = (i >= cutoff) or (e.status == 'running') or (keep_ids[e.id] == true)
+    if keep then
+      table.insert(to_keep, e)
+    else
+      table.insert(to_archive, e)
+    end
+  end
+  if #to_archive > 0 then
+    if not self:_append_archive(to_archive) then
+      return {
+        ok = false,
+        archived_count = 0,
+        kept_count = #entries,
+        archive_path = self:archive_path(),
+      }
+    end
+    local out = {}
+    for _, e in ipairs(to_keep) do
+      table.insert(out, encode(e))
+    end
+    local path = self:path()
+    local tmp = path .. '.tmp'
+    local fd = vim.uv.fs_open(tmp, 'w', tonumber('600', 8))
+    if fd then
+      vim.uv.fs_write(fd, table.concat(out, '\n') .. (#out > 0 and '\n' or ''))
+      vim.uv.fs_close(fd)
+      vim.uv.fs_chmod(tmp, tonumber('600', 8))
+      vim.uv.fs_rename(tmp, path)
+      self.cache = nil
+    end
+  end
+  return {
+    ok = true,
+    archived_count = #to_archive,
+    kept_count = #to_keep,
+    archive_path = self:archive_path(),
+  }
+end
+
+--- Search active and archived experiments by command, name, notes, settings,
+--- or linked research IDs.
+---@param query string
+---@param opts {include_archived:boolean?, limit:integer?}?
+---@return Coagent.ExperimentEntry[]
+function Log:search(query, opts)
+  opts = opts or {}
+  local q = vim.trim(tostring(query or '')):lower()
+  local inc = opts.include_archived ~= false
+  local all = self:list({ include_archived = inc })
+  if q == '' then
+    return all
+  end
+  local limit = tonumber(opts.limit) or 50
+  local hits = {}
+  for i = #all, 1, -1 do
+    local e = all[i]
+    local hay = table.concat({
+      tostring(e.id or ''),
+      tostring(e.name or ''),
+      tostring(e.command or ''),
+      tostring(e.rq_id or ''),
+      tostring(e.hypothesis_id or ''),
+      tostring(e.plan_id or ''),
+      tostring(e.outcome or ''),
+      table.concat(vim.tbl_map(function(n)
+        return type(n) == 'table' and tostring(n.text or '') or tostring(n)
+      end, e.notes or {}), ' '),
+    }, ' '):lower()
+    if hay:find(q, 1, true) then
+      table.insert(hits, e)
+      if #hits >= limit then
+        break
+      end
+    end
+  end
+  return hits
 end
 
 ------------------------------------------------------------------------------
@@ -805,6 +1056,901 @@ local function git(root, args, max)
   return out, false
 end
 
+local SNAPSHOT_SECRET_PATTERNS = {
+  '^%.env',
+  '/%.env',
+  'secret',
+  'credential',
+  'private_key',
+  'id_rsa',
+  'id_ed25519',
+  '%.pem$',
+  '%.key$',
+  '%.p12$',
+  '%.pfx$',
+  '%.netrc$',
+}
+
+local SNAPSHOT_BINARY_EXT = {
+  pt = true, pth = true, ckpt = true, onnx = true, bin = true, safetensors = true,
+  npz = true, npy = true, h5 = true, hdf5 = true, parquet = true, feather = true,
+  zip = true, tar = true, gz = true, tgz = true, bz2 = true, xz = true, zst = true,
+  png = true, jpg = true, jpeg = true, gif = true, webp = true, pdf = true,
+  so = true, dylib = true, dll = true, exe = true, o = true, a = true, wav = true, mp4 = true,
+}
+
+local SNAPSHOT_SKIP_DIR = {
+  ['.git'] = true, ['.coagent'] = true, ['node_modules'] = true,
+  ['.venv'] = true, ['venv'] = true, ['__pycache__'] = true,
+  ['dist'] = true, ['build'] = true, ['target'] = true, ['.mypy_cache'] = true,
+  ['.pytest_cache'] = true, ['.ruff_cache'] = true,
+}
+
+local function is_safe_snapshot_file(rel, abs, max_file_bytes)
+  if type(rel) ~= 'string' or rel == '' then
+    return false, 'invalid_path'
+  end
+  local low = rel:lower()
+  for seg in rel:gmatch('[^/]+') do
+    if SNAPSHOT_SKIP_DIR[seg] then
+      return false, 'ignored_dir'
+    end
+  end
+  for _, pat in ipairs(SNAPSHOT_SECRET_PATTERNS) do
+    if low:match(pat) then
+      return false, 'secret_excluded'
+    end
+  end
+  local ext = low:match('%.([%w]+)$')
+  if ext and SNAPSHOT_BINARY_EXT[ext] then
+    return false, 'binary_or_weights_excluded'
+  end
+  local st = vim.uv.fs_stat(abs)
+  if not st or st.type ~= 'file' then
+    return false, 'not_a_file'
+  end
+  if (st.size or 0) > (max_file_bytes or (256 * 1024)) then
+    return false, 'too_large'
+  end
+  return true, nil
+end
+
+--- Capture a non-destructive code snapshot for experiment `id` without touching
+--- the user's git branch, index, or working tree. Never copies secrets or large
+--- binaries/datasets/weights.
+---@param id integer
+---@param git_info table
+--- Detect external/absolute path dependencies (datasets, configs, outputs) in a command.
+---@param command string
+---@param settings table?
+---@param root string
+---@return string[] external_deps, string[] unsafe_write_paths
+local function inspect_command_paths(command, settings, root)
+  local ext_deps, unsafe_writes = {}, {}
+  local seen_ext, seen_wr = {}, {}
+  local norm_root = vim.fs.normalize(root or '')
+  local function push_ext(p)
+    if p and p ~= '' and not seen_ext[p] then
+      seen_ext[p] = true
+      table.insert(ext_deps, p)
+    end
+  end
+  local function push_wr(p)
+    if p and p ~= '' and not seen_wr[p] then
+      seen_wr[p] = true
+      table.insert(unsafe_writes, p)
+    end
+  end
+  local cmd = tostring(command or '')
+  -- Check output redirections targeting absolute or parent-escaping paths
+  for redir_target in cmd:gmatch('>>?%s*["\']?([^%s"\';|&]+)') do
+    if redir_target:sub(1, 1) == '/' or redir_target:find('%.%.', 1, false) then
+      if not vim.startswith(redir_target, '/dev/') then
+        push_wr(redir_target)
+        push_ext(redir_target)
+      end
+    end
+  end
+  -- Check tokens for absolute paths (ignoring standard system binaries like /usr/bin/python3)
+  local tokens = {}
+  for tok in cmd:gmatch('%S+') do
+    local clean_tok = tok:gsub('^["\']', ''):gsub('["\']$', '')
+    table.insert(tokens, clean_tok)
+  end
+  for i, tok in ipairs(tokens) do
+    local flag, val = tok:match('^(%-%-[%w_%-]+)=(.+)$')
+    if not val then
+      val = tok
+      flag = i > 1 and tokens[i - 1]:match('^(%-%-[%w_%-]+)$') or nil
+    end
+    local is_abs = val:sub(1, 1) == '/' and not vim.startswith(val, '/usr/bin/') and not vim.startswith(val, '/bin/') and not vim.startswith(val, '/opt/homebrew/bin/') and not vim.startswith(val, '/dev/')
+    local is_parent = val:find('^%.%./') ~= nil or val:find('/%.%./') ~= nil
+    if is_abs or is_parent then
+      -- Ignore first token if it's the interpreter executable path
+      if i > 1 then
+        push_ext(val)
+        local low_flag = tostring(flag or ''):lower()
+        local looks_write = low_flag:find('out') or low_flag:find('save') or low_flag:find('log') or low_flag:find('ckpt') or low_flag:find('checkpoint') or low_flag:find('dir') or low_flag:find('result')
+        if looks_write or (norm_root ~= '' and vim.startswith(vim.fs.normalize(val), norm_root)) then
+          push_wr(val)
+        end
+      end
+    end
+  end
+  -- Also inspect parsed settings for external config/dataset references
+  for _, key in ipairs({ 'dataset', 'data', 'config', 'cfg', 'checkpoint', 'ckpt', 'output_dir' }) do
+    local v = settings and settings[key]
+    if type(v) == 'string' and (v:sub(1, 1) == '/' or v:find('^%.%./')) then
+      push_ext(v)
+    end
+  end
+  return ext_deps, unsafe_writes
+end
+
+--- Lightweight fingerprint of workspace code state (to detect edits occurring
+--- DURING an experiment run, which invalidate reproducibility).
+---@return string
+function Log:_code_state_fingerprint()
+  local root = self.ws.root
+  local head = git(root, { 'rev-parse', 'HEAD' })
+  if head then
+    local st = git(root, { 'status', '--porcelain' }) or ''
+    local diff = git(root, vim.list_extend({ 'diff', 'HEAD', '--no-color', '--no-ext-diff' }, Workspace.git_pathspec())) or ''
+    return vim.fn.sha256(head .. '\0' .. st .. '\0' .. diff)
+  end
+  -- Non-git: hash relative paths + size + mtime of top-level & nested source files
+  local parts = {}
+  local function walk(dir, prefix, depth)
+    if depth > 4 then return end
+    local h = vim.uv.fs_scandir(dir)
+    if not h then return end
+    while true do
+      local name, typ = vim.uv.fs_scandir_next(h)
+      if not name then break end
+      if not SNAPSHOT_SKIP_DIR[name] then
+        local rel = prefix ~= '' and (prefix .. '/' .. name) or name
+        local abs = dir .. '/' .. name
+        if typ == 'directory' then
+          walk(abs, rel, depth + 1)
+        elseif typ == 'file' then
+          local ok_s = is_safe_snapshot_file(rel, abs, 256 * 1024)
+          if ok_s then
+            local st = vim.uv.fs_stat(abs)
+            table.insert(parts, string.format('%s:%d:%d', rel, st and st.size or 0, st and st.mtime and st.mtime.sec or 0))
+          end
+        end
+      end
+    end
+  end
+  walk(root, '', 0)
+  table.sort(parts)
+  return vim.fn.sha256(table.concat(parts, '\n'))
+end
+
+---@param opts {host:string?, command:string?, settings:table?}?
+---@return table source_manifest
+function Log:_capture_snapshot(id, git_info, opts)
+  opts = opts or {}
+  local root = self.ws.root
+  local max_file = tonumber(self.config.max_snapshot_file_bytes) or (256 * 1024)
+  local max_total = tonumber(self.config.max_snapshot_total_bytes) or (2 * 1024 * 1024)
+  local is_remote = opts.host ~= nil and tostring(opts.host) ~= ''
+  local ext_deps = inspect_command_paths(opts.command or '', opts.settings, root)
+
+  if git_info and git_info.head then
+    local full_diff = git(root, vim.list_extend({ 'diff', 'HEAD', '--no-color', '--no-ext-diff' }, Workspace.git_pathspec())) or ''
+    local binary_changes = (full_diff:find('Binary files ', 1, true) ~= nil) or (full_diff:find('GIT binary patch', 1, true) ~= nil)
+    local dirty = (full_diff ~= '') or (type(git_info.untracked) == 'table' and #git_info.untracked > 0)
+    if not dirty then
+      return {
+        vcs = 'git',
+        git_commit = git_info.head,
+        branch = git_info.branch,
+        dirty = false,
+        snapshot_ref = git_info.head,
+        snapshot_hash = git_info.head:sub(1, 12),
+        binary_changes = binary_changes or nil,
+        external_dependencies = #ext_deps > 0 and ext_deps or nil,
+        remote = is_remote,
+      }
+    end
+    local sdir = self:snapshot_dir(id)
+    ensure_dir(sdir)
+    local hash_parts = { git_info.head }
+    local total_bytes = 0
+    local patch_truncated = false
+    if full_diff ~= '' then
+      local redacted = util.redact(full_diff)
+      if #redacted <= max_total then
+        util.write_file(sdir .. '/changes.patch', redacted)
+        vim.uv.fs_chmod(sdir .. '/changes.patch', tonumber('600', 8))
+        total_bytes = total_bytes + #redacted
+        table.insert(hash_parts, vim.fn.sha256(redacted))
+      else
+        patch_truncated = true
+      end
+    end
+    local captured, omitted = {}, {}
+    for _, rel in ipairs(git_info.untracked or {}) do
+      local info = self.ws:check(rel)
+      if info and info.inside and not info.symlink_escape then
+        local ok_safe, why = is_safe_snapshot_file(rel, info.real or info.abs, max_file)
+        if ok_safe then
+          local body = util.read_file(info.real or info.abs)
+          if body and (total_bytes + #body) <= max_total then
+            local dst = sdir .. '/untracked/' .. rel
+            vim.fn.mkdir(vim.fs.dirname(dst), 'p')
+            util.write_file(dst, util.redact(body))
+            vim.uv.fs_chmod(dst, tonumber('600', 8))
+            total_bytes = total_bytes + #body
+            table.insert(captured, rel)
+            table.insert(hash_parts, rel .. ':' .. vim.fn.sha256(body))
+          else
+            table.insert(omitted, { path = rel, reason = 'snapshot_budget_exceeded' })
+          end
+        else
+          table.insert(omitted, { path = rel, reason = why })
+        end
+      end
+    end
+    return {
+      vcs = 'git',
+      git_commit = git_info.head,
+      branch = git_info.branch,
+      dirty = true,
+      snapshot_ref = sdir,
+      snapshot_hash = vim.fn.sha256(table.concat(hash_parts, '|')):sub(1, 16),
+      patch_saved = full_diff ~= '' and vim.uv.fs_stat(sdir .. '/changes.patch') ~= nil,
+      diff_truncated = patch_truncated or nil,
+      binary_changes = binary_changes or nil,
+      untracked_captured = #captured > 0 and captured or nil,
+      untracked_omitted = #omitted > 0 and omitted or nil,
+      external_dependencies = #ext_deps > 0 and ext_deps or nil,
+      remote = is_remote,
+    }
+  end
+
+  -- Non-Git workspace: capture permitted small source/config files safely
+  local sdir = self:snapshot_dir(id)
+  ensure_dir(sdir)
+  local captured, omitted, hash_parts = {}, {}, {}
+  local total_bytes = 0
+  local function walk(dir, prefix)
+    local h = vim.uv.fs_scandir(dir)
+    if not h then
+      return
+    end
+    while true do
+      local name, typ = vim.uv.fs_scandir_next(h)
+      if not name then
+        break
+      end
+      local rel = prefix ~= '' and (prefix .. '/' .. name) or name
+      local abs = dir .. '/' .. name
+      if typ == 'directory' then
+        if not SNAPSHOT_SKIP_DIR[name] then
+          walk(abs, rel)
+        end
+      elseif typ == 'file' then
+        local ok_safe, why = is_safe_snapshot_file(rel, abs, max_file)
+        if ok_safe then
+          local body = util.read_file(abs)
+          if body and (total_bytes + #body) <= max_total then
+            local dst = sdir .. '/files/' .. rel
+            vim.fn.mkdir(vim.fs.dirname(dst), 'p')
+            util.write_file(dst, util.redact(body))
+            vim.uv.fs_chmod(dst, tonumber('600', 8))
+            total_bytes = total_bytes + #body
+            table.insert(captured, rel)
+            table.insert(hash_parts, rel .. ':' .. vim.fn.sha256(body))
+          else
+            table.insert(omitted, { path = rel, reason = 'snapshot_budget_exceeded' })
+          end
+        else
+          table.insert(omitted, { path = rel, reason = why })
+        end
+      end
+    end
+  end
+  walk(root, '')
+  table.sort(hash_parts)
+  return {
+    vcs = 'none',
+    dirty = false,
+    snapshot_ref = sdir,
+    snapshot_hash = #hash_parts > 0 and vim.fn.sha256(table.concat(hash_parts, '|')):sub(1, 16) or nil,
+    files_captured = #captured,
+    untracked_omitted = #omitted > 0 and omitted or nil,
+    external_dependencies = #ext_deps > 0 and ext_deps or nil,
+    remote = is_remote,
+  }
+end
+
+--- Lightweight local environment fingerprint (zero slow subprocesses).
+---@param python string?
+---@return table env
+function Log:_env_fingerprint(python)
+  local root = self.ws.root
+  local lock_file, lock_hash = nil, nil
+  for _, cand in ipairs({ 'uv.lock', 'poetry.lock', 'requirements.txt', 'pyproject.toml', 'conda-lock.yml', 'environment.yml', 'package-lock.json', 'Cargo.lock' }) do
+    local p = root .. '/' .. cand
+    local st = vim.uv.fs_stat(p)
+    if st and st.type == 'file' and (st.size or 0) <= 4 * 1024 * 1024 then
+      local body = util.read_file(p)
+      if body then
+        lock_file = cand
+        lock_hash = vim.fn.sha256(body):sub(1, 16)
+        break
+      end
+    end
+  end
+  local container_digest = nil
+  local df = root .. '/Dockerfile'
+  if vim.uv.fs_stat(df) then
+    local body = util.read_file(df)
+    if body then
+      container_digest = 'dockerfile:' .. vim.fn.sha256(body):sub(1, 16)
+    end
+  end
+  return {
+    python_version = python,
+    lock_file = lock_file,
+    dependency_lock_hash = lock_hash,
+    container_digest = container_digest,
+  }
+end
+
+--- Update lightweight Artifact Index (`<stem>.artifacts.json`).
+---@param id integer
+---@param artifacts table
+function Log:_update_artifact_index(id, artifacts)
+  if type(artifacts) ~= 'table' or next(artifacts) == nil then
+    return
+  end
+  local ipath = self:artifact_index_path()
+  ensure_dir(vim.fs.dirname(ipath))
+  local cur = util.json_decode(util.read_file(ipath) or '') or {}
+  cur[tostring(id)] = {
+    experiment_id = 'EXP-#' .. tostring(id),
+    updated_at = now_s(),
+    artifacts = artifacts,
+  }
+  local tmp = ipath .. '.tmp'
+  util.write_file(tmp, vim.json.encode(cur))
+  vim.uv.fs_chmod(tmp, tonumber('600', 8))
+  vim.uv.fs_rename(tmp, ipath)
+end
+
+--- Compute honest reproducibility status (`complete | partial | unavailable | unverified`).
+---@param manifest table
+---@param root string
+---@return string status, string[] missing
+function M.evaluate_reproducibility(manifest, root)
+  local missing = {}
+  local exec = manifest.execution or {}
+  local src = manifest.source or {}
+  local env = manifest.environment or {}
+
+  if not exec.command or vim.trim(tostring(exec.command)) == '' then
+    table.insert(missing, 'execution.command')
+  end
+  if exec.remote or src.remote then
+    table.insert(missing, 'remote_host_snapshot_unverified')
+  end
+
+  local source_unavailable = false
+  if src.vcs == 'git' then
+    if not src.git_commit then
+      source_unavailable = true
+      table.insert(missing, 'source.git_commit')
+    else
+      local ok_obj = git(root, { 'cat-file', '-e', src.git_commit .. '^{commit}' })
+      if ok_obj == nil then
+        source_unavailable = true
+        table.insert(missing, 'source.git_commit_unreachable:' .. tostring(src.git_commit))
+      end
+    end
+    if src.dirty then
+      if not src.snapshot_ref or vim.fn.isdirectory(tostring(src.snapshot_ref)) ~= 1 then
+        source_unavailable = true
+        table.insert(missing, 'source.dirty_snapshot_missing')
+      end
+      if src.diff_truncated and not src.patch_saved then
+        table.insert(missing, 'source.diff_truncated')
+      end
+    end
+  elseif src.vcs == 'none' then
+    if not src.snapshot_ref or vim.fn.isdirectory(tostring(src.snapshot_ref)) ~= 1 then
+      source_unavailable = true
+      table.insert(missing, 'source.local_snapshot_missing')
+    end
+  else
+    source_unavailable = true
+    table.insert(missing, 'source.snapshot_unavailable')
+  end
+
+  if src.binary_changes then
+    table.insert(missing, 'source.binary_changes_unrestorable')
+  end
+  if src.modified_during_run then
+    table.insert(missing, 'source.modified_during_run')
+  end
+  if type(src.untracked_omitted) == 'table' and #src.untracked_omitted > 0 then
+    table.insert(missing, string.format('source.untracked_omitted(%d)', #src.untracked_omitted))
+  end
+  if type(src.external_dependencies) == 'table' and #src.external_dependencies > 0 then
+    table.insert(missing, string.format('source.external_dependencies(%d)', #src.external_dependencies))
+  end
+  if not env.dependency_lock_hash and not env.container_digest then
+    table.insert(missing, 'environment.dependency_lock_hash')
+  end
+
+  if source_unavailable then
+    return 'unavailable', missing
+  end
+  if #missing > 0 then
+    return 'partial', missing
+  end
+  local repro = manifest.reproducibility or {}
+  -- Strict: `complete` requires BOTH code reproduction AND explicit numeric/result verification!
+  if repro.code_reproduced == true and repro.result_reproduced == true then
+    return 'complete', {}
+  end
+  if repro.code_reproduced == true and repro.result_reproduced == nil then
+    return 'partial', { 'reproducibility.no_comparable_metrics_verified' }
+  end
+  return 'unverified', {}
+end
+
+--- Build or refresh the Experiment Manifest v1 for entry `e` without fabricating
+--- missing information for legacy entries.
+---@param id integer|string
+---@return table? manifest, string? err
+function Log:manifest(id)
+  local e = self:get(id)
+  if not e then
+    return nil, 'unknown experiment: ' .. tostring(id)
+  end
+  local m = type(e.manifest) == 'table' and vim.deepcopy(e.manifest) or nil
+  if not m then
+    -- Synthesize honest manifest for legacy pre-Phase-2 records
+    local s = e.settings or {}
+    m = {
+      schema_version = 1,
+      experiment_id = 'EXP-#' .. tostring(e.id),
+      research = {
+        rq_id = e.rq_id,
+        hypothesis_id = e.hypothesis_id,
+        plan_id = e.plan_id,
+      },
+      execution = {
+        command = e.command,
+        working_directory = e.cwd,
+        host = e.host,
+        remote = e.host ~= nil and tostring(e.host) ~= '',
+        seed = e.seed or s.seed,
+      },
+      source = {
+        vcs = e.head and 'git' or 'unknown',
+        git_commit = e.head,
+        branch = e.branch,
+        dirty = (e.diff_hash ~= nil) or (type(e.untracked) == 'table' and #e.untracked > 0),
+        snapshot_ref = e.head,
+        snapshot_hash = e.diff_hash or (e.head and e.head:sub(1, 12) or nil),
+        diff_truncated = e.diff_truncated == true,
+      },
+      environment = {
+        python_version = e.python,
+        dependency_lock_hash = nil,
+        container_digest = nil,
+      },
+      data = {
+        dataset_id = s.dataset or s.data,
+        dataset_version = s.dataset_version or s.data_version,
+        split_hash = e.dataset_split or s.split,
+      },
+      artifacts = {
+        config = s.config or s.cfg,
+        metrics = e.files and e.files[1] or nil,
+        checkpoint = s.checkpoint or s.ckpt or s.output_dir,
+        predictions = s.predictions or s.pred_out,
+        log = nil,
+      },
+      reproducibility = {
+        status = 'partial',
+        missing_requirements = {},
+        reproduction_runs = {},
+      },
+    }
+  else
+    -- Sync any newly linked research metadata
+    m.research = m.research or {}
+    m.research.rq_id = e.rq_id or m.research.rq_id
+    m.research.hypothesis_id = e.hypothesis_id or m.research.hypothesis_id
+    m.research.plan_id = e.plan_id or m.research.plan_id
+    if e.seed then
+      m.execution = m.execution or {}
+      m.execution.seed = e.seed
+    end
+  end
+  local st, missing = M.evaluate_reproducibility(m, self.ws.root)
+  m.reproducibility = m.reproducibility or {}
+  m.reproducibility.status = st
+  m.reproducibility.missing_requirements = missing
+  return m
+end
+
+--- Format Experiment Manifest as Markdown for `/exp manifest <id>`.
+---@param log Coagent.Experiments
+---@param id integer|string
+---@return string[]? lines, string? err
+function M.manifest_text(log, id)
+  local m, err = log:manifest(id)
+  if not m then
+    return nil, err
+  end
+  local e = log:get(id)
+  local lines = {
+    string.format('# Experiment Manifest · %s%s', tostring(m.experiment_id), (e and e.archived) and ' (archived)' or ''),
+    '',
+    string.format('- **Reproducibility**: `%s`', tostring(m.reproducibility.status)),
+  }
+  if #(m.reproducibility.missing_requirements or {}) > 0 then
+    table.insert(lines, '- **Missing requirements**: ' .. table.concat(m.reproducibility.missing_requirements, ', '))
+  end
+  if m.reproducibility.last_verified_at then
+    table.insert(
+      lines,
+      string.format(
+        '- **Last reproduction check**: %s · code_reproduced=%s · result_reproduced=%s',
+        os.date('%Y-%m-%d %H:%M', m.reproducibility.last_verified_at),
+        tostring(m.reproducibility.code_reproduced),
+        tostring(m.reproducibility.result_reproduced)
+      )
+    )
+  end
+  table.insert(lines, '')
+  table.insert(lines, '```json')
+  table.insert(lines, vim.json.encode(m))
+  table.insert(lines, '```')
+  return lines
+end
+
+--- Inspect whether experiment `id` can be reproduced in an isolated workspace.
+---@param id integer|string
+---@return table plan
+function Log:reproduce_plan(id)
+  local e = self:get(id)
+  if not e then
+    return { ok = false, err = 'unknown experiment: ' .. tostring(id) }
+  end
+  local m = self:manifest(id)
+  local st = m.reproducibility.status
+  local cmd = m.execution and m.execution.command or e.command
+  local ext_deps, unsafe_writes = inspect_command_paths(cmd, e.settings, self.ws.root)
+  return {
+    ok = st ~= 'unavailable',
+    entry = e,
+    manifest = m,
+    status = st,
+    missing = m.reproducibility.missing_requirements or {},
+    command = cmd,
+    external_dependencies = ext_deps,
+    unsafe_external_paths = unsafe_writes,
+  }
+end
+
+--- Reproduce experiment `id` in an isolated workspace (Git worktree or temp
+--- copy — NEVER modifying the live workspace), separating code reproduction
+--- from numeric/statistical metric reproduction.
+---@param id integer|string
+---@param opts {approved:boolean?, allow_external_paths:boolean?, run_fn:(fun(cmd:string, cwd:string):{ok:boolean, code:integer?, output:string?})?, metric_tol:number?, metric_keys:string[]?}?
+---@return table result
+function Log:reproduce(id, opts)
+  opts = opts or {}
+  local plan = self:reproduce_plan(id)
+  if not plan.ok then
+    return {
+      ok = false,
+      status = plan.status or 'unavailable',
+      err = plan.err or ('reproduction unavailable: ' .. table.concat(plan.missing or {}, ', ')),
+      missing = plan.missing,
+    }
+  end
+  if opts.approved ~= true then
+    return {
+      ok = false,
+      needs_approval = true,
+      plan = plan,
+      err = 'explicit approval required before running isolated reproduction',
+    }
+  end
+  if #(plan.unsafe_external_paths or {}) > 0 and opts.allow_external_paths ~= true then
+    return {
+      ok = false,
+      blocked_external_paths = plan.unsafe_external_paths,
+      err = 'refused isolated reproduction: command targets live/external path(s) that could overwrite existing assets: ' .. table.concat(plan.unsafe_external_paths, ', '),
+    }
+  end
+  local e, m = plan.entry, plan.manifest
+  local src = m.source or {}
+  local iso_dir = nil
+  local cleanup = function() end
+
+  if src.vcs == 'git' and src.git_commit then
+    iso_dir = vim.fn.tempname()
+    local add = vim.system({ 'git', '-C', self.ws.root, 'worktree', 'add', '--detach', iso_dir, src.git_commit }, { text = true }):wait(10000)
+    if not add or add.code ~= 0 then
+      pcall(vim.fn.delete, iso_dir, 'rf')
+      return { ok = false, status = 'unavailable', err = 'could not create isolated worktree at ' .. tostring(src.git_commit) .. ': ' .. tostring(add and add.stderr or '') }
+    end
+    local root_dir = self.ws.root
+    cleanup = function()
+      pcall(function()
+        vim.system({ 'git', '-C', root_dir, 'worktree', 'remove', '--force', iso_dir }, { text = true }):wait(5000)
+      end)
+      pcall(vim.fn.delete, iso_dir, 'rf')
+    end
+    -- Apply saved full patch & untracked files if dirty snapshot exists
+    if src.dirty and src.snapshot_ref and vim.fn.isdirectory(src.snapshot_ref) == 1 then
+      local pfile = src.snapshot_ref .. '/changes.patch'
+      if vim.uv.fs_stat(pfile) then
+        local ap = vim.system({ 'git', '-C', iso_dir, 'apply', '--whitespace=nowarn', pfile }, { text = true }):wait(10000)
+        if not ap or ap.code ~= 0 then
+          cleanup()
+          return { ok = false, status = 'unavailable', err = 'failed to apply snapshot patch: ' .. tostring(ap and ap.stderr or '') }
+        end
+      end
+      local udir = src.snapshot_ref .. '/untracked'
+      if vim.fn.isdirectory(udir) == 1 then
+        for _, rel in ipairs(src.untracked_captured or {}) do
+          local body = util.read_file(udir .. '/' .. rel)
+          if body then
+            vim.fn.mkdir(vim.fs.dirname(iso_dir .. '/' .. rel), 'p')
+            util.write_file(iso_dir .. '/' .. rel, body)
+          end
+        end
+      end
+    end
+  elseif src.vcs == 'none' and src.snapshot_ref and vim.fn.isdirectory(src.snapshot_ref .. '/files') == 1 then
+    iso_dir = vim.fn.tempname()
+    vim.fn.mkdir(iso_dir, 'p')
+    cleanup = function()
+      pcall(vim.fn.delete, iso_dir, 'rf')
+    end
+    local function copy_tree(from_d, to_d)
+      local h = vim.uv.fs_scandir(from_d)
+      if not h then
+        return
+      end
+      while true do
+        local name, typ = vim.uv.fs_scandir_next(h)
+        if not name then
+          break
+        end
+        if typ == 'directory' then
+          vim.fn.mkdir(to_d .. '/' .. name, 'p')
+          copy_tree(from_d .. '/' .. name, to_d .. '/' .. name)
+        elseif typ == 'file' then
+          local body = util.read_file(from_d .. '/' .. name)
+          if body then
+            util.write_file(to_d .. '/' .. name, body)
+          end
+        end
+      end
+    end
+    copy_tree(src.snapshot_ref .. '/files', iso_dir)
+  else
+    return { ok = false, status = 'unavailable', err = 'no restorable code snapshot available for experiment #' .. tostring(e.id) }
+  end
+
+  local iso_tmp = iso_dir .. '/.coagent_repro_tmp'
+  vim.fn.mkdir(iso_tmp, 'p')
+  local ok_run, run_res_or_err = pcall(function()
+    if type(opts.run_fn) == 'function' then
+      return opts.run_fn(plan.command, iso_dir)
+    end
+    local sp = vim.system({ 'sh', '-c', plan.command }, {
+      cwd = iso_dir,
+      text = true,
+      env = {
+        TMPDIR = iso_tmp,
+        COAGENT_REPRO_ISOLATED = '1',
+      },
+    }):wait(tonumber(opts.timeout_ms) or 60000)
+    return {
+      ok = sp and sp.code == 0,
+      code = sp and sp.code or 1,
+      output = (sp and ((sp.stdout or '') .. (sp.stderr or ''))) or '',
+    }
+  end)
+  -- Always clean up isolated worktree/temp dir even if execution errored/interrupted
+  cleanup()
+
+  local run_res = ok_run and run_res_or_err or { ok = false, code = 1, output = tostring(run_res_or_err) }
+  local code_reproduced = (run_res and run_res.ok == true) and ((e.code == nil) or (run_res.code == e.code))
+  local repro_metrics = M.extract(run_res and run_res.output or '', self.config)
+  local tol = tonumber(opts.metric_tol) or 1e-3
+  local metric_deltas = {}
+  local missing_metrics = {}
+  local comparable_metrics = 0
+  local expected_numeric = 0
+  local all_within_tol = true
+  local check_keys = opts.metric_keys or vim.tbl_keys(e.metrics or {})
+  for _, k in ipairs(check_keys) do
+    local orig_v = e.metrics and e.metrics[k]
+    if type(orig_v) == 'number' then
+      expected_numeric = expected_numeric + 1
+      local new_v = repro_metrics.values and repro_metrics.values[k]
+      if type(new_v) == 'number' then
+        comparable_metrics = comparable_metrics + 1
+        local diff = math.abs(new_v - orig_v)
+        metric_deltas[k] = { original = orig_v, reproduced = new_v, abs_diff = diff, within_tol = diff <= tol }
+        if diff > tol then
+          all_within_tol = false
+        end
+      else
+        table.insert(missing_metrics, k)
+        all_within_tol = false
+      end
+    end
+  end
+
+  -- Never claim `result_reproduced = true` purely from exit code 0!
+  local result_reproduced = nil
+  local metric_status = 'verified'
+  if expected_numeric > 0 then
+    result_reproduced = code_reproduced and (comparable_metrics == expected_numeric) and all_within_tol
+    metric_status = result_reproduced and 'within_tolerance' or (#missing_metrics > 0 and 'missing_metrics' or 'out_of_tolerance')
+  else
+    -- No predefined numeric metrics to compare: code ran, but numeric result reproduction is unverified (nil)
+    if code_reproduced then
+      result_reproduced = nil
+      metric_status = 'no_comparable_metrics'
+    else
+      result_reproduced = false
+      metric_status = 'execution_failed'
+    end
+  end
+
+  local record = {
+    verified_at = now_s(),
+    exit_code = run_res and run_res.code or 1,
+    code_reproduced = code_reproduced,
+    result_reproduced = result_reproduced,
+    metric_status = metric_status,
+    metric_tol = tol,
+    metric_deltas = metric_deltas,
+    missing_metrics = #missing_metrics > 0 and missing_metrics or nil,
+  }
+  m.reproducibility.code_reproduced = code_reproduced
+  m.reproducibility.result_reproduced = result_reproduced
+  m.reproducibility.last_verified_at = record.verified_at
+  m.reproducibility.reproduction_runs = m.reproducibility.reproduction_runs or {}
+  table.insert(m.reproducibility.reproduction_runs, record)
+  local new_st, new_missing = M.evaluate_reproducibility(m, self.ws.root)
+  m.reproducibility.status = new_st
+  m.reproducibility.missing_requirements = new_missing
+  e.manifest = m
+  if e.archived then
+    self:_append_archive({ e })
+  else
+    self:_write(e)
+  end
+
+  return {
+    ok = code_reproduced,
+    code_reproduced = code_reproduced,
+    result_reproduced = result_reproduced,
+    status = new_st,
+    metric_deltas = metric_deltas,
+    record = record,
+  }
+end
+
+--- Deterministic 0-LLM Experiment Audit (Phase 3.2):
+--- detects semantic duplicates, missing reproducibility, broken artifacts,
+--- missing snapshots, dataset/split inconsistencies, unlinked runs, and
+--- finished runs without conclusions.
+---@param log Coagent.Experiments
+---@param ledger table?
+---@return {issues:table[], summary:table}
+function M.audit(log, ledger)
+  local issues = {}
+  if not log or not log:enabled() then
+    return { issues = issues, summary = { total = 0, active = 0, archived = 0 } }
+  end
+  local active = log:list()
+  local archived = log:list_archived()
+  local all = log:list({ include_archived = true })
+
+  -- Check linked IDs in Research Ledger if available
+  local linked_ids = {}
+  if ledger then
+    local ok_rl, RL = pcall(require, 'coagent.agent.research_ledger')
+    if ok_rl then
+      local parsed = RL.read(ledger)
+      for _, it in ipairs((parsed and parsed.entries) or {}) do
+        for _, v in pairs(it.fields or {}) do
+          for num in tostring(v):gmatch('EXP%-#?(%d+)') do
+            linked_ids[tonumber(num)] = true
+          end
+        end
+      end
+    end
+  end
+
+  local seen_sig = {}
+  local hyp_splits = {}
+  local repro_counts = { complete = 0, unverified = 0, partial = 0, unavailable = 0 }
+
+  for _, e in ipairs(all) do
+    local eid = 'EXP-#' .. tostring(e.id)
+    local m = log:manifest(e.id)
+    local rst = m and m.reproducibility and m.reproducibility.status or 'unavailable'
+    repro_counts[rst] = (repro_counts[rst] or 0) + 1
+
+    if rst == 'unavailable' then
+      table.insert(issues, { id = eid, kind = 'missing_snapshot', severity = 'error', reason = 'reproducibility unavailable: ' .. table.concat(m.reproducibility.missing_requirements or {}, ', ') })
+    elseif rst == 'partial' then
+      table.insert(issues, { id = eid, kind = 'partial_reproducibility', severity = 'warn', reason = 'reproducibility partial: ' .. table.concat(m.reproducibility.missing_requirements or {}, ', ') })
+    end
+
+    -- Check artifact paths referenced on disk
+    for _, f in ipairs(e.files or {}) do
+      local info = log.ws and log.ws:check(f)
+      if info and info.inside and not info.exists then
+        table.insert(issues, { id = eid, kind = 'missing_artifact', severity = 'warn', reason = 'referenced artifact missing on disk: ' .. tostring(f) })
+      end
+    end
+
+    -- Semantic duplicate detection (same command + settings + diff_hash)
+    local sig = table.concat({
+      tostring(e.command or ''):gsub('%s+', ' '),
+      tostring(e.diff_hash or e.head or ''),
+      vim.json.encode(e.settings or {}),
+    }, '|')
+    if seen_sig[sig] then
+      table.insert(issues, { id = eid, kind = 'duplicate_experiment', severity = 'warn', reason = 'semantically duplicates EXP-#' .. tostring(seen_sig[sig]) .. ' (same command, settings, and code hash)' })
+    else
+      seen_sig[sig] = e.id
+    end
+
+    -- Dataset/split consistency within same hypothesis
+    if e.hypothesis_id and m and m.data and m.data.split_hash then
+      local prev_split = hyp_splits[e.hypothesis_id]
+      if prev_split and prev_split.split ~= m.data.split_hash then
+        table.insert(issues, {
+          id = eid,
+          kind = 'dataset_split_mismatch',
+          severity = 'warn',
+          reason = string.format('dataset split (%s) differs from EXP-#%d (%s) under %s', tostring(m.data.split_hash), prev_split.id, tostring(prev_split.split), tostring(e.hypothesis_id)),
+        })
+      else
+        hyp_splits[e.hypothesis_id] = { id = e.id, split = m.data.split_hash }
+      end
+    end
+
+    -- Unlinked to Research Ledger & missing conclusion on finished runs
+    if ledger and not linked_ids[e.id] and not e.hypothesis_id and not e.plan_id then
+      table.insert(issues, { id = eid, kind = 'unlinked_experiment', severity = 'info', reason = 'not linked to any Research Ledger hypothesis/plan/evidence' })
+    end
+    if e.status == 'done' and not e.outcome and #(e.notes or {}) == 0 and not linked_ids[e.id] then
+      table.insert(issues, { id = eid, kind = 'no_conclusion', severity = 'info', reason = 'finished run has no recorded outcome, note, or linked evidence' })
+    end
+  end
+
+  return {
+    issues = issues,
+    summary = {
+      total = #all,
+      active = #active,
+      archived = #archived,
+      reproducibility = repro_counts,
+    },
+  }
+end
+
 --- Git HEAD, branch, `git diff HEAD` (hash of the full diff, capped copy),
 --- numstat and untracked files of the workspace.
 ---@return table
@@ -904,10 +2050,13 @@ function Log:begin(command, cwd, opts)
     detected = how
   end
   local name = type(opts.name) == 'string' and vim.trim(opts.name) ~= '' and util.ellipsize(util.redact(vim.trim(opts.name)), 80) or nil
-  local entries = self:list()
-  local id = (#entries > 0 and entries[#entries].id or 0) + 1
+  local id = self:_next_id()
   local settings, settings_order = M.settings(util.redact(command))
   local started_ms, started_s = util.now(), now_s()
+  local git_info = self:_git_info()
+  local begin_code_fp = self:_code_state_fingerprint()
+  local snap = self:_capture_snapshot(id, git_info, vim.tbl_extend('force', opts, { command = command, settings = settings }))
+  local env_fp = self:_env_fingerprint(opts.python)
   local e = vim.tbl_extend('force', {
     id = id,
     time = started_s,
@@ -924,7 +2073,41 @@ function Log:begin(command, cwd, opts)
     metrics = {},
     metric_order = {},
     notes = {},
-  }, self:_git_info())
+  }, git_info)
+  e.manifest = {
+    schema_version = 1,
+    experiment_id = 'EXP-#' .. tostring(id),
+    research = { rq_id = nil, hypothesis_id = nil, plan_id = nil },
+    execution = {
+      command = e.command,
+      working_directory = e.cwd,
+      host = opts.host,
+      remote = opts.host ~= nil and tostring(opts.host) ~= '',
+      seed = settings.seed,
+    },
+    source = snap,
+    environment = env_fp,
+    data = {
+      dataset_id = settings.dataset or settings.data,
+      dataset_version = settings.dataset_version or settings.data_version,
+      split_hash = settings.split or settings.dataset_split,
+    },
+    artifacts = {
+      config = settings.config or settings.cfg,
+      metrics = nil,
+      checkpoint = settings.checkpoint or settings.ckpt or settings.output_dir,
+      predictions = settings.predictions or settings.pred_out,
+      log = nil,
+    },
+    reproducibility = {
+      status = 'unverified',
+      missing_requirements = {},
+      reproduction_runs = {},
+    },
+  }
+  local rst, rmiss = M.evaluate_reproducibility(e.manifest, self.ws.root)
+  e.manifest.reproducibility.status = rst
+  e.manifest.reproducibility.missing_requirements = rmiss
   self:_write(e)
   local log = self
   local finished = false
@@ -948,10 +2131,31 @@ function Log:begin(command, cwd, opts)
       e.files = #files > 0 and files or nil
       e.series = res.series
       e.output_tail = util.clip_tail(util.redact((out:gsub('\27%[[%d;?]*%a', ''))), log.config.max_output_tail or 8192)
-      -- keep notes added while the run was going
+      -- keep notes & research links added while the run was going
       local cur = log:get(e.id)
-      if cur and cur.notes then
-        e.notes = cur.notes
+      if cur then
+        if cur.notes then e.notes = cur.notes end
+        for _, rk in ipairs({ 'rq_id', 'hypothesis_id', 'plan_id', 'seed', 'dataset_split', 'outcome' }) do
+          if cur[rk] ~= nil then e[rk] = cur[rk] end
+        end
+      end
+      if type(e.manifest) == 'table' then
+        -- Detect code modifications that occurred DURING the run!
+        local end_code_fp = log:_code_state_fingerprint()
+        if begin_code_fp and end_code_fp and end_code_fp ~= begin_code_fp then
+          e.manifest.source = e.manifest.source or {}
+          e.manifest.source.modified_during_run = true
+          local rst2, rmiss2 = M.evaluate_reproducibility(e.manifest, log.ws.root)
+          e.manifest.reproducibility = e.manifest.reproducibility or {}
+          e.manifest.reproducibility.status = rst2
+          e.manifest.reproducibility.missing_requirements = rmiss2
+        end
+        e.manifest.artifacts = e.manifest.artifacts or {}
+        if e.files and #e.files > 0 then
+          e.manifest.artifacts.metrics = e.files[1]
+          e.manifest.artifacts.files = e.files
+        end
+        log:_update_artifact_index(e.id, e.manifest.artifacts)
       end
       log:_write(e)
       return e
@@ -981,7 +2185,11 @@ function Log:note(id, text)
   end
   e = vim.deepcopy(e)
   table.insert(e.notes, { time = now_s(), text = util.redact(text) })
-  self:_write(e)
+  if e.archived then
+    self:_append_archive({ e })
+  else
+    self:_write(e)
+  end
   return true
 end
 

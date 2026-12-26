@@ -33,6 +33,7 @@ M.LIST_FIELDS = {
   'constraints',
   'relevant_capabilities',
   'relevant_skills',
+  'lean_guidance',
   'acceptance_criteria',
   'verification_methods',
   'assumptions',
@@ -250,6 +251,10 @@ function M.format_for_execution(spec, opts)
   if spec.relevant_skills then
     table.insert(lines, '')
     push_list(lines, 'Relevant skills', spec.relevant_skills)
+  end
+  if spec.lean_guidance and not NON_EXEC_INTENTS[spec.intent] then
+    table.insert(lines, '')
+    push_list(lines, 'Lean coding guidance (keep scope minimal; do not refactor unrequested areas)', spec.lean_guidance)
   end
   if spec.acceptance_criteria then
     table.insert(lines, '')

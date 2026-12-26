@@ -331,6 +331,15 @@ local defaults = {
     combine_with_prompt_director = false,
   },
 
+  -- Continuous Code & Research Consolidation (`/ledger audit`, `/ledger consolidate`,
+  -- `/exp manifest|reproduce|archive`, `/research audit`): automatic consolidation
+  -- is strictly disabled by default (`auto = false`).
+  consolidation = {
+    auto = false, -- never auto-consolidate without explicit user command/approval
+    builtin_skills = false, -- opt-in bundled verified-consolidation skill
+    default_strategy = 'refactor', -- 'refactor' | 'rebuild' | 'archive'
+  },
+
   -- Budget-Aware Counterfactual Model Routing (`/route`, `:CoagentRoute`):
   -- Opt-in task-admission & role-boundary model routing with Model Performance
   -- Ledger, Method A (zero-LLM post-hoc critic), Evaluation Scheduler,
