@@ -432,10 +432,7 @@ function Ledger:_notice(level, text)
 end
 
 local function ensure_dir(dir)
-  if vim.fn.isdirectory(dir) == 0 then
-    vim.fn.mkdir(dir, 'p', DIR_MODE)
-  end
-  vim.uv.fs_chmod(dir, DIR_MODE)
+  util.ensure_private_dir(dir, DIR_MODE)
 end
 
 local function write(path, text)

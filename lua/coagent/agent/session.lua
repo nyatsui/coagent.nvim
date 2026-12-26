@@ -414,12 +414,7 @@ function Store:project_dir(root)
   return self.dir .. '/' .. key
 end
 
-local function ensure_dir(path)
-  if vim.fn.isdirectory(path) == 0 then
-    vim.fn.mkdir(path, 'p', tonumber('700', 8))
-  end
-  vim.uv.fs_chmod(path, tonumber('700', 8))
-end
+local ensure_dir = util.ensure_private_dir
 
 ---@param session Coagent.Session
 ---@param opts table?

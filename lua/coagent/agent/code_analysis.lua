@@ -2485,6 +2485,294 @@ function M.build_candidates(analysis, opts)
   return out
 end
 
+--- Extract function definitions (name, start_line, end_line, normalized tokens)
+--- for function-level structural similarity comparison across files — capable of
+--- finding equivalent logic even when function names or variable names differ.
+---@param path string
+---@param content string
+---@param lang string
+---@return table[] funcs
+local function extract_functions_for_similarity(path, content, lang)
+  local funcs = {}
+  local lines = vim.split(tostring(content or ''), '\n', { plain = true })
+  if lang == 'lua' then
+    local i = 1
+    while i <= #lines do
+      local line = lines[i]
+      local name = line:match('^local%s+function%s+([%a_][%w_]*)%s*%(')
+        or line:match('^function%s+([%a_][%w_%.%:]+)%s*%(')
+      if name then
+        local start_l = i
+        local end_l = i
+        -- Top-level function ends at column-0 `end`
+        if not line:match('%f[%a]end%f[%A]%s*$') then
+          for j = i + 1, math.min(#lines, i + 120) do
+            if lines[j]:match('^end%f[%A]') then
+              end_l = j
+              break
+            end
+          end
+        end
+        if end_l > start_l and (end_l - start_l + 1) >= 4 then
+          local body_lines = {}
+          for k = start_l + 1, end_l - 1 do
+            table.insert(body_lines, lines[k])
+          end
+          local body = table.concat(body_lines, '\n')
+          local toks = tokenize_fallback(body, 'lua')
+          -- Normalize local identifiers to <ID> (keep keywords & punctuation/operators)
+          local LUA_KW = {
+            ['and'] = true, ['break'] = true, ['do'] = true, ['else'] = true, ['elseif'] = true,
+            ['end'] = true, ['false'] = true, ['for'] = true, ['function'] = true, ['if'] = true,
+            ['in'] = true, ['local'] = true, ['nil'] = true, ['not'] = true, ['or'] = true,
+            ['repeat'] = true, ['return'] = true, ['then'] = true, ['true'] = true, ['until'] = true,
+            ['while'] = true, pairs = true, ipairs = true, pcall = true, type = true, tostring = true,
+            tonumber = true, table = true, string = true, math = true, vim = true, uv = true, fn = true,
+          }
+          local norm = {}
+          for _, tk in ipairs(toks) do
+            if tk:match('^[%a_][%w_]*$') and not LUA_KW[tk] then
+              table.insert(norm, '<ID>')
+            else
+              table.insert(norm, tk)
+            end
+          end
+          if #norm >= 12 then
+            local sh, sh_n = build_shingles(norm)
+            table.insert(funcs, {
+              path = path,
+              name = name,
+              lang = 'lua',
+              start_line = start_l,
+              end_line = end_l,
+              lines = end_l - start_l + 1,
+              bytes = #body,
+              norm_hash = vim.fn.sha256(table.concat(norm, ' ')),
+              shingles = sh,
+              shingle_count = sh_n,
+              raw_tokens = toks,
+            })
+          end
+          i = end_l + 1
+        else
+          i = i + 1
+        end
+      else
+        i = i + 1
+      end
+    end
+  elseif lang == 'python' then
+    local i = 1
+    while i <= #lines do
+      local indent, name = lines[i]:match('^(%s*)def%s+([%a_][%w_]*)%s*%(')
+      if name then
+        local base_ind = #indent
+        local start_l, end_l = i, i
+        for j = i + 1, math.min(#lines, i + 120) do
+          local l = lines[j]
+          if vim.trim(l) ~= '' then
+            local ind = #(l:match('^(%s*)') or '')
+            if ind <= base_ind then
+              break
+            end
+            end_l = j
+          end
+        end
+        if end_l > start_l and (end_l - start_l + 1) >= 4 then
+          local body_lines = {}
+          for k = start_l + 1, end_l do
+            table.insert(body_lines, lines[k])
+          end
+          local body = table.concat(body_lines, '\n')
+          local toks = tokenize_fallback(body, 'python')
+          local PY_KW = {
+            ['and'] = true, ['as'] = true, ['assert'] = true, ['break'] = true, ['class'] = true,
+            ['continue'] = true, ['def'] = true, ['elif'] = true, ['else'] = true, ['except'] = true,
+            ['False'] = true, ['finally'] = true, ['for'] = true, ['from'] = true, ['if'] = true,
+            ['import'] = true, ['in'] = true, ['is'] = true, ['lambda'] = true, ['None'] = true,
+            ['not'] = true, ['or'] = true, ['pass'] = true, ['raise'] = true, ['return'] = true,
+            ['True'] = true, ['try'] = true, ['while'] = true, ['with'] = true, ['yield'] = true,
+          }
+          local norm = {}
+          for _, tk in ipairs(toks) do
+            if tk:match('^[%a_][%w_]*$') and not PY_KW[tk] then
+              table.insert(norm, '<ID>')
+            else
+              table.insert(norm, tk)
+            end
+          end
+          if #norm >= 12 then
+            local sh, sh_n = build_shingles(norm)
+            table.insert(funcs, {
+              path = path,
+              name = name,
+              lang = 'python',
+              start_line = start_l,
+              end_line = end_l,
+              lines = end_l - start_l + 1,
+              bytes = #body,
+              norm_hash = vim.fn.sha256(table.concat(norm, ' ')),
+              shingles = sh,
+              shingle_count = sh_n,
+              raw_tokens = toks,
+            })
+          end
+          i = end_l + 1
+        else
+          i = i + 1
+        end
+      else
+        i = i + 1
+      end
+    end
+  end
+  return funcs
+end
+
+--- Discover function-level duplicates & structurally similar functions across
+--- files (including DIFFERENTLY NAMED functions with equivalent normalized AST/token
+--- structure). Strictly read-only, 0 LLM requests.
+---@param ws Coagent.Workspace
+---@param paths string[]
+---@param opts {threshold:number?, min_lines:integer?, limit:integer?}?
+---@return table[] groups
+function M.find_similar_functions(ws, paths, opts)
+  opts = opts or {}
+  local threshold = tonumber(opts.threshold) or 0.72
+  local min_lines = tonumber(opts.min_lines) or 5
+  local limit = tonumber(opts.limit) or 30
+  local all_funcs = {}
+
+  for _, p in ipairs(paths or {}) do
+    local lang = M.lang_for_path(p)
+    if (lang == 'lua' or lang == 'python') and not M.is_test_path(p) then
+      local info = ws:check(p)
+      if info and info.inside and not info.protected and info.exists and not info.is_dir then
+        local body = util.read_file(info.real or info.abs)
+        if body and #body <= 256 * 1024 then
+          for _, fn in ipairs(extract_functions_for_similarity(p, body, lang)) do
+            if fn.lines >= min_lines then
+              table.insert(all_funcs, fn)
+            end
+          end
+        end
+      end
+    end
+  end
+
+  local n = #all_funcs
+  if n < 2 then
+    return {}
+  end
+
+  local parent = {}
+  for i = 1, n do parent[i] = i end
+  local function find(x)
+    while parent[x] ~= x do parent[x] = parent[parent[x]]; x = parent[x] end
+    return x
+  end
+  local function unite(a, b)
+    local ra, rb = find(a), find(b)
+    if ra ~= rb then parent[rb] = ra end
+  end
+
+  local edge_sims = {}
+  for i = 1, n - 1 do
+    local a = all_funcs[i]
+    for j = i + 1, n do
+      local b = all_funcs[j]
+      if a.lang == b.lang and a.path ~= b.path then
+        local sim = nil
+        if a.norm_hash == b.norm_hash then
+          sim = 1.0
+        else
+          local min_s = math.min(a.shingle_count, b.shingle_count)
+          local max_s = math.max(a.shingle_count, b.shingle_count)
+          if max_s > 0 and (min_s / max_s) >= threshold then
+            local j_sim = exact_jaccard(a, b)
+            if j_sim >= threshold then
+              sim = j_sim
+            end
+          end
+        end
+        if sim then
+          unite(i, j)
+          table.insert(edge_sims, { i = i, j = j, sim = sim })
+        end
+      end
+    end
+  end
+
+  local groups_map = {}
+  local sims_map = {}
+  for i = 1, n do
+    local r = find(i)
+    groups_map[r] = groups_map[r] or {}
+    table.insert(groups_map[r], all_funcs[i])
+  end
+  for _, e in ipairs(edge_sims) do
+    local r = find(e.i)
+    sims_map[r] = sims_map[r] or {}
+    table.insert(sims_map[r], e.sim)
+  end
+
+  local groups = {}
+  for r, members in pairs(groups_map) do
+    if #members >= 2 then
+      local files_seen, names_seen = {}, {}
+      local total_lines, total_bytes, rep_lines, rep_bytes = 0, 0, members[1].lines, members[1].bytes
+      for _, m in ipairs(members) do
+        files_seen[m.path] = true
+        names_seen[m.name] = true
+        total_lines = total_lines + m.lines
+        total_bytes = total_bytes + m.bytes
+      end
+      local file_count = #vim.tbl_keys(files_seen)
+      if file_count >= 2 then
+        local sims = sims_map[r] or { 1.0 }
+        local ssum = 0
+        for _, v in ipairs(sims) do ssum = ssum + v end
+        local avg_sim = math.floor((ssum / #sims) * 100 + 0.5) / 100
+        table.sort(members, function(x, y)
+          if x.path ~= y.path then return x.path < y.path end
+          return x.start_line < y.start_line
+        end)
+        local clean_members = {}
+        for _, m in ipairs(members) do
+          table.insert(clean_members, {
+            path = m.path,
+            name = m.name,
+            start_line = m.start_line,
+            end_line = m.end_line,
+            lines = m.lines,
+            bytes = m.bytes,
+          })
+        end
+        table.insert(groups, {
+          members = clean_members,
+          file_count = file_count,
+          different_names = #vim.tbl_keys(names_seen) > 1,
+          names = vim.tbl_keys(names_seen),
+          avg_similarity = avg_sim,
+          est_saved_lines = math.max(0, total_lines - rep_lines),
+          est_saved_tokens = math.max(0, math.floor((total_bytes - rep_bytes) / 4)),
+        })
+      end
+    end
+  end
+
+  table.sort(groups, function(a, b)
+    if a.est_saved_lines ~= b.est_saved_lines then
+      return a.est_saved_lines > b.est_saved_lines
+    end
+    return a.avg_similarity > b.avg_similarity
+  end)
+  if #groups > limit then
+    groups = vim.list_slice(groups, 1, limit)
+  end
+  return groups
+end
+
 --- Compute deterministic quantitative metrics snapshot for a workspace/scope.
 ---@param ws Coagent.Workspace
 ---@param paths string[]

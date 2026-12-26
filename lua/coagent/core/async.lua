@@ -69,4 +69,54 @@ function M.future()
   return f
 end
 
+--- Run one timed headless backend request with cancel & timeout handling,
+--- recording role usage on completion.
+---@param ctrl Coagent.Controller
+---@param req table
+---@param timeout_ms integer
+---@param opts {role:string?, record_only_on_res:boolean?}?
+---@return {res:table?, err:any?, timeout:boolean?, cancelled:boolean?}
+function M.ask_timed(ctrl, req, timeout_ms, opts)
+  opts = opts or {}
+  local fut = M.future()
+  local settled = false
+  local function settle(val)
+    if settled then
+      return
+    end
+    settled = true
+    fut.resolve(val)
+  end
+  local timer = vim.defer_fn(function()
+    if settled then
+      return
+    end
+    settled = true
+    pcall(ctrl.backend.cancel, ctrl.backend)
+    fut.resolve({ timeout = true })
+  end, timeout_ms)
+  ctrl.cancel_fn = function()
+    settle({ cancelled = true })
+  end
+  M.run(function()
+    local ok, res, err = pcall(ctrl.backend.ask, ctrl.backend, req)
+    M.main()
+    if not ok then
+      res, err = nil, res
+    end
+    if not opts.record_only_on_res or res then
+      pcall(ctrl._record_role, ctrl, opts.role or req.role, req.model, res)
+    end
+    settle({ res = res, err = err })
+  end)
+  local r = fut.wait()
+  M.main()
+  if timer and not timer:is_closing() then
+    timer:stop()
+    timer:close()
+  end
+  ctrl.cancel_fn = nil
+  return r
+end
+
 return M

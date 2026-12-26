@@ -2347,11 +2347,13 @@ function M.exp(arg)
       c:notice(
         'info',
         string.format(
-          'Reproduction check for EXP-#%d: status=`%s`%s\nCommand: `%s`\nWill run inside an isolated worktree/temp copy (live workspace untouched).%s\nRe-run `/exp reproduce %d --confirm` to approve and execute.',
+          'Reproduction check for EXP-#%d: status=`%s`%s\nCommand: `%s`\nIsolation: `%s` — %s%s\nRe-run `/exp reproduce %d --confirm` to approve and execute.',
           plan.entry.id,
           tostring(plan.status),
           #(plan.missing or {}) > 0 and (' · missing: ' .. table.concat(plan.missing, ', ')) or '',
           tostring(plan.command),
+          tostring(plan.isolation_level or 'workspace_only'),
+          tostring(plan.isolation_limitation or ''),
           ext_warn,
           plan.entry.id
         )

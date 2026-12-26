@@ -769,5 +769,115 @@ if __name__ == "__main__":
       assert.equals('subset', rels['CLM-001:CLM-004'])
       assert.equals('contradictory', rels['CLM-001:CLM-005'])
     end)
+
+    it('7. enforces permission checks on frozen verification commands, verifies snapshot hashes & redaction honesty, and protects word-order & EXP/PW refs in Knowledge Normalization', function()
+      -- A. Frozen verification commands respect Permissions (refused in readonly, ask refused without approval)
+      local dup_body = 'import math\ndef f(x):\n    a = x + 1\n    b = a * 2\n    return math.sqrt(b)\nprint(f(7))\n'
+      write_files(root, {
+        ['a.py'] = dup_body,
+        ['b.py'] = dup_body,
+        ['tests/t.py'] = 'print("OK")\n',
+      })
+      agent, ctrl = setup_agent(root, state_dir, { mode = 'readonly' })
+      local _, ares = ctrl.ledger:audit({ local_only = true, experiments = ctrl.experiments })
+      local cand = ares.candidates[1]
+      local fr_ro = Consolidation.freeze_baseline(ctrl, cand, { frozen_tests = { 'tests/t.py' }, commands = { 'python3 tests/t.py' } })
+      assert.is_false(fr_ro.ok)
+      assert.is_truthy(tostring(fr_ro.err):find('denied by permission policy', 1, true))
+
+      ctrl.permissions:set_mode('supervised')
+      local fr_sup = Consolidation.freeze_baseline(ctrl, cand, { frozen_tests = { 'tests/t.py' }, commands = { 'python3 tests/t.py' } })
+      assert.is_false(fr_sup.ok)
+      assert.is_truthy(tostring(fr_sup.err):find('requires approval', 1, true))
+
+      -- B. Snapshot hash verification & redaction honesty + isolation_level reporting
+      write_files(root, {
+        ['exp.py'] = 'print("val_loss=0.2")\n',
+        ['requirements.txt'] = 'numpy==1.26.4\n',
+      })
+      git(root, { 'init' })
+      git(root, { 'config', 'user.email', 'test@example.com' })
+      git(root, { 'config', 'user.name', 'Tester' })
+      git(root, { 'add', 'exp.py', 'requirements.txt' })
+      git(root, { 'commit', '-m', 'init' })
+
+      -- Dirty edit containing a token that util.redact() masks -> source.redacted = true -> status = partial!
+      write_files(root, {
+        ['exp.py'] = 'TOKEN = "ghp_1234567890abcdefghijklmnopqrstuvwxyz1234"\nprint("val_loss=0.15")\n',
+      })
+      local r_red = ctrl.experiments:begin('python3 exp.py', root, { force = true })
+      local e_red = r_red.finish({ code = 0, output = 'val_loss=0.15\n' })
+      local m_red = ctrl.experiments:manifest(e_red.id)
+      assert.is_true(m_red.source.redacted == true)
+      assert.equals('partial', m_red.reproducibility.status)
+      assert.is_truthy(m_red.source.patch_sha256)
+
+      -- Plan explicitly reports workspace separation vs OS sandbox isolation level & limitation
+      local plan = ctrl.experiments:reproduce_plan(e_red.id)
+      assert.equals('git_worktree', plan.workspace_separation)
+      assert.is_truthy(plan.isolation_level)
+      assert.is_truthy(plan.isolation_limitation)
+
+      -- Tampering with saved changes.patch MUST fail snapshot hash integrity check!
+      local pfile = m_red.source.snapshot_ref .. '/changes.patch'
+      util.write_file(pfile, (util.read_file(pfile) or '') .. '\n# tampered\n')
+      local rep_tamp = ctrl.experiments:reproduce(e_red.id, { approved = true })
+      assert.is_false(rep_tamp.ok)
+      assert.is_true(rep_tamp.integrity_failed == true)
+      assert.is_truthy(tostring(rep_tamp.err):find('hash mismatch', 1, true))
+
+      -- C. Knowledge Normalization: reversed word order is NOT identical, and EV/EXP/PW refs are ALL preserved
+      ctrl.ledger:ensure()
+      ResearchLedger.upsert(ctrl.ledger, 'evidence', { title = 'EV1', summary = 'result', status = 'verified' })
+      ResearchLedger.upsert(ctrl.ledger, 'prior_work', { title = 'PW1', citation = 'Smith 2025', locator = 'Sec 3', verification = 'verified' })
+      -- Reversed causal direction (identical bag of words!) MUST NOT be merged as identical
+      ResearchLedger.upsert(ctrl.ledger, 'claim', { title = 'Dir1', statement = 'Algorithm Alpha improves Algorithm Beta', evidence = 'EV-001', status = 'supported' })
+      ResearchLedger.upsert(ctrl.ledger, 'claim', { title = 'Dir2', statement = 'Algorithm Beta improves Algorithm Alpha', evidence = 'EV-001', status = 'supported' })
+      -- Exact duplicate with EXP-#1 and PW-001 -> canonical MUST preserve EV-001, EXP-#1, and PW-001!
+      ResearchLedger.upsert(ctrl.ledger, 'claim', { title = 'Dir1Dup', statement = 'Algorithm Alpha improves Algorithm Beta', evidence = 'EXP-#1, PW-001', status = 'supported' })
+
+      local norm = ResearchLedger.normalize_knowledge(ctrl.ledger)
+      assert.equals(1, norm.superseded_count)
+      local parsed = ResearchLedger.read(ctrl.ledger)
+      assert.equals('supported', parsed.by_id['CLM-001'].fields.status)
+      assert.equals('supported', parsed.by_id['CLM-002'].fields.status) -- reversed order NOT superseded!
+      assert.equals('superseded', parsed.by_id['CLM-003'].fields.status)
+      local merged_ev = tostring(parsed.by_id['CLM-001'].fields.evidence or '')
+      assert.is_truthy(merged_ev:find('EV-001', 1, true))
+      assert.is_truthy(merged_ev:find('EXP-#1', 1, true))
+      assert.is_truthy(merged_ev:find('PW-001', 1, true))
+
+      -- D. Function-level structural similarity discovers differently-named equivalent functions
+      write_files(root, {
+        ['mod_one.lua'] = [[
+local function compute_alpha(items)
+  local acc = {}
+  for _, v in ipairs(items) do
+    if v > 0 then
+      table.insert(acc, v * 2)
+    end
+  end
+  return acc
+end
+return compute_alpha
+]],
+        ['mod_two.lua'] = [[
+local function transform_beta(list)
+  local out = {}
+  for _, x in ipairs(list) do
+    if x > 0 then
+      table.insert(out, x * 2)
+    end
+  end
+  return out
+end
+return transform_beta
+]],
+      })
+      local fgroups = CA.find_similar_functions(ctrl.ws, { 'mod_one.lua', 'mod_two.lua' }, { threshold = 0.80, min_lines = 5 })
+      assert.equals(1, #fgroups)
+      assert.is_true(fgroups[1].different_names)
+      assert.equals(1.0, fgroups[1].avg_similarity)
+    end)
   end)
 end)

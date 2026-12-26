@@ -1071,8 +1071,10 @@ function M.classify_claim_pair(a, b)
     return 'subset', { jaccard = jaccard, containment = containment }
   end
 
-  -- Strict identical criterion: exact normalized statement OR >= 0.92 Jaccard with matching numbers & status
-  if sta == stb and ((na ~= '' and na == nb) or (jaccard >= 0.92 and numa == numb)) then
+  -- Strict identical criterion: ONLY exact normalized statement match (preserving
+  -- word order so "A improves B" vs "B improves A" is NEVER marked identical by
+  -- bag-of-words overlap) with matching status, numbers, polarity, RQ/H, and caveats.
+  if sta == stb and na ~= '' and na == nb then
     return 'identical', { jaccard = jaccard }
   end
 
@@ -1129,12 +1131,12 @@ function M.normalize_knowledge(ledger, opts)
         end
       end
       if #dups > 0 then
-        -- Merge unique Evidence IDs and Caveats onto representative without losing anything
+        -- Merge ALL unique evidence/citation references (EV-*, EXP-#*, PW-*, etc.) and Caveats
         local ev_set, ev_list = {}, {}
         local cav_set, cav_list = {}, {}
         local function add_ev(s)
-          for id in tostring(s or ''):gmatch('(EV%-%d+)') do
-            if not ev_set[id] then ev_set[id] = true; table.insert(ev_list, id) end
+          for _, ref in ipairs(M.extract_refs(tostring(s or ''))) do
+            if not ev_set[ref] then ev_set[ref] = true; table.insert(ev_list, ref) end
           end
         end
         local function add_cav(s)

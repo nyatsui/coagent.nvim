@@ -409,4 +409,26 @@ function M.compose(sections, max_bytes, opts)
   }
 end
 
+--- Collect session changes diff for review briefs, omitting protected file bodies.
+---@param ctrl Coagent.Controller
+---@param opts {protected_note:string?}?
+---@return string
+function M.changes_diff(ctrl, opts)
+  local note = (opts and opts.protected_note) or 'its diff is not shown'
+  local parts = {}
+  for _, ch in ipairs(ctrl.session.changes:list()) do
+    if ch.status == 'unchanged' then
+      -- nothing to show
+    elseif ctrl.ws:check(ch.rel, ctrl.ws.root).protected then
+      table.insert(parts, ch.rel .. ': changed, a protected file (' .. note .. ')')
+    else
+      local d = ctrl.session.changes:diff(ch.abs)
+      if d ~= '' then
+        table.insert(parts, d)
+      end
+    end
+  end
+  return table.concat(parts, '\n')
+end
+
 return M

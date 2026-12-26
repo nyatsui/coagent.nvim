@@ -492,50 +492,6 @@ end
 --- One timed, cancellable backend request for Prompt Director.
 ---@param ctrl Coagent.Controller
 ---@param req table
----@param timeout_ms integer
----@return {res:table?, err:any?, timeout:boolean?, cancelled:boolean?}
-local function ask_timed(ctrl, req, timeout_ms)
-  local fut = async.future()
-  local settled = false
-  local function settle(val)
-    if settled then
-      return
-    end
-    settled = true
-    fut.resolve(val)
-  end
-  local timer = vim.defer_fn(function()
-    if settled then
-      return
-    end
-    settled = true
-    pcall(ctrl.backend.cancel, ctrl.backend)
-    fut.resolve({ timeout = true })
-  end, timeout_ms)
-  ctrl.cancel_fn = function()
-    settle({ cancelled = true })
-  end
-  async.run(function()
-    local ok, res, err = pcall(ctrl.backend.ask, ctrl.backend, req)
-    async.main()
-    if not ok then
-      res, err = nil, res
-    end
-    if res then
-      pcall(ctrl._record_role, ctrl, 'director', req.model, res)
-    end
-    settle({ res = res, err = err })
-  end)
-  local r = fut.wait()
-  async.main()
-  if timer and not timer:is_closing() then
-    timer:stop()
-    timer:close()
-  end
-  ctrl.cancel_fn = nil
-  return r
-end
-
 --- Run Prompt Director before the execution loop. Must run inside a coroutine
 --- started by `Controller:_start` (so `ctrl.task` and `ctrl.gen` are active).
 ---@param ctrl Coagent.Controller
@@ -657,7 +613,7 @@ function M.run(ctrl, gen, text, opts)
       headless = true,
       no_network_wait = true,
     }
-    local r = ask_timed(ctrl, req, timeout_ms)
+    local r = async.ask_timed(ctrl, req, timeout_ms, { role = 'director', record_only_on_res = true })
 
     if ctrl.gen ~= gen or r.cancelled or (r.res and r.res.cancelled) then
       item.streaming = false

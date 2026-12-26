@@ -150,26 +150,6 @@ function M.parse_gate(text)
   return nil
 end
 
---- The agent's changes for a brief: protected files are left out.
----@param ctrl Coagent.Controller
----@return string
-local function changes_diff(ctrl)
-  local parts = {}
-  for _, ch in ipairs(ctrl.session.changes:list()) do
-    if ch.status == 'unchanged' then
-      -- nothing to show
-    elseif ctrl.ws:check(ch.rel, ctrl.ws.root).protected then
-      table.insert(parts, ch.rel .. ': changed, a protected file (its diff is not shown)')
-    else
-      local d = ctrl.session.changes:diff(ch.abs)
-      if d ~= '' then
-        table.insert(parts, d)
-      end
-    end
-  end
-  return table.concat(parts, '\n')
-end
-
 --- Select only the `methods.md` sections relevant to the current task
 --- (zero-LLM token matching via RepoIntel.tokenize over task text, changed
 --- file paths, and recent actions). Keeps Critic/Supervisor input lean and
@@ -379,7 +359,7 @@ local function brief(ctrl, answer, opts)
   local raw_answer = vim.trim(answer or '')
   if ctrl.task.edit_seq then
     local v = ctrl:_verification()
-    local diff = changes_diff(ctrl)
+    local diff = ReviewBrief.changes_diff(ctrl)
     local diff_floor = math.min(#diff, math.max(1200, math.floor(max_brief * 0.30)))
     table.insert(sections, { key = 'notes', header = 'Agent notes:', body = notes, priority = 3, min_bytes = 0 })
     table.insert(sections, {

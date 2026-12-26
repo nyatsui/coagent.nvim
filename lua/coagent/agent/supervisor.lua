@@ -184,31 +184,13 @@ local function warn_once(ctrl, why)
   end
 end
 
---- Compact diff summary of changes made so far (protected files excluded).
-local function changes_diff(ctrl)
-  local parts = {}
-  for _, ch in ipairs(ctrl.session.changes:list()) do
-    if ch.status == 'unchanged' then
-      -- skip
-    elseif ctrl.ws:check(ch.rel, ctrl.ws.root).protected then
-      table.insert(parts, ch.rel .. ': changed, a protected file (diff hidden)')
-    else
-      local d = ctrl.session.changes:diff(ch.abs)
-      if d ~= '' then
-        table.insert(parts, d)
-      end
-    end
-  end
-  return table.concat(parts, '\n')
-end
-
 --- Incremental diff since a `_snapshot_files()` snapshot (protected files excluded).
 ---@param ctrl Coagent.Controller
 ---@param snap table?
 ---@return string
 local function changes_diff_since(ctrl, snap)
   if not snap then
-    return changes_diff(ctrl)
+    return ReviewBrief.changes_diff(ctrl, { protected_note = 'diff hidden' })
   end
   local ch = ctrl.session.changes
   local D = require('coagent.core.diff')
@@ -379,7 +361,7 @@ local function build_brief(ctrl, answer, opts, round, max_rounds)
         end
       end
     else
-      local diff = changes_diff(ctrl)
+      local diff = ReviewBrief.changes_diff(ctrl, { protected_note = 'diff hidden' })
       if diff ~= '' then
         local diff_floor = math.min(#diff, math.max(1200, math.floor(max_bytes * 0.28)))
         table.insert(sections, {
@@ -544,48 +526,6 @@ function M.after_turn(ctrl, gen, answer)
   return nil
 end
 
---- One headless timed request for escalated judge re-review; stop() cancels it.
----@return {res:table?, err:any?, timeout:boolean?, cancelled:boolean?}
-local function ask_timed(ctrl, req, timeout_ms)
-  local fut = async.future()
-  local settled = false
-  local function settle(val)
-    if settled then
-      return
-    end
-    settled = true
-    fut.resolve(val)
-  end
-  local timer = vim.defer_fn(function()
-    if settled then
-      return
-    end
-    settled = true
-    pcall(ctrl.backend.cancel, ctrl.backend)
-    fut.resolve({ timeout = true })
-  end, timeout_ms)
-  ctrl.cancel_fn = function()
-    settle({ cancelled = true })
-  end
-  async.run(function()
-    local ok, res, err = pcall(ctrl.backend.ask, ctrl.backend, req)
-    async.main()
-    if not ok then
-      res, err = nil, res
-    end
-    pcall(ctrl._record_role, ctrl, req.role, req.model, res)
-    settle({ res = res, err = err })
-  end)
-  local r = fut.wait()
-  async.main()
-  if timer and not timer:is_closing() then
-    timer:stop()
-    timer:close()
-  end
-  ctrl.cancel_fn = nil
-  return r
-end
-
 --- Escalated re-review of a lightweight judge 'ask' / block verdict.
 --- NEVER called for deterministic hard rules — only for judge-evaluated actions.
 --- Returns `{ decision = 'allow'|'block', risk, reason, model, error?, cancelled? }`,
@@ -653,7 +593,7 @@ function M.review_judge_block(ctrl, gen, tool, args, prepared, decision, item, j
     table.insert(extra, Judge.data_block('ledger', id, goal_ctx, 2500))
   end
 
-  local r = ask_timed(ctrl, {
+  local r = async.ask_timed(ctrl, {
     messages = { { role = 'user', content = table.concat(extra, '\n') } },
     system_prompt = M.JUDGE_PROMPT,
     tools = {},

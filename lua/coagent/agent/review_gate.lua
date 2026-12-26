@@ -82,48 +82,6 @@ function M.parse(text)
   return { decision = dec, category = cat, reason = reason }
 end
 
---- One headless timed request; stop() cancels it.
----@return {res:table?, err:any?, timeout:boolean?, cancelled:boolean?}
-local function ask_timed(ctrl, req, timeout_ms)
-  local fut = async.future()
-  local settled = false
-  local function settle(val)
-    if settled then
-      return
-    end
-    settled = true
-    fut.resolve(val)
-  end
-  local timer = vim.defer_fn(function()
-    if settled then
-      return
-    end
-    settled = true
-    pcall(ctrl.backend.cancel, ctrl.backend)
-    fut.resolve({ timeout = true })
-  end, timeout_ms)
-  ctrl.cancel_fn = function()
-    settle({ cancelled = true })
-  end
-  async.run(function()
-    local ok, res, err = pcall(ctrl.backend.ask, ctrl.backend, req)
-    async.main()
-    if not ok then
-      res, err = nil, res
-    end
-    pcall(ctrl._record_role, ctrl, req.role, req.model, res)
-    settle({ res = res, err = err })
-  end)
-  local r = fut.wait()
-  async.main()
-  if timer and not timer:is_closing() then
-    timer:stop()
-    timer:close()
-  end
-  ctrl.cancel_fn = nil
-  return r
-end
-
 --- Decide whether `critic` and `supervisor` should run for the current turn.
 --- Cached per `(task.steps, task.edit_seq)` so `critic` and `supervisor` share
 --- the exact same verdict and the cheap gate runs at most once per turn.
@@ -181,7 +139,7 @@ function M.check(ctrl, gen, answer)
   }, '\n')
 
   local model = M.model_for(ctrl)
-  local r = ask_timed(ctrl, {
+  local r = async.ask_timed(ctrl, {
     messages = { { role = 'user', content = input } },
     system_prompt = M.PROMPT,
     tools = {},

@@ -318,46 +318,108 @@ local function hash_files(ws, rel_files)
   return hashes, missing
 end
 
---- Run verification commands deterministically via existing `run_command` tool
---- or an injected `run_fn` (respecting workspace & permissions).
+--- Run verification commands through coagent's existing command preparation,
+--- permission policy (`Permissions`), and OS write sandbox (`Sandbox`) —
+--- or an injected `run_fn` (tests). Never bypasses `readonly`, deny rules, or
+--- unapproved commands.
 ---@param ctrl table?
 ---@param ws Coagent.Workspace
 ---@param commands string[]
----@param opts {run_fn:fun(cmd:string, cwd:string):table?}?
----@return table[] results, boolean all_passed
+---@param opts {run_fn:fun(cmd:string, cwd:string):table?, approved:boolean?}?
+---@return table[] results, boolean all_passed, string? perm_err
 local function run_frozen_commands(ctrl, ws, commands, opts)
   opts = opts or {}
   local results = {}
   local all_passed = true
+  local perm_err = nil
+  local Shell = require('coagent.tools.shell')
+  local Sandbox = require('coagent.tools.sandbox')
+  local process = require('coagent.tools.process')
+
   for _, cmd in ipairs(commands or {}) do
     local res
     if type(opts.run_fn) == 'function' then
       res = opts.run_fn(cmd, ws.root)
     else
-      local sp = vim.system({ 'sh', '-c', cmd }, { cwd = ws.root, text = true }):wait(60000)
-      res = {
-        ok = sp and sp.code == 0,
-        code = sp and sp.code or 1,
-        output = (sp and ((sp.stdout or '') .. (sp.stderr or ''))) or '',
-      }
+      local cfg = (ctrl and ctrl.config) or require('coagent.config').defaults
+      local cmd_cfg = cfg.commands or {}
+      local probe = { ws = ws, config = cfg }
+      local prepared, perr = Shell.run_command.prepare({ command = cmd }, probe)
+      if not prepared then
+        all_passed = false
+        perm_err = 'verification command rejected: ' .. tostring(perr)
+        table.insert(results, {
+          command = cmd,
+          exit_code = 1,
+          ok = false,
+          denied = true,
+          summary = perm_err,
+        })
+      else
+        local decision = { action = 'allow', sandbox = (cmd_cfg.sandbox == 'on') }
+        if ctrl and ctrl.permissions then
+          decision = ctrl.permissions:decide(Shell.run_command, { command = cmd }, prepared)
+        end
+        if decision.action == 'deny' then
+          all_passed = false
+          perm_err = 'verification command denied by permission policy: ' .. tostring(decision.reason)
+          table.insert(results, {
+            command = cmd,
+            exit_code = 1,
+            ok = false,
+            denied = true,
+            summary = perm_err,
+          })
+        elseif decision.action == 'ask' and opts.approved ~= true then
+          all_passed = false
+          perm_err = 'verification command requires approval (switch mode or pass approved=true): ' .. tostring(decision.reason)
+          table.insert(results, {
+            command = cmd,
+            exit_code = 1,
+            ok = false,
+            needs_approval = true,
+            summary = perm_err,
+          })
+        else
+          local shell_bin = process.shell(cmd_cfg.shell)
+          local argv = { shell_bin, '-c', prepared.command }
+          local sandbox_used = nil
+          if decision.sandbox then
+            local wrapped, backend = Sandbox.wrap(argv, ws.root, cmd_cfg.sandbox_writable)
+            if wrapped then
+              argv, sandbox_used = wrapped, backend
+            end
+          end
+          local sp = vim.system(argv, { cwd = prepared.cwd or ws.root, text = true }):wait(prepared.timeout_ms or 60000)
+          res = {
+            ok = sp and sp.code == 0,
+            code = sp and sp.code or 1,
+            output = (sp and ((sp.stdout or '') .. (sp.stderr or ''))) or '',
+            sandbox = sandbox_used,
+          }
+        end
+      end
     end
-    local exit_code = tonumber(res and res.code) or ((res and res.ok) and 0 or 1)
-    local parsed = EvidenceLoop.parse_command_output(cmd, res and res.output or '', exit_code)
-    local passed = (exit_code == 0) and (parsed.failed == nil or parsed.failed == 0)
-    if not passed then
-      all_passed = false
+    if res then
+      local exit_code = tonumber(res.code) or (res.ok and 0 or 1)
+      local parsed = EvidenceLoop.parse_command_output(cmd, res.output or '', exit_code)
+      local passed = (exit_code == 0) and (parsed.failed == nil or parsed.failed == 0)
+      if not passed then
+        all_passed = false
+      end
+      table.insert(results, {
+        command = cmd,
+        exit_code = exit_code,
+        ok = passed,
+        passed = parsed.passed,
+        failed = parsed.failed,
+        sandbox = res.sandbox,
+        output_hash = vim.fn.sha256(tostring(res.output or '')):sub(1, 16),
+        summary = util.clip(util.redact(tostring(res.output or '')), 300),
+      })
     end
-    table.insert(results, {
-      command = cmd,
-      exit_code = exit_code,
-      ok = passed,
-      passed = parsed.passed,
-      failed = parsed.failed,
-      output_hash = vim.fn.sha256(tostring(res and res.output or '')):sub(1, 16),
-      summary = util.clip(util.redact(tostring(res and res.output or '')), 300),
-    })
   end
-  return results, all_passed
+  return results, all_passed, perm_err
 end
 
 --- Stage 3: Baseline & Test Freeze.
@@ -401,7 +463,10 @@ function M.freeze_baseline(ctrl, candidate, opts)
     end
   end
 
-  local cmd_results, all_passed = run_frozen_commands(ctrl, ws, spec.verification_commands, opts)
+  local cmd_results, all_passed, perm_err = run_frozen_commands(ctrl, ws, spec.verification_commands, opts)
+  if perm_err then
+    return { ok = false, err = perm_err, command_results = cmd_results }
+  end
   if #spec.verification_commands > 0 and not all_passed then
     return { ok = false, err = 'baseline verification failed on original code before consolidation; fix baseline tests first' }
   end
@@ -561,11 +626,11 @@ function M.verify_independent(ctrl, con_id, opts)
     return fail_res
   end
 
-  -- 2. Execute frozen verification commands objectively (MUST execute >= 1 command!)
+  -- 2. Execute frozen verification commands through permission/sandbox policy (MUST execute >= 1 command!)
   local frozen_cmds = (baseline.spec and baseline.spec.verification_commands) or {}
-  local cmd_results, all_passed = run_frozen_commands(ctrl, ws, frozen_cmds, opts)
+  local cmd_results, all_passed, perm_err = run_frozen_commands(ctrl, ws, frozen_cmds, opts)
   local commands_executed = #cmd_results
-  local tests_ok = (commands_executed > 0) and all_passed
+  local tests_ok = (perm_err == nil) and (commands_executed > 0) and all_passed
 
   -- 3. Measure post-consolidation code metrics, deltas & fingerprints
   local all_paths = ledger:list_files()
@@ -633,7 +698,8 @@ function M.verify_independent(ctrl, con_id, opts)
     pre_code_fingerprint = baseline.pre_code_fingerprint,
     post_code_fingerprint = post_code_fp,
     post_repo_fingerprint = post_repo_fp,
-    err = (commands_executed == 0 and 'no frozen verification commands executed (code reduction cannot offset missing tests)')
+    err = perm_err
+      or (commands_executed == 0 and 'no frozen verification commands executed (code reduction cannot offset missing tests)')
       or (not all_passed and 'frozen verification command(s) failed (code reduction cannot offset test failures)')
       or (#broken_exps > 0 and ('affected experiment(s) lost reproducibility: ' .. table.concat(broken_exps, ', ')))
       or (not measurable_improvement and 'no measurable token/duplication reduction achieved')

@@ -379,12 +379,7 @@ function Log:path()
   return dir .. '/' .. key .. '.jsonl'
 end
 
-local function ensure_dir(dir)
-  if vim.fn.isdirectory(dir) == 0 then
-    vim.fn.mkdir(dir, 'p', tonumber('700', 8))
-  end
-  vim.uv.fs_chmod(dir, tonumber('700', 8))
-end
+local ensure_dir = util.ensure_private_dir
 
 ---@return string archive JSONL path for older experiments (never deleted on compaction)
 function Log:archive_path()
@@ -1259,13 +1254,20 @@ function Log:_capture_snapshot(id, git_info, opts)
     local hash_parts = { git_info.head }
     local total_bytes = 0
     local patch_truncated = false
+    local patch_sha256 = nil
+    local redacted_any = false
+    local file_hashes = {}
     if full_diff ~= '' then
       local redacted = util.redact(full_diff)
+      if redacted ~= full_diff then
+        redacted_any = true
+      end
       if #redacted <= max_total then
         util.write_file(sdir .. '/changes.patch', redacted)
         vim.uv.fs_chmod(sdir .. '/changes.patch', tonumber('600', 8))
         total_bytes = total_bytes + #redacted
-        table.insert(hash_parts, vim.fn.sha256(redacted))
+        patch_sha256 = vim.fn.sha256(redacted)
+        table.insert(hash_parts, patch_sha256)
       else
         patch_truncated = true
       end
@@ -1278,13 +1280,19 @@ function Log:_capture_snapshot(id, git_info, opts)
         if ok_safe then
           local body = util.read_file(info.real or info.abs)
           if body and (total_bytes + #body) <= max_total then
+            local safe_body = util.redact(body)
+            if safe_body ~= body then
+              redacted_any = true
+            end
             local dst = sdir .. '/untracked/' .. rel
             vim.fn.mkdir(vim.fs.dirname(dst), 'p')
-            util.write_file(dst, util.redact(body))
+            util.write_file(dst, safe_body)
             vim.uv.fs_chmod(dst, tonumber('600', 8))
-            total_bytes = total_bytes + #body
+            total_bytes = total_bytes + #safe_body
+            local fh = vim.fn.sha256(safe_body)
+            file_hashes[rel] = fh
             table.insert(captured, rel)
-            table.insert(hash_parts, rel .. ':' .. vim.fn.sha256(body))
+            table.insert(hash_parts, rel .. ':' .. fh)
           else
             table.insert(omitted, { path = rel, reason = 'snapshot_budget_exceeded' })
           end
@@ -1301,6 +1309,9 @@ function Log:_capture_snapshot(id, git_info, opts)
       snapshot_ref = sdir,
       snapshot_hash = vim.fn.sha256(table.concat(hash_parts, '|')):sub(1, 16),
       patch_saved = full_diff ~= '' and vim.uv.fs_stat(sdir .. '/changes.patch') ~= nil,
+      patch_sha256 = patch_sha256,
+      file_hashes = next(file_hashes) and file_hashes or nil,
+      redacted = redacted_any or nil,
       diff_truncated = patch_truncated or nil,
       binary_changes = binary_changes or nil,
       untracked_captured = #captured > 0 and captured or nil,
@@ -1314,6 +1325,8 @@ function Log:_capture_snapshot(id, git_info, opts)
   local sdir = self:snapshot_dir(id)
   ensure_dir(sdir)
   local captured, omitted, hash_parts = {}, {}, {}
+  local file_hashes = {}
+  local redacted_any = false
   local total_bytes = 0
   local function walk(dir, prefix)
     local h = vim.uv.fs_scandir(dir)
@@ -1336,13 +1349,19 @@ function Log:_capture_snapshot(id, git_info, opts)
         if ok_safe then
           local body = util.read_file(abs)
           if body and (total_bytes + #body) <= max_total then
+            local safe_body = util.redact(body)
+            if safe_body ~= body then
+              redacted_any = true
+            end
             local dst = sdir .. '/files/' .. rel
             vim.fn.mkdir(vim.fs.dirname(dst), 'p')
-            util.write_file(dst, util.redact(body))
+            util.write_file(dst, safe_body)
             vim.uv.fs_chmod(dst, tonumber('600', 8))
-            total_bytes = total_bytes + #body
+            total_bytes = total_bytes + #safe_body
+            local fh = vim.fn.sha256(safe_body)
+            file_hashes[rel] = fh
             table.insert(captured, rel)
-            table.insert(hash_parts, rel .. ':' .. vim.fn.sha256(body))
+            table.insert(hash_parts, rel .. ':' .. fh)
           else
             table.insert(omitted, { path = rel, reason = 'snapshot_budget_exceeded' })
           end
@@ -1359,6 +1378,8 @@ function Log:_capture_snapshot(id, git_info, opts)
     dirty = false,
     snapshot_ref = sdir,
     snapshot_hash = #hash_parts > 0 and vim.fn.sha256(table.concat(hash_parts, '|')):sub(1, 16) or nil,
+    file_hashes = next(file_hashes) and file_hashes or nil,
+    redacted = redacted_any or nil,
     files_captured = #captured,
     untracked_omitted = #omitted > 0 and omitted or nil,
     external_dependencies = #ext_deps > 0 and ext_deps or nil,
@@ -1471,6 +1492,9 @@ function M.evaluate_reproducibility(manifest, root)
 
   if src.binary_changes then
     table.insert(missing, 'source.binary_changes_unrestorable')
+  end
+  if src.redacted then
+    table.insert(missing, 'source.redacted_content_differs')
   end
   if src.modified_during_run then
     table.insert(missing, 'source.modified_during_run')
@@ -1628,6 +1652,13 @@ function Log:reproduce_plan(id)
   local st = m.reproducibility.status
   local cmd = m.execution and m.execution.command or e.command
   local ext_deps, unsafe_writes = inspect_command_paths(cmd, e.settings, self.ws.root)
+  local Sandbox = require('coagent.tools.sandbox')
+  local os_sb = Sandbox.backend()
+  local ws_sep = (m.source and m.source.vcs == 'git') and 'git_worktree' or 'temp_copy'
+  local iso_level = os_sb and (ws_sep .. '+os_sandbox:' .. os_sb) or (ws_sep .. '_only_no_os_sandbox')
+  local iso_limitation = os_sb
+      and ('OS write sandbox (' .. os_sb .. ') confines writes to the isolated directory and temp dirs; file reads and network are not restricted.')
+    or ('Workspace separation ONLY (' .. ws_sep .. ' — no OS sandbox available: ' .. Sandbox.unavailable_reason() .. '). Code/config-internal writes to external paths cannot be prevented at the OS level.')
   return {
     ok = st ~= 'unavailable',
     entry = e,
@@ -1637,6 +1668,10 @@ function Log:reproduce_plan(id)
     command = cmd,
     external_dependencies = ext_deps,
     unsafe_external_paths = unsafe_writes,
+    workspace_separation = ws_sep,
+    os_sandbox_backend = os_sb,
+    isolation_level = iso_level,
+    isolation_limitation = iso_limitation,
   }
 end
 
@@ -1691,10 +1726,19 @@ function Log:reproduce(id, opts)
       end)
       pcall(vim.fn.delete, iso_dir, 'rf')
     end
-    -- Apply saved full patch & untracked files if dirty snapshot exists
+    -- Verify saved patch & untracked snapshot hashes before restoring!
     if src.dirty and src.snapshot_ref and vim.fn.isdirectory(src.snapshot_ref) == 1 then
       local pfile = src.snapshot_ref .. '/changes.patch'
-      if vim.uv.fs_stat(pfile) then
+      if src.patch_saved or vim.uv.fs_stat(pfile) then
+        local patch_body = util.read_file(pfile)
+        if not patch_body then
+          cleanup()
+          return { ok = false, status = 'unavailable', integrity_failed = true, err = 'snapshot integrity check failed: missing changes.patch' }
+        end
+        if src.patch_sha256 and vim.fn.sha256(patch_body) ~= src.patch_sha256 then
+          cleanup()
+          return { ok = false, status = 'unavailable', integrity_failed = true, err = 'snapshot integrity check failed: changes.patch hash mismatch' }
+        end
         local ap = vim.system({ 'git', '-C', iso_dir, 'apply', '--whitespace=nowarn', pfile }, { text = true }):wait(10000)
         if not ap or ap.code ~= 0 then
           cleanup()
@@ -1705,10 +1749,16 @@ function Log:reproduce(id, opts)
       if vim.fn.isdirectory(udir) == 1 then
         for _, rel in ipairs(src.untracked_captured or {}) do
           local body = util.read_file(udir .. '/' .. rel)
-          if body then
-            vim.fn.mkdir(vim.fs.dirname(iso_dir .. '/' .. rel), 'p')
-            util.write_file(iso_dir .. '/' .. rel, body)
+          if not body then
+            cleanup()
+            return { ok = false, status = 'unavailable', integrity_failed = true, err = 'snapshot integrity check failed: missing untracked file ' .. rel }
           end
+          if src.file_hashes and src.file_hashes[rel] and vim.fn.sha256(body) ~= src.file_hashes[rel] then
+            cleanup()
+            return { ok = false, status = 'unavailable', integrity_failed = true, err = 'snapshot integrity check failed: untracked file hash mismatch: ' .. rel }
+          end
+          vim.fn.mkdir(vim.fs.dirname(iso_dir .. '/' .. rel), 'p')
+          util.write_file(iso_dir .. '/' .. rel, body)
         end
       end
     end
@@ -1718,7 +1768,9 @@ function Log:reproduce(id, opts)
     cleanup = function()
       pcall(vim.fn.delete, iso_dir, 'rf')
     end
-    local function copy_tree(from_d, to_d)
+    local integrity_err = nil
+    local function copy_tree(from_d, to_d, rel_prefix)
+      if integrity_err then return end
       local h = vim.uv.fs_scandir(from_d)
       if not h then
         return
@@ -1728,29 +1780,55 @@ function Log:reproduce(id, opts)
         if not name then
           break
         end
+        local rel = rel_prefix ~= '' and (rel_prefix .. '/' .. name) or name
         if typ == 'directory' then
           vim.fn.mkdir(to_d .. '/' .. name, 'p')
-          copy_tree(from_d .. '/' .. name, to_d .. '/' .. name)
+          copy_tree(from_d .. '/' .. name, to_d .. '/' .. name, rel)
         elseif typ == 'file' then
           local body = util.read_file(from_d .. '/' .. name)
           if body then
+            if src.file_hashes and src.file_hashes[rel] and vim.fn.sha256(body) ~= src.file_hashes[rel] then
+              integrity_err = 'snapshot integrity check failed: file hash mismatch: ' .. rel
+              return
+            end
             util.write_file(to_d .. '/' .. name, body)
           end
         end
       end
     end
-    copy_tree(src.snapshot_ref .. '/files', iso_dir)
+    copy_tree(src.snapshot_ref .. '/files', iso_dir, '')
+    if not integrity_err and type(src.file_hashes) == 'table' then
+      for rel in pairs(src.file_hashes) do
+        if not vim.uv.fs_stat(iso_dir .. '/' .. rel) then
+          integrity_err = 'snapshot integrity check failed: missing snapshot file ' .. rel
+          break
+        end
+      end
+    end
+    if integrity_err then
+      cleanup()
+      return { ok = false, status = 'unavailable', integrity_failed = true, err = integrity_err }
+    end
   else
     return { ok = false, status = 'unavailable', err = 'no restorable code snapshot available for experiment #' .. tostring(e.id) }
   end
 
+  local Sandbox = require('coagent.tools.sandbox')
   local iso_tmp = iso_dir .. '/.coagent_repro_tmp'
   vim.fn.mkdir(iso_tmp, 'p')
+  local os_sandbox_used = nil
   local ok_run, run_res_or_err = pcall(function()
     if type(opts.run_fn) == 'function' then
       return opts.run_fn(plan.command, iso_dir)
     end
-    local sp = vim.system({ 'sh', '-c', plan.command }, {
+    local argv = { 'sh', '-c', plan.command }
+    if opts.sandbox ~= false then
+      local wrapped, sb_backend = Sandbox.wrap(argv, iso_dir)
+      if wrapped then
+        argv, os_sandbox_used = wrapped, sb_backend
+      end
+    end
+    local sp = vim.system(argv, {
       cwd = iso_dir,
       text = true,
       env = {
@@ -1766,6 +1844,9 @@ function Log:reproduce(id, opts)
   end)
   -- Always clean up isolated worktree/temp dir even if execution errored/interrupted
   cleanup()
+
+  local ws_sep = plan.workspace_separation or ((src.vcs == 'git') and 'git_worktree' or 'temp_copy')
+  local effective_isolation = os_sandbox_used and (ws_sep .. '+os_sandbox:' .. os_sandbox_used) or (ws_sep .. '_only_no_os_sandbox')
 
   local run_res = ok_run and run_res_or_err or { ok = false, code = 1, output = tostring(run_res_or_err) }
   local code_reproduced = (run_res and run_res.ok == true) and ((e.code == nil) or (run_res.code == e.code))
@@ -1822,6 +1903,9 @@ function Log:reproduce(id, opts)
     metric_tol = tol,
     metric_deltas = metric_deltas,
     missing_metrics = #missing_metrics > 0 and missing_metrics or nil,
+    isolation_level = effective_isolation,
+    os_sandbox_used = os_sandbox_used,
+    snapshot_hash_verified = true,
   }
   m.reproducibility.code_reproduced = code_reproduced
   m.reproducibility.result_reproduced = result_reproduced
@@ -1843,6 +1927,9 @@ function Log:reproduce(id, opts)
     code_reproduced = code_reproduced,
     result_reproduced = result_reproduced,
     status = new_st,
+    isolation_level = effective_isolation,
+    os_sandbox_used = os_sandbox_used,
+    isolation_limitation = plan.isolation_limitation,
     metric_deltas = metric_deltas,
     record = record,
   }

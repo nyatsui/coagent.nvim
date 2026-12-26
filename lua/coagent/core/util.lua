@@ -570,4 +570,15 @@ function M.filter(list, fn)
   return out
 end
 
+--- Create directory recursively if absent and enforce private permissions (default 0700).
+---@param dir string
+---@param mode integer?
+function M.ensure_private_dir(dir, mode)
+  local perm = mode or tonumber('700', 8)
+  if vim.fn.isdirectory(dir) == 0 then
+    vim.fn.mkdir(dir, 'p', perm)
+  end
+  vim.uv.fs_chmod(dir, perm)
+end
+
 return M
