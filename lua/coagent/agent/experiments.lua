@@ -1191,7 +1191,7 @@ function Log:_code_state_fingerprint()
   if head then
     local st = git(root, { 'status', '--porcelain' }) or ''
     local diff = git(root, vim.list_extend({ 'diff', 'HEAD', '--no-color', '--no-ext-diff' }, Workspace.git_pathspec())) or ''
-    return vim.fn.sha256(head .. '\0' .. st .. '\0' .. diff)
+    return util.sha256(head .. '\n\031\n' .. st .. '\n\031\n' .. diff)
   end
   -- Non-git: hash relative paths + size + mtime of top-level & nested source files
   local parts = {}
@@ -1219,7 +1219,7 @@ function Log:_code_state_fingerprint()
   end
   walk(root, '', 0)
   table.sort(parts)
-  return vim.fn.sha256(table.concat(parts, '\n'))
+  return util.sha256(table.concat(parts, '\n'))
 end
 
 ---@param opts {host:string?, command:string?, settings:table?}?
@@ -1266,7 +1266,7 @@ function Log:_capture_snapshot(id, git_info, opts)
         util.write_file(sdir .. '/changes.patch', redacted)
         vim.uv.fs_chmod(sdir .. '/changes.patch', tonumber('600', 8))
         total_bytes = total_bytes + #redacted
-        patch_sha256 = vim.fn.sha256(redacted)
+        patch_sha256 = util.sha256(redacted)
         table.insert(hash_parts, patch_sha256)
       else
         patch_truncated = true
@@ -1289,7 +1289,7 @@ function Log:_capture_snapshot(id, git_info, opts)
             util.write_file(dst, safe_body)
             vim.uv.fs_chmod(dst, tonumber('600', 8))
             total_bytes = total_bytes + #safe_body
-            local fh = vim.fn.sha256(safe_body)
+            local fh = util.sha256(safe_body)
             file_hashes[rel] = fh
             table.insert(captured, rel)
             table.insert(hash_parts, rel .. ':' .. fh)
@@ -1307,7 +1307,7 @@ function Log:_capture_snapshot(id, git_info, opts)
       branch = git_info.branch,
       dirty = true,
       snapshot_ref = sdir,
-      snapshot_hash = vim.fn.sha256(table.concat(hash_parts, '|')):sub(1, 16),
+      snapshot_hash = util.sha256(table.concat(hash_parts, '|')):sub(1, 16),
       patch_saved = full_diff ~= '' and vim.uv.fs_stat(sdir .. '/changes.patch') ~= nil,
       patch_sha256 = patch_sha256,
       file_hashes = next(file_hashes) and file_hashes or nil,
@@ -1358,7 +1358,7 @@ function Log:_capture_snapshot(id, git_info, opts)
             util.write_file(dst, safe_body)
             vim.uv.fs_chmod(dst, tonumber('600', 8))
             total_bytes = total_bytes + #safe_body
-            local fh = vim.fn.sha256(safe_body)
+            local fh = util.sha256(safe_body)
             file_hashes[rel] = fh
             table.insert(captured, rel)
             table.insert(hash_parts, rel .. ':' .. fh)
@@ -1377,7 +1377,7 @@ function Log:_capture_snapshot(id, git_info, opts)
     vcs = 'none',
     dirty = false,
     snapshot_ref = sdir,
-    snapshot_hash = #hash_parts > 0 and vim.fn.sha256(table.concat(hash_parts, '|')):sub(1, 16) or nil,
+    snapshot_hash = #hash_parts > 0 and util.sha256(table.concat(hash_parts, '|')):sub(1, 16) or nil,
     file_hashes = next(file_hashes) and file_hashes or nil,
     redacted = redacted_any or nil,
     files_captured = #captured,
@@ -1400,7 +1400,7 @@ function Log:_env_fingerprint(python)
       local body = util.read_file(p)
       if body then
         lock_file = cand
-        lock_hash = vim.fn.sha256(body):sub(1, 16)
+        lock_hash = util.sha256(body):sub(1, 16)
         break
       end
     end
@@ -1410,7 +1410,7 @@ function Log:_env_fingerprint(python)
   if vim.uv.fs_stat(df) then
     local body = util.read_file(df)
     if body then
-      container_digest = 'dockerfile:' .. vim.fn.sha256(body):sub(1, 16)
+      container_digest = 'dockerfile:' .. util.sha256(body):sub(1, 16)
     end
   end
   return {
@@ -1735,7 +1735,7 @@ function Log:reproduce(id, opts)
           cleanup()
           return { ok = false, status = 'unavailable', integrity_failed = true, err = 'snapshot integrity check failed: missing changes.patch' }
         end
-        if src.patch_sha256 and vim.fn.sha256(patch_body) ~= src.patch_sha256 then
+        if src.patch_sha256 and util.sha256(patch_body) ~= src.patch_sha256 then
           cleanup()
           return { ok = false, status = 'unavailable', integrity_failed = true, err = 'snapshot integrity check failed: changes.patch hash mismatch' }
         end
@@ -1753,7 +1753,7 @@ function Log:reproduce(id, opts)
             cleanup()
             return { ok = false, status = 'unavailable', integrity_failed = true, err = 'snapshot integrity check failed: missing untracked file ' .. rel }
           end
-          if src.file_hashes and src.file_hashes[rel] and vim.fn.sha256(body) ~= src.file_hashes[rel] then
+          if src.file_hashes and src.file_hashes[rel] and util.sha256(body) ~= src.file_hashes[rel] then
             cleanup()
             return { ok = false, status = 'unavailable', integrity_failed = true, err = 'snapshot integrity check failed: untracked file hash mismatch: ' .. rel }
           end
@@ -1787,7 +1787,7 @@ function Log:reproduce(id, opts)
         elseif typ == 'file' then
           local body = util.read_file(from_d .. '/' .. name)
           if body then
-            if src.file_hashes and src.file_hashes[rel] and vim.fn.sha256(body) ~= src.file_hashes[rel] then
+            if src.file_hashes and src.file_hashes[rel] and util.sha256(body) ~= src.file_hashes[rel] then
               integrity_err = 'snapshot integrity check failed: file hash mismatch: ' .. rel
               return
             end
@@ -2052,7 +2052,7 @@ function Log:_git_info()
   info.branch = branch and vim.trim(branch) or nil
   local diff = git(root, vim.list_extend({ 'diff', 'HEAD', '--no-color', '--no-ext-diff' }, Workspace.git_pathspec())) or ''
   if diff ~= '' then
-    info.diff_hash = vim.fn.sha256(diff):sub(1, 8)
+    info.diff_hash = util.sha256(diff):sub(1, 8)
     local max = self.config.max_diff_bytes or (100 * 1024)
     local redacted = util.redact(diff)
     if #redacted > max then

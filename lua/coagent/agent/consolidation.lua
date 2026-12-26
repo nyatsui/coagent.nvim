@@ -96,13 +96,13 @@ function M.code_fingerprint(ws, rel_paths)
       local info = ws:check(rel)
       if info and info.inside and not info.symlink_escape and info.exists and not info.is_dir then
         local body = util.read_file(info.real or info.abs) or ''
-        table.insert(parts, rel .. ':' .. tostring(#body) .. ':' .. vim.fn.sha256(body))
+        table.insert(parts, rel .. ':' .. tostring(#body) .. ':' .. util.sha256(body))
       else
         table.insert(parts, rel .. ':MISSING')
       end
     end
   end
-  return vim.fn.sha256(table.concat(parts, '\n'))
+  return util.sha256(table.concat(parts, '\n'))
 end
 
 --- Deterministic hash of the locked Behavior Specification (commands, frozen files, tolerances).
@@ -120,13 +120,13 @@ local function spec_fingerprint(spec)
   local function sorted_join(list)
     local cp = vim.deepcopy(list or {})
     table.sort(cp)
-    return table.concat(cp, '\0')
+    return table.concat(cp, '\031')
   end
-  return vim.fn.sha256(table.concat({
+  return util.sha256(table.concat({
     tostring(spec.candidate_id or ''),
     tostring(spec.strategy or ''),
     sorted_join(spec.targets),
-    table.concat(spec.verification_commands or {}, '\0'),
+    table.concat(spec.verification_commands or {}, '\031'),
     sorted_join(spec.frozen_test_files),
     sorted_join(spec.frozen_config_files),
     sorted_join(spec.frozen_expected_files),
@@ -148,7 +148,7 @@ local function baseline_seal(baseline)
     end
     return table.concat(parts, '\n')
   end
-  return vim.fn.sha256(table.concat({
+  return util.sha256(table.concat({
     tostring(baseline.candidate_id or ''),
     tostring(baseline.spec_hash or ''),
     tostring(baseline.pre_code_fingerprint or ''),
@@ -307,7 +307,7 @@ local function hash_files(ws, rel_files)
     if info and info.inside and not info.symlink_escape and info.exists and not info.is_dir then
       local body = util.read_file(info.real or info.abs)
       if body ~= nil then
-        hashes[rel] = vim.fn.sha256(body)
+        hashes[rel] = util.sha256(body)
       else
         table.insert(missing, rel)
       end
@@ -414,7 +414,7 @@ local function run_frozen_commands(ctrl, ws, commands, opts)
         passed = parsed.passed,
         failed = parsed.failed,
         sandbox = res.sandbox,
-        output_hash = vim.fn.sha256(tostring(res.output or '')):sub(1, 16),
+        output_hash = util.sha256(tostring(res.output or '')):sub(1, 16),
         summary = util.clip(util.redact(tostring(res.output or '')), 300),
       })
     end
@@ -564,7 +564,7 @@ local function check_frozen_integrity(ws, baseline)
     for rel, old_hash in pairs(tbl or {}) do
       local info = ws:check(rel)
       local body = (info and info.inside and not info.symlink_escape and info.exists and not info.is_dir) and util.read_file(info.real or info.abs) or nil
-      if not body or vim.fn.sha256(body) ~= old_hash then
+      if not body or util.sha256(body) ~= old_hash then
         table.insert(tampered, rel)
       end
     end

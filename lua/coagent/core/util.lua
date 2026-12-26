@@ -581,4 +581,18 @@ function M.ensure_private_dir(dir, mode)
   vim.uv.fs_chmod(dir, perm)
 end
 
+--- Neovim 0.11-safe SHA-256: `vim.fn.sha256()` raises `E976: Using a Blob as a String`
+--- on Neovim 0.11.x when the Lua string contains NUL bytes (`\0`). Pure-text inputs
+--- hash identically to `vim.fn.sha256`; inputs containing `\0` are injectively escaped
+--- (`\001` -> `\0011`, `\0` -> `\0010`) before hashing.
+---@param s string?
+---@return string
+function M.sha256(s)
+  s = tostring(s or '')
+  if s:find('\0', 1, true) then
+    s = s:gsub('\001', '\0011'):gsub('%z', '\0010')
+  end
+  return vim.fn.sha256(s)
+end
+
 return M

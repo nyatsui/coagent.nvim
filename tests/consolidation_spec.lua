@@ -878,6 +878,12 @@ return transform_beta
       assert.equals(1, #fgroups)
       assert.is_true(fgroups[1].different_names)
       assert.equals(1.0, fgroups[1].avg_similarity)
+
+      -- E. Neovim 0.11-safe util.sha256 handles NUL bytes without E976 Blob errors and stays injective
+      local h_nul = util.sha256('abc\0def')
+      local h_cat = util.sha256('abcdef')
+      assert.equals(64, #h_nul)
+      assert.not_equals(h_nul, h_cat)
     end)
   end)
 end)
