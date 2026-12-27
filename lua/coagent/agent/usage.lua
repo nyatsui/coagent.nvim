@@ -26,6 +26,9 @@ local function add_breakdown(dst, u)
   dst.detailed_tokens = (dst.detailed_tokens or 0) + (tonumber(u.total_tokens) or ((tonumber(u.input_tokens) or 0) + (tonumber(u.output_tokens) or 0)))
   for _, f in ipairs(M.FIELDS) do
     local v = tonumber(u[f])
+    if not v and f == 'reasoning_tokens' then
+      v = tonumber(u.thought_tokens)
+    end
     if v then
       dst[f] = (dst[f] or 0) + v
     end
@@ -77,10 +80,13 @@ function M.merge(dst, src)
       if not dr then
         dst.by_runtime[rt_id] = vim.deepcopy(sr)
       else
-        for _, f in ipairs({ 'requests', 'tokens', 'input_tokens', 'output_tokens', 'cached_tokens', 'missing_usage_requests' }) do
+        for _, f in ipairs({ 'requests', 'tokens', 'input_tokens', 'output_tokens', 'cached_tokens', 'cache_write_tokens', 'reasoning_tokens', 'missing_usage_requests' }) do
           if sr[f] then
             dr[f] = (tonumber(dr[f]) or 0) + (tonumber(sr[f]) or 0)
           end
+        end
+        if sr.cache_accounting and not dr.cache_accounting then
+          dr.cache_accounting = sr.cache_accounting
         end
         dr.models = dr.models or {}
         for mk, mv in pairs(sr.models or {}) do
@@ -410,7 +416,7 @@ function M.add(acc, role, model, res, exec_role, opts)
   local out_tok = u and tonumber(u.output_tokens) or nil
   local cached_tok = u and tonumber(u.cached_tokens) or nil
   local write_tok = u and tonumber(u.cache_write_tokens) or nil
-  local reason_tok = u and tonumber(u.reasoning_tokens) or nil
+  local reason_tok = u and tonumber(u.reasoning_tokens or u.thought_tokens) or nil
   local has_usage = type(u) == 'table' and (tonumber(u.total_tokens) ~= nil or inp_tok ~= nil or out_tok ~= nil)
   local tokens = (u and tonumber(u.total_tokens)) or 0
   if tokens == 0 and (inp_tok or out_tok) then
@@ -433,20 +439,28 @@ function M.add(acc, role, model, res, exec_role, opts)
   local br = acc.by_runtime[rt_id] or {
     runtime = rt_id,
     billing_unit = bu,
+    cache_accounting = (u and u.cache_accounting) or (rt_id == 'antigravity' and 'exclusive' or 'inclusive'),
     requests = 0,
     tokens = 0,
     input_tokens = 0,
     output_tokens = 0,
     cached_tokens = 0,
+    cache_write_tokens = 0,
+    reasoning_tokens = 0,
     missing_usage_requests = 0,
     models = {},
   }
   acc.by_runtime[rt_id] = br
+  if u and u.cache_accounting and not br.cache_accounting then
+    br.cache_accounting = u.cache_accounting
+  end
   br.requests = br.requests + 1
   br.tokens = br.tokens + tokens
   br.input_tokens = br.input_tokens + (inp_tok or 0)
   br.output_tokens = br.output_tokens + (out_tok or 0)
   br.cached_tokens = br.cached_tokens + (cached_tok or 0)
+  br.cache_write_tokens = (br.cache_write_tokens or 0) + (write_tok or 0)
+  br.reasoning_tokens = (br.reasoning_tokens or 0) + (reason_tok or 0)
   if not has_usage then
     br.missing_usage_requests = br.missing_usage_requests + 1
   end

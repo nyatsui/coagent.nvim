@@ -1022,6 +1022,7 @@ function M.new(opts)
     max_same_failure = math.max(1, tonumber(opts.max_same_failure) or 2),
     final_full_review = opts.final_full_review ~= false,
     independent_verification = opts.independent_verification ~= false,
+    verification_mode = nil, -- 'independently_verified' | 'review_only' (set on ACCEPT)
     blocking_severities = blocking,
     builder_runtime = opts.builder_runtime or 'native',
     builder_model = opts.builder_model,

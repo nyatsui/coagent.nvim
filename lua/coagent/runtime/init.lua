@@ -502,7 +502,10 @@ function M.normalize_result(raw, rt_id, meta)
       input_tokens = inp,
       output_tokens = out,
       cached_tokens = tonumber(u.cached_tokens),
+      cache_write_tokens = tonumber(u.cache_write_tokens),
+      reasoning_tokens = tonumber(u.reasoning_tokens or u.thought_tokens),
       total_tokens = tot,
+      cache_accounting = u.cache_accounting or (rt_id == 'antigravity' and 'exclusive' or 'inclusive'),
       unknown = false,
     }
   else
@@ -534,10 +537,41 @@ function M.normalize_result(raw, rt_id, meta)
     artifacts = type(raw.artifacts) == 'table' and raw.artifacts or {},
     error = raw.error,
     rate_limited = raw.rate_limited == true,
+    cancelled = raw.cancelled == true,
+    timeout_kind = raw.timeout_kind,
+    last_activity_ago_ms = tonumber(raw.last_activity_ago_ms),
+    last_activity_kind = raw.last_activity_kind,
     usage = norm_usage,
     duration_ms = tonumber(raw.duration_ms) or meta.duration_ms,
     approvals = type(raw.approvals) == 'table' and raw.approvals or {},
     self_reported_only = (rt_id ~= 'native'),
+  }
+end
+
+--- Extract a canonical Usage payload from a normalized RuntimeResult, preserving
+--- all token breakdown fields (`cache_write_tokens`, `reasoning_tokens`, `cache_accounting`)
+--- consistently across Controller, GraphEngine, and auxiliary orchestration calls.
+---@param res table?
+---@return table?
+function M.extract_usage_payload(res)
+  local u = type(res) == 'table' and type(res.usage) == 'table' and res.usage or nil
+  if not u or u.unknown == true then
+    return nil
+  end
+  local inp = tonumber(u.input_tokens)
+  local out = tonumber(u.output_tokens)
+  local tot = tonumber(u.total_tokens)
+  if not inp and not out and not tot then
+    return nil
+  end
+  return {
+    input_tokens = inp or 0,
+    output_tokens = out or 0,
+    cached_tokens = tonumber(u.cached_tokens) or 0,
+    cache_write_tokens = tonumber(u.cache_write_tokens),
+    reasoning_tokens = tonumber(u.reasoning_tokens or u.thought_tokens),
+    total_tokens = tot or ((inp or 0) + (out or 0)),
+    cache_accounting = u.cache_accounting,
   }
 end
 
@@ -883,15 +917,7 @@ function M.ask_backend(rt_id, config, workspace_root, opts)
       if res.status ~= 'completed' then
         return nil, tostring(res.error or ('runtime returned status: ' .. tostring(res.status)))
       end
-      local usage = nil
-      if res.usage and res.usage.unknown ~= true then
-        usage = {
-          input_tokens = res.usage.input_tokens,
-          output_tokens = res.usage.output_tokens,
-          cached_tokens = res.usage.cached_tokens,
-          total_tokens = res.usage.total_tokens,
-        }
-      end
+      local usage = M.extract_usage_payload(res)
       return {
         content = res.text or '',
         model = res.model or (res.model_fallback and 'unknown') or req.model or rt_id,

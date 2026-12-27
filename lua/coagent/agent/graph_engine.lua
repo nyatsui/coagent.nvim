@@ -2425,14 +2425,7 @@ function GraphEngine:_run_parallel_worktree_batch(run, nodes_or_plans)
                       or (norm.model_fallback and 'unknown')
                       or rt_model
                       or rt_id
-                    local has_u = type(norm.usage) == 'table' and norm.usage.unknown ~= true
-                      and (tonumber(norm.usage.input_tokens) or tonumber(norm.usage.output_tokens) or tonumber(norm.usage.total_tokens)) ~= nil
-                    local u_payload = has_u and {
-                      input_tokens = tonumber(norm.usage.input_tokens) or 0,
-                      output_tokens = tonumber(norm.usage.output_tokens) or 0,
-                      cached_tokens = tonumber(norm.usage.cached_tokens) or 0,
-                      total_tokens = tonumber(norm.usage.total_tokens) or ((tonumber(norm.usage.input_tokens) or 0) + (tonumber(norm.usage.output_tokens) or 0)),
-                    } or nil
+                    local u_payload = Runtime.extract_usage_payload(norm)
                     local u_opts = { rates = ctrl.config and ctrl.config.usage and ctrl.config.usage.rates, runtime_id = rt_id, billing_unit = norm.billing_unit }
                     local u_res = { model = used_model, runtime_id = rt_id, billing_unit = norm.billing_unit, notices = norm.notices, usage = u_payload }
                     Usage.add(run.usage, 'builder', used_model, u_res, 'builder', u_opts)

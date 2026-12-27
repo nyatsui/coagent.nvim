@@ -265,6 +265,31 @@ local function start_acp(transport, task, context, callbacks, cfg, version, t0)
     end, timeout_ms)
   end
 
+  local function extract_acp_usage(raw)
+    if type(raw) ~= 'table' then return nil end
+    local u = (type(raw.usage) == 'table' and raw.usage)
+      or (type(raw._meta) == 'table' and type(raw._meta.antigravity) == 'table' and type(raw._meta.antigravity.turnUsage) == 'table' and raw._meta.antigravity.turnUsage)
+      or raw
+    local inp = tonumber(u.inputTokens or u.input_tokens)
+    local out = tonumber(u.outputTokens or u.output_tokens)
+    local tot = tonumber(u.totalTokens or u.total_tokens)
+    local cached = tonumber(u.cachedReadTokens or u.cached_read_tokens or u.cachedTokens or u.cached_tokens)
+    local cache_w = tonumber(u.cachedWriteTokens or u.cached_write_tokens or u.cache_write_tokens)
+    local reason = tonumber(u.thoughtTokens or u.thought_tokens or u.reasoningTokens or u.reasoning_tokens)
+    if not inp and not out and not tot then
+      return nil
+    end
+    return {
+      input_tokens = inp,
+      output_tokens = out,
+      cached_tokens = cached,
+      cache_write_tokens = cache_w,
+      reasoning_tokens = reason,
+      total_tokens = tot or ((inp or 0) + (out or 0)),
+      cache_accounting = 'exclusive',
+    }
+  end
+
   local function send_prompt()
     send_req('session/prompt', {
       sessionId = session_id,
@@ -272,6 +297,11 @@ local function start_acp(transport, task, context, callbacks, cfg, version, t0)
     }, function(res, err)
       if err then
         return finish('failed', 'ACP session/prompt failed: ' .. tostring(err.message or vim.inspect(err)))
+      end
+      local final_u = extract_acp_usage(res)
+      if final_u then
+        usage_data = final_u
+        if callbacks.on_usage then callbacks.on_usage(usage_data) end
       end
       local stop_reason = type(res) == 'table' and tostring(res.stopReason or 'end_turn') or 'end_turn'
       last_stop_reason = stop_reason
@@ -368,12 +398,11 @@ local function start_acp(transport, task, context, callbacks, cfg, version, t0)
           end
         end
       elseif utype == 'usage_update' then
-        usage_data = {
-          input_tokens = tonumber(upd.inputTokens or upd.input_tokens),
-          output_tokens = tonumber(upd.outputTokens or upd.output_tokens),
-          total_tokens = tonumber(upd.totalTokens or upd.total_tokens),
-        }
-        if callbacks.on_usage then callbacks.on_usage(usage_data) end
+        local parsed_u = extract_acp_usage(upd)
+        if parsed_u then
+          usage_data = parsed_u
+          if callbacks.on_usage then callbacks.on_usage(usage_data) end
+        end
       elseif utype == 'current_model_update' or type(upd.modelId) == 'string' then
         local mid = upd.modelId or upd.model
         if type(mid) == 'string' and mid ~= '' then
@@ -572,8 +601,11 @@ local function start_cli_stream(transport, task, callbacks, cfg, version, t0)
       usage_data = {
         input_tokens = tonumber(raw_u.input_tokens or raw_u.inputTokens),
         output_tokens = tonumber(raw_u.output_tokens or raw_u.outputTokens),
-        cached_tokens = tonumber(raw_u.cache_read_tokens or raw_u.cached_tokens or raw_u.cachedInputTokens),
+        cached_tokens = tonumber(raw_u.cache_read_tokens or raw_u.cachedReadTokens or raw_u.cached_tokens or raw_u.cachedInputTokens),
+        cache_write_tokens = tonumber(raw_u.cache_write_tokens or raw_u.cachedWriteTokens or raw_u.cached_write_tokens),
+        reasoning_tokens = tonumber(raw_u.reasoning_tokens or raw_u.reasoningTokens or raw_u.thought_tokens or raw_u.thoughtTokens),
         total_tokens = tonumber(raw_u.total_tokens or raw_u.totalTokens),
+        cache_accounting = 'exclusive',
       }
       if callbacks.on_usage then callbacks.on_usage(usage_data) end
     end

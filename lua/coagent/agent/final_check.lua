@@ -119,17 +119,23 @@ end
 
 --- The critic for work written by `author`: `critic_model` when set (even
 --- the author's own model: the critic always starts from a fresh context,
---- without the author's history); else the strong model or the lead's that
---- did not write the draft; else the author's own model. Never a model below
---- the author (the selected one under a lead or a strong model): a weaker
---- critic misses real faults and raises false ones the author then "fixes".
---- nil when none of critic_model, strong_model and the lead's is set.
+--- without the author's history); when running on an external `critic_rt`
+--- (`critic_rt ~= 'native'`), uses that runtime's configured default model
+--- (`critic_rt` sentinel translated to `nil` by `Runtime.ask_backend`, never
+--- falling back to GitHub Copilot); otherwise (native runtime) the strong model
+--- or the lead's that did not write the draft, else the author's own model
+--- among those. nil on native runtime when none of critic_model, strong_model
+--- and the lead's is set.
 ---@param roles CopilotAgent.Roles
----@param author string
+---@param author string?
+---@param critic_rt string?
 ---@return string?
-function M.critic_for(roles, author)
-  if roles.critic_model then
+function M.critic_for(roles, author, critic_rt)
+  if roles.critic_model and roles.critic_model ~= '' then
     return roles.critic_model
+  end
+  if critic_rt and critic_rt ~= 'native' then
+    return critic_rt
   end
   local own
   for _, m in ipairs({ roles.strong_model or false, roles.lead_model or false }) do
@@ -143,10 +149,37 @@ function M.critic_for(roles, author)
   return own
 end
 
+--- Check policy and orchestration availability for an external Critic runtime.
+---@param ctrl Coagent.Controller?
+---@return string? problem, string critic_rt
+local function critic_runtime_problem(ctrl)
+  if not (ctrl and ctrl.config) then
+    return nil, 'native'
+  end
+  local Roles = require('coagent.agent.roles')
+  local rt_id = Roles.runtime_for(ctrl.config, ctrl.session, 'critic') or 'native'
+  if rt_id ~= 'native' then
+    local rcfg = ctrl.config.runtime or {}
+    if rcfg.use_for_orchestration == false then
+      return string.format('external runtime orchestration is disabled (runtime.use_for_orchestration = false) for critic runtime `%s`', rt_id), rt_id
+    end
+    local Runtime = require('coagent.runtime')
+    local ok_pol, perr = Runtime.check_policy(rt_id, ctrl.config, {
+      workspace_root = ctrl.ws and ctrl.ws.root or nil,
+      readonly = ctrl.effective_readonly and ctrl:effective_readonly() or false,
+    })
+    if not ok_pol then
+      return string.format('critic runtime `%s` blocked by policy: %s', rt_id, tostring(perr)), rt_id
+    end
+  end
+  return nil, rt_id
+end
+
 --- What is missing for `name` (nil: it can run). Only models (or blocked
 --- explicit runtime policies) can be missing: every preset works with every final check.
---- For `critic_loop`, same-model independent review is explicitly permitted even
---- when only a single model is available (no `critic_model` / `strong_model` required).
+--- External `critic_runtime` uses its own configured default model when `critic_model`
+--- is unset (for both one-shot `critic` and `critic_loop`).
+--- For `critic_loop`, same-model independent review is also permitted on native runtime.
 ---@param roles CopilotAgent.Roles
 ---@param name string
 ---@param ctrl Coagent.Controller?
@@ -154,43 +187,35 @@ end
 function M.problem(roles, name, ctrl)
   if name == 'gate' and not (roles.strong_model or roles.lead_model) then
     return string.format('no stronger model to take over: set roles.strong_model to a model other than the selected one (%s)', roles.builder_model)
-  elseif name == 'critic' and not M.critic_for(roles, roles.lead_model or roles.builder_model) then
-    return string.format('no critic model: set roles.critic_model or roles.strong_model (best a model other than the selected one, %s)', roles.builder_model)
+  elseif name == 'critic' then
+    local rt_err, rt_id = critic_runtime_problem(ctrl)
+    if rt_err then
+      return rt_err
+    end
+    if not M.critic_for(roles, roles.lead_model or roles.builder_model, rt_id) then
+      return string.format('no critic model: set roles.critic_model or roles.strong_model (best a model other than the selected one, %s)', roles.builder_model)
+    end
+    return nil
   elseif name == 'critic_loop' then
-    if ctrl and ctrl.config then
-      local Roles = require('coagent.agent.roles')
-      local rt_id = Roles.runtime_for(ctrl.config, ctrl.session, 'critic')
-      if rt_id and rt_id ~= 'native' then
-        local Runtime = require('coagent.runtime')
-        local ok_pol, perr = Runtime.check_policy(rt_id, ctrl.config, {
-          workspace_root = ctrl.ws and ctrl.ws.root or nil,
-          readonly = ctrl.effective_readonly and ctrl:effective_readonly() or false,
-        })
-        if not ok_pol then
-          return string.format('critic runtime `%s` blocked by policy: %s', rt_id, tostring(perr))
-        end
-      end
+    local rt_err = critic_runtime_problem(ctrl)
+    if rt_err then
+      return rt_err
     end
     return nil
   end
   return nil
 end
 
---- Effective critic model for `critic_loop`: honors `critic_model` / `strong_model`
---- / `lead_model`, and cleanly falls back to `author` (same model in an independent
---- conversation history) or external `critic_runtime` when no separate model is set.
+--- Effective critic model for `critic_loop`: honors `critic_model` / external
+--- `critic_runtime` default / `strong_model` / `lead_model`, and cleanly falls
+--- back to `author` (same model in an independent conversation history) on native
+--- runtime when no separate model is set.
 ---@param roles CopilotAgent.Roles
----@param author string
+---@param author string?
 ---@param critic_rt string?
 ---@return string
 function M.critic_loop_model_for(roles, author, critic_rt)
-  if roles.critic_model and roles.critic_model ~= '' then
-    return roles.critic_model
-  end
-  if critic_rt and critic_rt ~= 'native' then
-    return critic_rt
-  end
-  return M.critic_for(roles, author) or author or roles.builder_model or 'auto'
+  return M.critic_for(roles, author, critic_rt) or author or roles.builder_model or 'auto'
 end
 
 --- The final check of the running task (a one-off `/finalcheck <name> <task>`,
@@ -582,8 +607,10 @@ end
 local function critic(ctrl, gen, answer, roles)
   local t = ctrl.task
   local opts = roles.critic_opts
+  local Roles = require('coagent.agent.roles')
+  local critic_rt = Roles.runtime_for(ctrl.config, ctrl.session, 'critic')
   local author = ctrl:active_model()
-  local model = M.critic_for(roles, author)
+  local model = M.critic_for(roles, author, critic_rt)
   if not model then
     return nil
   end
@@ -596,7 +623,7 @@ local function critic(ctrl, gen, answer, roles)
     t.final_check_result = 'critic: skipped (' .. tostring(gate_v.category) .. ')'
     return nil
   end
-  if M.family(model) == M.family(author) and not ctrl.critic_family_noted then
+  if critic_rt == 'native' and M.family(model) == M.family(author) and not ctrl.critic_family_noted then
     ctrl.critic_family_noted = true
     if model == author then
       ctrl:notice('info', string.format('The critic is the author\'s own model %s, reviewing in a fresh context without the author\'s history. Another model (best another family) also catches its blind spots: roles.critic_model picks one.', model))
@@ -610,8 +637,6 @@ local function critic(ctrl, gen, answer, roles)
   if rcfg.enabled and rcfg.scientific_review ~= false then
     critic_prompt = critic_prompt .. Research.SCIENTIFIC_REVIEW_RUBRIC
   end
-  local Roles = require('coagent.agent.roles')
-  local critic_rt = Roles.runtime_for(ctrl.config, ctrl.session, 'critic')
   local btext, bmeta = brief(ctrl, answer, opts, critic_rt)
   local reviewer = Advisor.new(ctrl, {
     who = 'Critic', role = 'critic', model = model, runtime_id = critic_rt, prompt = critic_prompt, step_limit = M.CRITIC_STEP_LIMIT, opts = opts,
@@ -800,6 +825,7 @@ local function sync_review_loop_item(ctrl, state)
     max_rounds = state.max_rounds,
     phase = state.phase,
     status = state.status,
+    verification_mode = state.verification_mode,
     builder_runtime = state.builder_runtime,
     builder_model = state.builder_model,
     critic_runtime = state.critic_runtime,
@@ -1186,7 +1212,12 @@ function M.run_critic_loop(ctrl, gen, answer, roles)
 
   local Research = require('coagent.agent.research')
   local rcfg = Research.resolve(ctrl.config, ctrl.session)
+  local critic_has_verify_tools = (verifier ~= nil) and (opts.tools ~= 'none') and (critic_rt == 'native')
   local critic_prompt = M.CRITIC_LOOP_PROMPT
+  if not critic_has_verify_tools then
+    critic_prompt = critic_prompt
+      .. '\nNote: isolated verification tools (`critic_write_repro` / `critic_run_verify`) are NOT attached in this run. Put reproduction steps in the `"reproduction"` string and omit `"reproduction_test"` (or set it to `null`).\n'
+  end
   if rcfg.enabled and rcfg.scientific_review ~= false then
     critic_prompt = critic_prompt .. Research.SCIENTIFIC_REVIEW_RUBRIC
   end
@@ -1425,6 +1456,23 @@ function M.run_critic_loop(ctrl, gen, answer, roles)
 
     local round_stats = nil
     if parsed then
+      -- When isolated verification tools (`critic_write_repro` / `critic_run_verify`)
+      -- are not attached (e.g. external headless Critic or `independent_verification = false`),
+      -- an advisory `reproduction_test` object cannot be executed by CriticVerifier and would
+      -- deadlock the acceptance gate; fold its command into prose `reproduction` and clear it.
+      if not critic_has_verify_tools and type(parsed.findings) == 'table' then
+        for _, f in ipairs(parsed.findings) do
+          if type(f) == 'table' and type(f.reproduction_test) == 'table' then
+            if type(f.reproduction_test.command) == 'string' and f.reproduction_test.command ~= '' then
+              local cur_rep = tostring(f.reproduction or '')
+              if not cur_rep:find(f.reproduction_test.command, 1, true) then
+                f.reproduction = (cur_rep ~= '' and (cur_rep .. ' | cmd: ') or 'cmd: ') .. f.reproduction_test.command
+              end
+            end
+            f.reproduction_test = nil
+          end
+        end
+      end
       -- P0-2: Sync any same-round `critic_write_repro` edits onto existing findings FIRST,
       -- so rewriting a script from `exit 0` to `exit 1` in the same round invalidates any
       -- earlier passing `verification.repro_sha256` BEFORE `apply_critic_verdict` runs!
@@ -1586,7 +1634,15 @@ function M.run_critic_loop(ctrl, gen, answer, roles)
     end
 
     if dec.action == 'ACCEPT' then
-      state.activity = 'Accepted: all blocking findings verified & resolved'
+      local indep_verified = critic_has_verify_tools and state.independent_verification == true
+      state.verification_mode = indep_verified and 'independently_verified' or 'review_only'
+      if indep_verified then
+        state.activity = 'Independently verified & accepted: all blocking findings verified & resolved'
+        t.final_check_result = string.format('critic_loop: independently verified & accepted after %d round(s) by %s (%s)', state.round, tostring(critic_model), tostring(critic_rt))
+      else
+        state.activity = 'Review accepted (review only; tests not independently executed)'
+        t.final_check_result = string.format('critic_loop: review accepted (review only) after %d round(s) by %s (%s)', state.round, tostring(critic_model), tostring(critic_rt))
+      end
       sync_review_loop_item(ctrl, state)
       ctrl:save()
       if verifier then
@@ -1595,7 +1651,6 @@ function M.run_critic_loop(ctrl, gen, answer, roles)
       end
       t.final_check_partial = false
       t.final_check_reviewed_edit_seq = t.edit_seq
-      t.final_check_result = string.format('critic_loop: accepted after %d round(s) by %s (%s)', state.round, tostring(critic_model), tostring(critic_rt))
       return nil, false
     end
 

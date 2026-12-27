@@ -2833,4 +2833,365 @@ describe('Independent Iterative Review Loop (critic_loop)', function()
     assert.is_false(ok_res)
     assert.is_truthy(tostring(err_res):find('tampering', 1, true))
   end)
+
+  it('E2E-F1. One-shot critic with external critic_runtime works with critic_model = nil (0 Copilot calls, runtime default model)', function()
+    local root = mkrepo()
+    track(root)
+    local builder_calls, critic_calls = 0, 0
+    local seen_critic_model = 'UNSET'
+    Runtime.register({
+      id = 'irl_e2e_f1_builder',
+      label = 'Mock Builder F1',
+      capabilities = { streaming = true, approvals = true, readonly_enforcement = false },
+      available = function() return true, { version = '1.0' } end,
+      start = function(_, _, cbs)
+        builder_calls = builder_calls + 1
+        util.write_file(root .. '/app.lua', 'return { rev = ' .. builder_calls .. ' }\n')
+        vim.schedule(function()
+          cbs.on_done({ status = 'completed', model = 'b-default', text = 'Builder revision ' .. builder_calls })
+        end)
+        return { id = 'irl_e2e_f1_builder', ok = true, cancel = function() end }
+      end,
+    })
+    Runtime.register({
+      id = 'irl_e2e_f1_critic',
+      label = 'Mock Critic F1',
+      capabilities = { streaming = true, approvals = true, readonly_enforcement = true },
+      available = function() return true, { version = '1.0' } end,
+      start = function(task, _, cbs)
+        critic_calls = critic_calls + 1
+        seen_critic_model = task.model
+        vim.schedule(function()
+          cbs.on_done({ status = 'completed', model = 'c-default', text = '1. Fix app.lua edge case.' })
+        end)
+        return { id = 'irl_e2e_f1_critic', ok = true, cancel = function() end }
+      end,
+    })
+    local copilot_calls = 0
+    local poison = {
+      ask = function() copilot_calls = copilot_calls + 1; error('POISON COPILOT CALLED') end,
+      stream = function() copilot_calls = copilot_calls + 1; error('POISON COPILOT CALLED') end,
+      models = function() return {} end,
+    }
+    local ctrl, sdir = make_ctrl(root, poison, {
+      runtime = { default = 'irl_e2e_f1_builder' },
+      roles = {
+        builder_runtime = 'irl_e2e_f1_builder',
+        critic_runtime = 'irl_e2e_f1_critic',
+        critic_model = nil,
+        final_check = 'critic',
+        review_gate = { mode = 'edits_only' },
+      },
+    })
+    track(sdir)
+    assert.is_nil(FinalCheck.problem(ctrl:roles(), 'critic', ctrl))
+    assert.are.equal('irl_e2e_f1_critic', FinalCheck.critic_for(ctrl:roles(), 'b-default', 'irl_e2e_f1_critic'))
+
+    local done, sum = false, nil
+    ctrl.events:on('done', function(s) sum, done = s, true end)
+    ctrl:submit('Implement app.lua')
+    assert.is_true(vim.wait(5000, function() return done end, 15))
+    assert.are.equal('COMPLETED', sum.state)
+    assert.are.equal(0, copilot_calls)
+    assert.are.equal(1, critic_calls)
+    assert.are.equal(2, builder_calls)
+    assert.is_nil(seen_critic_model) -- external runtime default model requested (nil), not literal runtime id
+  end)
+
+  it('E2E-F2. One-shot critic with external critic_runtime honors explicit critic_model override', function()
+    local root = mkrepo()
+    track(root)
+    local seen_critic_model = nil
+    Runtime.register({
+      id = 'irl_e2e_f2_builder',
+      label = 'Mock Builder F2',
+      capabilities = { streaming = true, approvals = true, readonly_enforcement = false },
+      available = function() return true, { version = '1.0' } end,
+      start = function(_, _, cbs)
+        util.write_file(root .. '/app.lua', 'return { ok = true }\n')
+        vim.schedule(function()
+          cbs.on_done({ status = 'completed', model = 'b-default', text = 'Done' })
+        end)
+        return { id = 'irl_e2e_f2_builder', ok = true, cancel = function() end }
+      end,
+    })
+    Runtime.register({
+      id = 'irl_e2e_f2_critic',
+      label = 'Mock Critic F2',
+      capabilities = { streaming = true, approvals = true, readonly_enforcement = true },
+      available = function() return true, { version = '1.0' } end,
+      start = function(task, _, cbs)
+        seen_critic_model = task.model
+        vim.schedule(function()
+          cbs.on_done({ status = 'completed', model = task.model or 'c-default', text = 'LGTM' })
+        end)
+        return { id = 'irl_e2e_f2_critic', ok = true, cancel = function() end }
+      end,
+    })
+    local poison = {
+      ask = function() error('POISON COPILOT CALLED') end,
+      stream = function() error('POISON COPILOT CALLED') end,
+      models = function() return {} end,
+    }
+    local ctrl, sdir = make_ctrl(root, poison, {
+      runtime = { default = 'irl_e2e_f2_builder' },
+      roles = {
+        builder_runtime = 'irl_e2e_f2_builder',
+        critic_runtime = 'irl_e2e_f2_critic',
+        critic_model = 'gpt-6.3-astra',
+        final_check = 'critic',
+        review_gate = { mode = 'edits_only' },
+      },
+    })
+    track(sdir)
+    assert.are.equal('gpt-6.3-astra', FinalCheck.critic_for(ctrl:roles(), 'b-default', 'irl_e2e_f2_critic'))
+    local done, sum = false, nil
+    ctrl.events:on('done', function(s) sum, done = s, true end)
+    ctrl:submit('Implement app.lua')
+    assert.is_true(vim.wait(5000, function() return done end, 15))
+    assert.are.equal('COMPLETED', sum.state)
+    assert.are.equal('gpt-6.3-astra', seen_critic_model)
+  end)
+
+  it('E2E-F3. One-shot critic blocks policy-forbidden external critic_runtime without Copilot fallback and preserves Native requirement', function()
+    local root = mkrepo()
+    track(root)
+    local copilot_calls = 0
+    local poison = {
+      ask = function() copilot_calls = copilot_calls + 1; error('POISON COPILOT CALLED') end,
+      stream = function() copilot_calls = copilot_calls + 1; error('POISON COPILOT CALLED') end,
+      models = function() return {} end,
+    }
+    -- 1. Policy-blocked external critic runtime reports explicit policy problem and NEVER calls Copilot
+    local ctrl_pol, sdir1 = make_ctrl(root, poison, {
+      runtime = {
+        default = 'native',
+        project_policies = {
+          [root] = { allowed_runtimes = { 'native' } },
+        },
+      },
+      roles = {
+        critic_runtime = 'codex',
+        critic_model = nil,
+        final_check = 'critic',
+      },
+    })
+    track(sdir1)
+    local p_err = FinalCheck.problem(ctrl_pol:roles(), 'critic', ctrl_pol)
+    assert.is_not_nil(p_err)
+    assert.is_truthy(p_err:find('blocked by policy', 1, true))
+    assert.are.equal(0, copilot_calls)
+
+    -- 2. Native runtime preserves existing behavior: critic_model / strong_model / lead_model still required
+    local ctrl_nat, sdir2 = make_ctrl(root, poison, {
+      runtime = { default = 'native' },
+      roles = {
+        critic_runtime = 'native',
+        critic_model = nil,
+        strong_model = nil,
+        lead_model = nil,
+        final_check = 'critic',
+      },
+    })
+    track(sdir2)
+    local n_err = FinalCheck.problem(ctrl_nat:roles(), 'critic', ctrl_nat)
+    assert.is_not_nil(n_err)
+    assert.is_truthy(n_err:find('no critic model', 1, true))
+  end)
+
+  it('E2E-F4. Antigravity ACP adapter parses turnUsage and session/prompt result.usage accurately', function()
+    local Agy = require('coagent.runtime.antigravity')
+    local line_cb, exit_cb
+    local transport = {
+      send = function(msg)
+        vim.schedule(function()
+          if msg.method == 'initialize' then
+            line_cb(vim.json.encode({ jsonrpc = '2.0', id = msg.id, result = { agentInfo = { version = '1.6.4' } } }))
+          elseif msg.method == 'session/new' then
+            line_cb(vim.json.encode({
+              jsonrpc = '2.0',
+              id = msg.id,
+              result = { sessionId = 'sid-usage', models = { currentModelId = 'gemini-helium-low' } },
+            }))
+          elseif msg.method == 'session/prompt' then
+            -- Initial zero-usage update (no token breakdown) must NOT wipe or create fake empty usage
+            line_cb(vim.json.encode({
+              jsonrpc = '2.0',
+              method = 'session/update',
+              params = { update = { sessionUpdate = 'usage_update', used = 0, size = 1048576 } },
+            }))
+            line_cb(vim.json.encode({
+              jsonrpc = '2.0',
+              method = 'session/update',
+              params = { update = { sessionUpdate = 'agent_message_chunk', content = { type = 'text', text = 'OK' } } },
+            }))
+            -- Real agy 1.6.4 usage_update + prompt result.usage format
+            line_cb(vim.json.encode({
+              jsonrpc = '2.0',
+              method = 'session/update',
+              params = {
+                update = {
+                  sessionUpdate = 'usage_update',
+                  used = 11563,
+                  size = 1048576,
+                  _meta = {
+                    antigravity = {
+                      turnUsage = {
+                        inputTokens = 11545,
+                        outputTokens = 18,
+                        cachedReadTokens = 4096,
+                        cachedWriteTokens = 128,
+                        thoughtTokens = 16,
+                        totalTokens = 11563,
+                      },
+                    },
+                  },
+                },
+              },
+            }))
+            line_cb(vim.json.encode({
+              jsonrpc = '2.0',
+              id = msg.id,
+              result = {
+                stopReason = 'end_turn',
+                usage = {
+                  inputTokens = 11545,
+                  outputTokens = 18,
+                  cachedReadTokens = 4096,
+                  cachedWriteTokens = 128,
+                  thoughtTokens = 16,
+                  totalTokens = 11563,
+                },
+              },
+            }))
+          end
+        end)
+        return true
+      end,
+      on_line = function(fn) line_cb = fn end,
+      on_stderr = function() end,
+      on_exit = function(fn) exit_cb = fn end,
+      kill = function() if exit_cb then exit_cb(0) end end,
+    }
+    local done_res = nil
+    local cfg = {
+      runtime = {
+        antigravity = {
+          enabled = true,
+          transport = 'acp',
+          transport_factory = function() return transport end,
+        },
+      },
+    }
+    Agy.start({ prompt = 'Reply OK', cwd = vim.fn.getcwd() }, { config = cfg, cwd = vim.fn.getcwd() }, {
+      on_done = function(r) done_res = r end,
+    })
+    assert.is_true(vim.wait(3000, function() return done_res ~= nil end, 15))
+    assert.are.equal('completed', done_res.status)
+    assert.are.equal('OK', done_res.text)
+    assert.is_table(done_res.usage)
+    assert.are.equal(11545, done_res.usage.input_tokens)
+    assert.are.equal(18, done_res.usage.output_tokens)
+    assert.are.equal(4096, done_res.usage.cached_tokens)
+    assert.are.equal(128, done_res.usage.cache_write_tokens)
+    assert.are.equal(16, done_res.usage.reasoning_tokens)
+    assert.are.equal(11563, done_res.usage.total_tokens)
+    assert.are.equal('exclusive', done_res.usage.cache_accounting)
+
+    -- Verify end-to-end propagation through Usage.add / Runtime.extract_usage_payload
+    local Usage = require('coagent.agent.usage')
+    local acc = Usage.new()
+    local payload = Runtime.extract_usage_payload(done_res)
+    Usage.add(acc, 'builder', 'gemini-helium-low', { model = 'gemini-helium-low', runtime_id = 'antigravity', billing_unit = 'google_antigravity', usage = payload }, 'builder', { runtime_id = 'antigravity', billing_unit = 'google_antigravity' })
+    assert.are.equal(128, acc.cache_write_tokens)
+    assert.are.equal(16, acc.reasoning_tokens)
+    assert.are.equal(128, acc.by_runtime.antigravity.cache_write_tokens)
+    assert.are.equal(16, acc.by_runtime.antigravity.reasoning_tokens)
+    assert.are.equal('exclusive', acc.by_runtime.antigravity.cache_accounting)
+  end)
+
+  it('E2E-F5. External headless critic_loop emitting advisory reproduction_test does not deadlock ACCEPT and reaches final_full_review', function()
+    local root = mkrepo()
+    track(root)
+    local b_calls, c_calls = 0, 0
+    Runtime.register({
+      id = 'irl_e2e_f5_builder',
+      label = 'Mock Builder F5',
+      capabilities = { streaming = true, approvals = true, readonly_enforcement = false },
+      available = function() return true, { version = '1.0' } end,
+      start = function(_, _, cbs)
+        b_calls = b_calls + 1
+        util.write_file(root .. '/app.lua', 'return { rev = ' .. b_calls .. ' }\n')
+        vim.schedule(function()
+          cbs.on_done({ status = 'completed', model = 'b-fast', text = 'Builder rev ' .. b_calls })
+        end)
+        return { id = 'irl_e2e_f5_builder', ok = true, cancel = function() end }
+      end,
+    })
+    Runtime.register({
+      id = 'irl_e2e_f5_critic',
+      label = 'Mock External Critic F5',
+      capabilities = { streaming = true, approvals = true, readonly_enforcement = true },
+      available = function() return true, { version = '1.0' } end,
+      start = function(_, _, cbs)
+        c_calls = c_calls + 1
+        local out
+        if c_calls == 1 then
+          out = vim.json.encode({
+            verdict = 'REPAIR',
+            summary = 'Found P1 bug',
+            findings = {
+              {
+                severity = 'P1',
+                category = 'data_loss',
+                path = 'app.lua',
+                description = 'Missing guard on rev 1',
+                reproduction = 'run unittest',
+                reproduction_test = { name = 'repro.py', command = 'python3 -m unittest' },
+              },
+            },
+          })
+        else
+          out = vim.json.encode({
+            verdict = 'ACCEPT',
+            summary = 'Verified fixed',
+            resolved_ids = { 'F001' },
+            findings = {},
+          })
+        end
+        vim.schedule(function()
+          cbs.on_done({ status = 'completed', model = 'c-strong', text = out })
+        end)
+        return { id = 'irl_e2e_f5_critic', ok = true, cancel = function() end }
+      end,
+    })
+    local poison = {
+      ask = function() error('POISON COPILOT CALLED') end,
+      stream = function() error('POISON COPILOT CALLED') end,
+      models = function() return {} end,
+    }
+    local ctrl, sdir = make_ctrl(root, poison, {
+      runtime = { default = 'irl_e2e_f5_builder' },
+      roles = {
+        builder_runtime = 'irl_e2e_f5_builder',
+        critic_runtime = 'irl_e2e_f5_critic',
+        final_check = 'critic_loop',
+        review_gate = { mode = 'edits_only' },
+        critic = { max_rounds = 4, independent_verification = false, final_full_review = true },
+      },
+    })
+    track(sdir)
+    local done, sum = false, nil
+    ctrl.events:on('done', function(s) sum, done = s, true end)
+    ctrl:submit('Implement app.lua safely')
+    assert.is_true(vim.wait(5000, function() return done end, 15))
+    assert.are.equal('COMPLETED', sum.state)
+    assert.are.equal('accepted', ctrl.session.review_state.status)
+    assert.are.equal('review_only', ctrl.session.review_state.verification_mode)
+    assert.is_truthy(tostring(sum.final_check):find('review accepted', 1, true))
+    assert.is_not_nil(ctrl.session.review_state.final_full_reviewed_fingerprint)
+    assert.are.equal(ctrl.session.review_state.accepted_fingerprint, ctrl.session.review_state.final_full_reviewed_fingerprint)
+    assert.are.equal(3, c_calls) -- R1 full + R2 incremental + R2 final_full_review
+    assert.are.equal(2, b_calls)
+  end)
 end)

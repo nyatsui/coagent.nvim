@@ -1992,14 +1992,7 @@ function Controller:_run_external_runtime(gen, rt_id, text, opts)
       or (res.model_fallback and 'unknown')
       or rt_task.model
       or rt_id
-    local has_u = type(res.usage) == 'table' and res.usage.unknown ~= true
-      and (tonumber(res.usage.input_tokens) or tonumber(res.usage.output_tokens) or tonumber(res.usage.total_tokens)) ~= nil
-    local u_payload = has_u and {
-      input_tokens = tonumber(res.usage.input_tokens) or 0,
-      output_tokens = tonumber(res.usage.output_tokens) or 0,
-      cached_tokens = tonumber(res.usage.cached_tokens) or 0,
-      total_tokens = tonumber(res.usage.total_tokens) or ((tonumber(res.usage.input_tokens) or 0) + (tonumber(res.usage.output_tokens) or 0)),
-    } or nil
+    local u_payload = Runtime.extract_usage_payload(res)
     self:_record_role('builder', used_model, {
       model = used_model,
       runtime_id = rt_id,

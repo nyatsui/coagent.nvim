@@ -980,9 +980,11 @@ function M._finalcheck_text(c)
     local fix = (r.lead or not r.strong_model) and (author .. ' repairs the draft itself') or (r.strong_model .. ' takes over')
     return string.format('Final check: gate. %s checks the draft of %s (1 request, about 3-8k input tokens); when it fails, %s.', r.gate_model, author, fix) .. adv
   elseif r.final_check == 'critic' then
-    local critic = FinalCheck.critic_for(r, author)
-    local own = critic == author and ' (its own model, in a fresh context without its history)' or ''
-    return string.format('Final check: critic. %s reviews the draft of %s%s (read-only, 1-5 requests of about 3-8k input tokens); the author revises once.', critic, author, own) .. adv
+    local critic_rt = Roles.runtime_for(c.config, c.session, 'critic')
+    local critic = FinalCheck.critic_for(r, author, critic_rt)
+    local rt_tag = (critic_rt and critic_rt ~= 'native') and (' (' .. critic_rt .. ')') or ''
+    local own = (critic_rt == 'native' and critic == author) and ' (its own model, in a fresh context without its history)' or ''
+    return string.format('Final check: critic. %s%s reviews the draft of %s%s (read-only, 1-5 requests of about 3-8k input tokens); the author revises once.', tostring(critic), rt_tag, author, own) .. adv
   elseif r.final_check == 'critic_loop' then
     local critic_rt = Roles.runtime_for(c.config, c.session, 'critic')
     local critic = FinalCheck.critic_loop_model_for(r, author, critic_rt)
@@ -1602,7 +1604,7 @@ function M.finalcheck(arg, opts)
     local target = name ~= 'default' and name or nil
     local ok, err = c:set_final_check(target)
     if not ok then
-      if target == 'critic' and not FinalCheck.critic_for(c:roles(), c:roles().lead_model or c:roles().builder_model) then
+      if target == 'critic' and not FinalCheck.critic_for(c:roles(), c:roles().lead_model or c:roles().builder_model, Roles.runtime_for(c.config, c.session, 'critic')) then
         c:notice('info', 'Critic has no model yet — pick a critic model (or select the current model for a fresh-context review).')
         M.select_model('critic', {
           allow_current_shortcut = true,
@@ -1666,7 +1668,7 @@ function M.finalcheck(arg, opts)
       end
       return ok
     end
-    if name == 'critic' and not FinalCheck.critic_for(c:roles(), c:roles().lead_model or c:roles().builder_model) then
+    if name == 'critic' and not FinalCheck.critic_for(c:roles(), c:roles().lead_model or c:roles().builder_model, Roles.runtime_for(c.config, c.session, 'critic')) then
       c:notice('info', 'Critic has no model yet — pick a critic model (or select the current model for a fresh-context review).')
       M.select_model('critic', {
         allow_current_shortcut = true,
