@@ -1810,7 +1810,9 @@ Research Loop) without changing normal mode behavior.
     /research loop [start|stop|status] Bounded iterative research cycles
 
   Features:
-  - 10 bundled domain-agnostic skills (`skills/research/*`, `user > repo > builtin`)
+  - 11 bundled domain-agnostic skills (`skills/research/*`, `user > repo > builtin`)
+  - Code-first research figures: research-figure-generation skill, local
+    Matplotlib code generation in the target project (docs/research-figures.md)
   - Evidence Ledger (`research.md` in existing Ledger): `RQ -> H -> EP -> EXP -> EV -> CLM`,
     verified citations (`PW-*`), negative results, local integrity audit & dedup
   - Scientific validity criteria in Critic & Supervisor (+ optional Skeptic pass)

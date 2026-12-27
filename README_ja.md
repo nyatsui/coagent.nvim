@@ -1968,7 +1968,8 @@ opts = {
 Research Mode は、科学技術研究・機械学習研究・実験的アルゴリズム開発を継続的に支援するオプトイン（既定 `research.enabled = false`）の研究プロファイルです。既存の汎用ハーネスを壊さずに **Research Profile + Evidence Ledger + 必要時のみの有界 Research Loop** のハイブリッド構成で統合しています（設計詳細は [`docs/research-mode.md`](docs/research-mode.md)）。
 
 - **通常モードへの影響ゼロ**: 無効時は同梱の研究 Skills・プロンプト・科学的レビュー基準・追加コンテキストは一切入りません。
-- **分野非依存の研究方法論 Skills（10 種同梱）**: Research Mode 有効時のみ `skills/research/*/SKILL.md` を段階的開示（`use_skill`）で利用可能になります（優先順位 `user > repo > builtin` のため、機械学習・DNN 軽量化・IMU・SLAM/VIO・センサフュージョン・3D 再構成などの分野固有 Skill は既存のユーザー/リポジトリフォルダへ独立して追加・上書き可能）。
+- **分野非依存の研究方法論 Skills（11 種同梱）**: Research Mode 有効時のみ `skills/research/*/SKILL.md` を段階的開示（`use_skill`）で利用可能になります（優先順位 `user > repo > builtin` のため、機械学習・DNN 軽量化・IMU・SLAM/VIO・センサフュージョン・3D 再構成などの分野固有 Skill は既存のユーザー/リポジトリフォルダへ独立して追加・上書き可能）。
+- **研究説明図の作成**: PaperVizAgent に着想を得た Python/Matplotlib による手法・処理フロー・モデル構造図の作成 Skill とスタイルガイドを同梱。描画コードと図は対象研究リポジトリに都度生成し、画像生成 API は不要。[使い方](docs/research-figures.md)。
 - **Research Ledger / Evidence Ledger（`research.md`）**: 既存 Project Ledger 内に `RQ -> H -> EP -> EXP-#* -> EV -> CLM` の追跡可能な記録と出典検証付き先行研究（`PW-*`）、否定的結果（`negative_result`）の保存、根拠欠如のローカル監査（`research_audit`）、既存実験との重複検出（LLM 消費ゼロ）を統合。
 - **Director 研究レンズ & 科学的レビュー**: Prompt Director に研究観点（`spec.research`）を付与し、`Critic` / `Supervisor` に科学的妥当性チェック（リーク・ベースライン公平性・統計妥当性・再現性・因果と相関・代替仮説・否定的結果・引用検証・過剰主張）を追加。必要時のみ 2 視点レビュー（Methodologist + Skeptic）も選択可能。
 - **実行粒度と有界 Research Loop**: `advisory`（軽量な相談）/ `planning` / `execution` / `iterative` を切替可能。反復実行（`/research loop start <目標>`）は最大反復回数・時間上限・トークン予算・仮説解決（supported/refuted）・連続新知見なし停止・研究課題変更の承認ゲートで制御されます。

@@ -21,3 +21,8 @@ Produce concise, reproducible technical reports or paper drafts where every quan
 ## Guardrails
 - Never invent numbers, error bars, or citations.
 - Explicitly flag any claim whose backing evidence is `unverified` or `partial`.
+- When a method or model is difficult to understand from prose or tables alone,
+  suggest a visual explanation. If requested or within the report's authorized
+  scope, use research-figure-generation if available: keep the Python source,
+  rendered figure, caption and evidence links together. Do not imply schematic
+  data are measurements or bypass execution-mode permissions.

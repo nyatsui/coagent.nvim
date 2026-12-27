@@ -172,6 +172,15 @@ function M.recommend_skills(text)
   end
   local low = text:lower()
   local rules = {
+    {
+      skill = 'research-figure-generation',
+      pats = {
+        'method diagram', 'methodology diagram', 'architecture diagram', 'model diagram', 'pipeline diagram',
+        'flowchart', 'schematic', 'papervizagent', 'paperbanana',
+        '模式図', '概念図', '構成図', '構造図', '説明図', '処理フロー', '処理の流れ', 'モデル構造',
+        '図解', '図示', '図を作成', '図を描', '図の生成', '図で可視化', '図にして',
+      },
+    },
     { skill = 'research-literature-review', pats = { 'literature', 'survey', 'prior work', 'related work', '先行研究', 'サーベイ', '文献調査' } },
     { skill = 'research-paper-reading', pats = { 'paper', 'arxiv', 'equation', 'read this paper', '論文', '数式', '精読' } },
     { skill = 'research-method-comparison', pats = { 'compare', 'comparison', 'versus', ' vs ', 'trade%-off', '手法比較', '比較' } },

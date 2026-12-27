@@ -148,6 +148,7 @@ Exposed via `skills.lua` ONLY when `research.enabled = true` (and `research.buil
 8. `research-critical-review`
 9. `research-debugging`
 10. `research-reporting`
+11. `research-figure-generation` — code-first academic diagrams; see [usage guide](research-figures.md).
 
 ### 5.4 Commands & UI (Minimal Surface)
 Single command family mirroring `/director` and `/supervise`:
@@ -169,7 +170,7 @@ Single command family mirroring `/director` and `/supervise`:
 - **Phase 0 (Done)**: Architecture survey, `Awesome-Gaussian-Skills` critical analysis, architecture comparison, and design specification (`docs/research-mode.md`).
 - **Phase 1 — Research Mode Foundation**:
   - `lua/coagent/agent/research.lua`: config resolution, mode/granularity helpers, epistemic prompt policy, Research Director lens, Scientific Review rubric.
-  - `skills/research/*/SKILL.md`: 10 domain-agnostic methodology skills integrated into `skills.lua` as opt-in `builtin` skills.
+  - `skills/research/*/SKILL.md`: 11 domain-agnostic methodology skills integrated into `skills.lua` as opt-in `builtin` skills.
   - `prompt.lua`, `prompt_director.lua`, `task_spec.lua`, `final_check.lua`, `supervisor.lua`: clean opt-in research hooks.
   - `config.lua`, `session.lua`, `controller.lua`, `init.lua`, `ui/slash.lua`, `ui/view.lua`, `plugin/coagent.lua`: `/research`, `:CoagentResearch`, winbar badge, session persistence & `/new` carry.
 - **Phase 2 — Research Ledger / Evidence Ledger**:
