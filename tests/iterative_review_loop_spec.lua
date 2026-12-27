@@ -12,6 +12,20 @@ local Runtime = require('coagent.runtime')
 local Render = require('coagent.ui.render')
 local Mock = require('coagent.backend.mock')
 local util = require('coagent.core.util')
+local sandbox_mod = require('coagent.tools.sandbox')
+
+--- Temporarily simulate a host without OS-level sandboxing so tests that specifically
+--- verify secondary defense-in-depth detectors (`readonly_violation` / `repro_tampered`)
+--- behave deterministically on CI runners where `bwrap` or `sandbox-exec` IS active.
+local function with_unsandboxed_host(fn)
+  local orig = sandbox_mod.backend
+  sandbox_mod.backend = function() return nil end
+  local ok, err = pcall(fn)
+  sandbox_mod.backend = orig
+  if not ok then
+    error(err, 0)
+  end
+end
 
 local function mkrepo(extra_files)
   local root = vim.fn.tempname() .. '-irl-repo'
@@ -555,11 +569,13 @@ describe('Independent Iterative Review Loop (critic_loop)', function()
     assert.is_true(ok_v, tostring(out_v))
     assert.are.equal(0, meta_v.exit_code)
 
-    -- (d) A command that secretly mutates a live workspace file triggers READONLY_VIOLATION!
-    local ok_mut, out_mut, meta_mut = verifier:run_verify("sh -c 'echo mutated > \"" .. root .. "/app.lua\"'", { cwd_mode = 'scratch', gen = ctrl.gen, allow_unsandboxed = true })
-    assert.is_false(ok_mut)
-    assert.is_true(meta_mut.readonly_violation)
-    assert.is_truthy(out_mut:find('READONLY_VIOLATION', 1, true))
+    -- (d) Defense-in-depth when OS sandbox is unavailable: a command that mutates a live workspace file triggers READONLY_VIOLATION!
+    with_unsandboxed_host(function()
+      local ok_mut, out_mut, meta_mut = verifier:run_verify("sh -c 'echo mutated > \"" .. root .. "/app.lua\"'", { cwd_mode = 'scratch', gen = ctrl.gen, allow_unsandboxed = true })
+      assert.is_false(ok_mut)
+      assert.is_true(meta_mut.readonly_violation)
+      assert.is_truthy(out_mut:find('READONLY_VIOLATION', 1, true))
+    end)
 
     verifier:cleanup()
     assert.is_nil(vim.uv.fs_lstat(verifier.scratch_dir))
@@ -954,10 +970,12 @@ describe('Independent Iterative Review Loop (critic_loop)', function()
     local ctrl, sdir = make_ctrl(root, make_routed_mock({}), {})
     track(sdir)
     local verifier = CriticVerifier.new(ctrl, 'chmod-check')
-    local ok_m, out_m, meta_m = verifier:run_verify("sh -c 'chmod 644 \"" .. root .. "/secret.txt\"'", { cwd_mode = 'scratch', gen = ctrl.gen, allow_unsandboxed = true })
-    assert.is_false(ok_m)
-    assert.is_true(meta_m.readonly_violation, tostring(out_m))
-    assert.is_truthy(out_m:find('READONLY_VIOLATION', 1, true))
+    with_unsandboxed_host(function()
+      local ok_m, out_m, meta_m = verifier:run_verify("sh -c 'chmod 644 \"" .. root .. "/secret.txt\"'", { cwd_mode = 'scratch', gen = ctrl.gen, allow_unsandboxed = true })
+      assert.is_false(ok_m)
+      assert.is_true(meta_m.readonly_violation, tostring(out_m))
+      assert.is_truthy(out_m:find('READONLY_VIOLATION', 1, true))
+    end)
     verifier:cleanup()
 
     -- Partial diff omitted + no tool inspection -> deterministic STOP (fail-closed, never ACCEPT!)
@@ -1044,8 +1062,10 @@ describe('Independent Iterative Review Loop (critic_loop)', function()
     track(sdir)
     local done, sum = false, nil
     ctrl.events:on('done', function(s) sum, done = s, true end)
-    ctrl:submit('Task where critic violates readonly')
-    assert.is_true(vim.wait(5000, function() return done end, 15))
+    with_unsandboxed_host(function()
+      ctrl:submit('Task where critic violates readonly')
+      assert.is_true(vim.wait(5000, function() return done end, 15))
+    end)
     assert.are.equal('FAILED', sum.state)
     assert.are.equal('critic_readonly_violation', sum.reason)
     assert.are.equal(1, builder_calls)
@@ -2543,8 +2563,10 @@ describe('Independent Iterative Review Loop (critic_loop)', function()
     track(sdir)
     local done, sum = false, nil
     ctrl.events:on('done', function(s) sum, done = s, true end)
-    ctrl:submit('Must hard-stop when script tampered after passing')
-    assert.is_true(vim.wait(6000, function() return done end, 15))
+    with_unsandboxed_host(function()
+      ctrl:submit('Must hard-stop when script tampered after passing')
+      assert.is_true(vim.wait(6000, function() return done end, 15))
+    end)
     assert.are.equal('FAILED', sum.state)
     assert.are.equal('critic_repro_tampered', sum.reason)
     assert.is_true(ctrl.session.review_state.repro_tampered)
@@ -2797,8 +2819,10 @@ describe('Independent Iterative Review Loop (critic_loop)', function()
     track(sdir)
     local done, sum = false, nil
     ctrl.events:on('done', function(s) sum, done = s, true end)
-    ctrl:submit('Must immediately halt on auto-rerun repro tampering')
-    assert.is_true(vim.wait(6000, function() return done end, 15))
+    with_unsandboxed_host(function()
+      ctrl:submit('Must immediately halt on auto-rerun repro tampering')
+      assert.is_true(vim.wait(6000, function() return done end, 15))
+    end)
     assert.are.equal('FAILED', sum.state)
     assert.are.equal('critic_repro_tampered', sum.reason)
     assert.is_true(ctrl.session.review_state.repro_tampered)
