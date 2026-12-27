@@ -675,4 +675,221 @@ describe('Runtime Watchdog & Idle Timeout', function()
     assert.are.equal(120000, seen_req.timeout_ms) -- Native Copilot default 120s preserved!
     pcall(function() ctrl:dispose() end)
   end)
+
+  it('11. Review regressions: global timeout inheritance, stale idle callback race, sequential graph timeouts, native one-shot critic 120s, monthly usage breakdown, and evidence-backed verification_mode', function()
+    -- R1: Global runtime defaults (default_timeout_ms=1200000, idle_timeout_ms=0) apply to BOTH codex & antigravity
+    local g_cfg = vim.tbl_deep_extend('force', config.defaults(), {
+      runtime = {
+        default_timeout_ms = 1200000,
+        idle_timeout_ms = 0,
+      },
+    })
+    for _, rt_id in ipairs({ 'codex', 'antigravity' }) do
+      local to = Runtime.resolve_timeouts(rt_id, g_cfg, {})
+      assert.are.equal(1200000, to.hard_timeout_ms, rt_id .. ' must inherit global default_timeout_ms')
+      assert.are.equal(0, to.idle_timeout_ms, rt_id .. ' must inherit global idle_timeout_ms = 0')
+    end
+
+    -- R2: Stale idle timer callback captured BEFORE a fresh touch (1ms ago) MUST NOT fire idle_timeout!
+    local now_ms = 0
+    local captured_cb = nil
+    local fired = {}
+    local stale_timer_factory = function()
+      return {
+        start = function(_, delay_ms, cb)
+          if delay_ms == 1000 then
+            captured_cb = cb
+          end
+        end,
+        stop = function(_) end,
+        close = function(_) end,
+      }
+    end
+    local wd = Watchdog.new({
+      runtime_id = 'antigravity',
+      runtime_label = 'Antigravity',
+      hard_timeout_ms = 10000,
+      idle_timeout_ms = 1000,
+      clock = function() return now_ms end,
+      timer_factory = stale_timer_factory,
+      on_timeout = function(info) table.insert(fired, info) end,
+    })
+    local old_cb = captured_cb
+    assert.is_function(old_cb)
+    now_ms = 999
+    wd:touch('text_delta') -- fresh progress arrives 1ms before old timer expires!
+    now_ms = 1000
+    old_cb() -- stale callback executes 1ms after touch -> MUST be discarded!
+    assert.are.equal(0, #fired)
+    wd:stop()
+
+    -- R3: Sequential Task Graph node propagates node-level timeout_ms & idle_timeout_ms into rt.start
+    local root = mkrepo()
+    local sbase = vim.fn.tempname() .. '-wd-r3'
+    track(sbase)
+    vim.fn.mkdir(sbase .. '/sessions', 'p')
+    vim.fn.mkdir(sbase .. '/usage', 'p')
+    vim.fn.mkdir(sbase .. '/ledger', 'p')
+    local seen_seq_to = nil
+    Runtime.register({
+      id = 'wd_mock_seq_rt',
+      label = 'WD Mock Seq RT',
+      capabilities = { streaming = true, approvals = true, readonly_enforcement = false },
+      available = function() return true, { version = '1.0' } end,
+      start = function(task, _, cbs)
+        seen_seq_to = { hard = task.timeout_ms, idle = task.idle_timeout_ms }
+        vim.schedule(function()
+          cbs.on_done({ status = 'completed', model = 's', text = 'Sequential done' })
+        end)
+        return { id = 'wd_mock_seq_rt', ok = true, cancel = function() end }
+      end,
+    })
+    local poison = {
+      ask = function() error('COPILOT MUST NOT BE CALLED') end,
+      stream = function() error('COPILOT MUST NOT BE CALLED') end,
+      models = function() return {} end,
+    }
+    local scfg = vim.tbl_deep_extend('force', config.defaults(), {
+      data_dir = sbase .. '/sessions',
+      usage = { dir = sbase .. '/usage' },
+      ledger = { enabled = false, dir = sbase .. '/ledger' },
+      mode = 'auto',
+      auto = { workspaces = { root } },
+      prompt_director = { enabled = false },
+      supervisor = { enabled = false },
+      runtime = { default = 'wd_mock_seq_rt', default_timeout_ms = 900000, idle_timeout_ms = 300000 },
+      roles = { final_check = 'off' },
+    })
+    local sctrl = Agent.build({ config = scfg, backend = poison, root = root })
+    local ok_s, serr = sctrl.graph_engine:start({
+      id = 'g-seq-to',
+      objective = 'test sequential graph timeout propagation',
+      nodes = {
+        {
+          id = 'n_seq',
+          type = 'agent',
+          title = 'Seq Node',
+          task = 'Run sequential step',
+          runtime = 'wd_mock_seq_rt',
+          timeout_ms = 720000,
+          idle_timeout_ms = 210000,
+        },
+      },
+      edges = {},
+    })
+    assert.is_true(ok_s, tostring(serr))
+    assert.is_true(vim.wait(5000, function()
+      local r = sctrl.graph_engine:run()
+      return r and (r.state == 'completed' or r.state == 'failed' or r.state == 'cancelled')
+    end, 15))
+    assert.are.equal('completed', sctrl.graph_engine:run().state)
+    assert.is_table(seen_seq_to)
+    assert.are.equal(720000, seen_seq_to.hard)
+    assert.are.equal(210000, seen_seq_to.idle)
+    pcall(function() sctrl:dispose() end)
+
+    -- R4: Native one-shot `critic` preserves legacy 120s timeout_ms
+    local seen_oneshot_to = nil
+    local nat_backend = {
+      models = function() return { { id = 'builder-m' }, { id = 'critic-m' } } end,
+      ask = function(_, req)
+        if req.role == 'critic' then
+          seen_oneshot_to = req.timeout_ms
+          return { content = 'LGTM', model = 'critic-m', usage = { total_tokens = 50 } }
+        end
+        return { content = 'Done', model = 'builder-m', usage = { total_tokens = 50 } }
+      end,
+      stream = function() return { content = 'Done', model = 'builder-m', usage = { total_tokens = 50 } } end,
+    }
+    local ncfg = vim.tbl_deep_extend('force', config.defaults(), {
+      model = 'builder-m',
+      data_dir = sbase .. '/sessions',
+      usage = { dir = sbase .. '/usage' },
+      ledger = { enabled = false, dir = sbase .. '/ledger' },
+      mode = 'auto',
+      auto = { workspaces = { root } },
+      prompt_director = { enabled = false },
+      supervisor = { enabled = false },
+      runtime = { default = 'native' },
+      roles = {
+        critic_model = 'critic-m',
+        final_check = 'critic',
+        review_gate = { mode = 'always' },
+      },
+    })
+    local nctrl = Agent.build({ config = ncfg, backend = nat_backend, root = root })
+    local ndone = false
+    nctrl.events:on('done', function() ndone = true end)
+    nctrl:submit('One-shot native critic timeout check')
+    assert.is_true(vim.wait(5000, function() return ndone end, 15))
+    assert.are.equal(120000, seen_oneshot_to)
+    pcall(function() nctrl:dispose() end)
+
+    -- R5: Monthly persistence preserves cache_write_tokens, reasoning_tokens, cached_tokens, cache_accounting
+    local Monthly = require('coagent.agent.monthly')
+    local mdir = vim.fn.tempname() .. '-wd-monthly'
+    track(mdir)
+    vim.fn.mkdir(mdir, 'p')
+    local period = Monthly.period(1, os.time())
+    local entry = Monthly.entry('builder', 'gemini-helium-low', {
+      model = 'gemini-helium-low',
+      runtime_id = 'antigravity',
+      billing_unit = 'google_antigravity',
+      usage = {
+        input_tokens = 11545,
+        output_tokens = 18,
+        cached_tokens = 4096,
+        cache_write_tokens = 128,
+        reasoning_tokens = 16,
+        total_tokens = 15659,
+        cache_accounting = 'exclusive',
+      },
+    }, nil, 'antigravity')
+    assert.is_true(Monthly.add(mdir, period, entry, root))
+    local loaded = Monthly.read(mdir, period)
+    assert.are.equal(128, loaded.cache_write_tokens)
+    assert.are.equal(16, loaded.reasoning_tokens)
+    assert.are.equal(4096, loaded.cached_tokens)
+    assert.are.equal(128, loaded.by_runtime.antigravity.cache_write_tokens)
+    assert.are.equal(16, loaded.by_runtime.antigravity.reasoning_tokens)
+    assert.are.equal('exclusive', loaded.by_runtime.antigravity.cache_accounting)
+
+    -- R6: Native critic_loop with independent_verification=true that runs 0 tests MUST be `review_only`
+    local vbackend = {
+      models = function() return { { id = 'builder-m' }, { id = 'critic-m' } } end,
+      ask = function(_, req)
+        if req.role == 'critic' then
+          return { content = '{"verdict":"ACCEPT","summary":"Static review only","findings":[]}', model = 'critic-m', usage = { total_tokens = 80 } }
+        end
+        return { content = 'Done', model = 'builder-m', usage = { total_tokens = 80 } }
+      end,
+      stream = function() return { content = 'Done', model = 'builder-m', usage = { total_tokens = 80 } } end,
+    }
+    local vcfg = vim.tbl_deep_extend('force', config.defaults(), {
+      model = 'builder-m',
+      data_dir = sbase .. '/sessions',
+      usage = { dir = sbase .. '/usage' },
+      ledger = { enabled = false, dir = sbase .. '/ledger' },
+      mode = 'auto',
+      auto = { workspaces = { root } },
+      prompt_director = { enabled = false },
+      supervisor = { enabled = false },
+      runtime = { default = 'native' },
+      roles = {
+        critic_model = 'critic-m',
+        final_check = 'critic_loop',
+        review_gate = { mode = 'always' },
+        critic = { independent_verification = true },
+      },
+    })
+    local vctrl = Agent.build({ config = vcfg, backend = vbackend, root = root })
+    local vdone, vsum = false, nil
+    vctrl.events:on('done', function(s) vsum, vdone = s, true end)
+    vctrl:submit('Static review accept without running verifier tools')
+    assert.is_true(vim.wait(5000, function() return vdone end, 15))
+    assert.are.equal('COMPLETED', vsum.state)
+    assert.are.equal('review_only', vctrl.session.review_state.verification_mode)
+    assert.is_truthy(tostring(vsum.final_check):find('review accepted', 1, true))
+    pcall(function() vctrl:dispose() end)
+  end)
 end)

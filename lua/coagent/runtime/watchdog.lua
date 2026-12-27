@@ -55,30 +55,37 @@ function M.format_timeout_report(opts)
 end
 
 --- Default timer backed by `vim.uv.new_timer()`.
+--- Captures a per-start generation (`run_seq`) so an already-queued `vim.schedule`
+--- callback from an older start/stop cycle is always discarded safely.
 local function default_timer_factory()
   local uv = vim.uv or vim.loop
   local t = uv.new_timer()
   local closed = false
+  local run_seq = 0
   return {
     start = function(_, delay_ms, cb)
       if closed or not t or t:is_closing() then return end
+      run_seq = run_seq + 1
+      local seq = run_seq
       local ms = math.max(1, math.floor(tonumber(delay_ms) or 1))
       t:stop()
       t:start(ms, 0, function()
         vim.schedule(function()
-          if not closed then
+          if not closed and seq == run_seq then
             cb()
           end
         end)
       end)
     end,
     stop = function(_)
+      run_seq = run_seq + 1
       if not closed and t and not t:is_closing() then
         pcall(t.stop, t)
       end
     end,
     close = function(_)
       if closed then return end
+      run_seq = run_seq + 1
       closed = true
       if t and not t:is_closing() then
         pcall(t.stop, t)
@@ -137,6 +144,7 @@ function M.new(opts)
   local fired = false
   local hard_timer = nil
   local idle_timer = nil
+  local idle_gen = 0
 
   local self = {}
 
@@ -167,6 +175,7 @@ function M.new(opts)
   end
 
   local function stop_all_timers()
+    idle_gen = idle_gen + 1
     close_timer(hard_timer)
     hard_timer = nil
     close_timer(idle_timer)
@@ -215,6 +224,8 @@ function M.new(opts)
     if closed or fired then
       return
     end
+    idle_gen = idle_gen + 1
+    local my_gen = idle_gen
     local delay = effective_idle_ms()
     if delay <= 0 then
       if idle_timer then
@@ -226,6 +237,20 @@ function M.new(opts)
       idle_timer = make_timer()
     end
     idle_timer:start(delay, function()
+      -- Discard stale timer callbacks invalidated by newer progress, tool/approval
+      -- pause, or stop/cancel; also guard against queued callbacks firing early.
+      if closed or fired or my_gen ~= idle_gen then
+        return
+      end
+      local cur_delay = effective_idle_ms()
+      if cur_delay <= 0 then
+        return
+      end
+      local elapsed_idle = clock() - last_activity_at
+      if elapsed_idle < cur_delay then
+        reschedule_idle()
+        return
+      end
       fire_timeout('idle_timeout')
     end)
   end

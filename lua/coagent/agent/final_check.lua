@@ -643,7 +643,7 @@ local function critic(ctrl, gen, answer, roles)
   })
   local rev_opts = {
     runtime_id = critic_rt,
-    timeout_ms = (critic_rt == 'native') and (tonumber(opts.timeout_ms) or nil) or tonumber(opts.timeout_ms),
+    timeout_ms = (critic_rt == 'native') and (tonumber(opts.timeout_ms) or 120000) or tonumber(opts.timeout_ms),
     idle_timeout_ms = (opts.idle_timeout_ms ~= nil) and tonumber(opts.idle_timeout_ms) or nil,
   }
   local text, _, critic_err = reviewer:review(gen, 'CRITIC', btext, rev_opts)
@@ -1326,6 +1326,9 @@ function M.run_critic_loop(ctrl, gen, answer, roles)
         })
         return nil, true
       end
+      if type(rres) == 'table' and #rres > 0 then
+        state.independent_verify_runs = (tonumber(state.independent_verify_runs) or 0) + #rres
+      end
       if violation then
         state.readonly_violated = true
         state.phase = ReviewLedger.PHASES.FAILED
@@ -1504,6 +1507,7 @@ function M.run_critic_loop(ctrl, gen, answer, roles)
       -- Bind any `critic_run_verify` runs executed during THIS round to matching findings' `verification`,
       -- recording the exact `script_sha` that was on disk AT THE MOMENT the command ran!
       if verifier and #(verifier.verified_runs or {}) > runs_before then
+        state.independent_verify_runs = (tonumber(state.independent_verify_runs) or 0) + (#(verifier.verified_runs or {}) - runs_before)
         for _, f in ipairs(state.findings or {}) do
           local rt = type(f.reproduction_test) == 'table' and f.reproduction_test or nil
           if rt and type(rt.command) == 'string' and rt.command ~= '' then
@@ -1657,7 +1661,17 @@ function M.run_critic_loop(ctrl, gen, answer, roles)
     end
 
     if dec.action == 'ACCEPT' then
-      local indep_verified = critic_has_verify_tools and state.independent_verification == true
+      local has_passing_finding_verif = false
+      for _, f in ipairs(state.findings or {}) do
+        if type(f.verification) == 'table' and f.verification.status == 'passed' then
+          has_passing_finding_verif = true
+          break
+        end
+      end
+      local ran_indep_verify = (tonumber(state.independent_verify_runs) or 0) > 0
+        or (verifier ~= nil and #(verifier.verified_runs or {}) > 0)
+        or has_passing_finding_verif
+      local indep_verified = state.independent_verification == true and ran_indep_verify
       state.verification_mode = indep_verified and 'independently_verified' or 'review_only'
       if indep_verified then
         state.activity = 'Independently verified & accepted: all blocking findings verified & resolved'

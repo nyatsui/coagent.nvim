@@ -1450,6 +1450,13 @@ function GraphEngine:_step_next()
   inst.model = resolved.model
   inst.role = resolved.role_hint
   local prompt = self:_build_node_prompt(run, node, attempt)
+  local seq_to = (node_rt and node_rt ~= 'native') and require('coagent.runtime').resolve_timeouts(node_rt, ctrl.config, {
+    timeout_ms = node.timeout_ms,
+    idle_timeout_ms = node.idle_timeout_ms,
+    tool_idle_timeout_ms = node.tool_idle_timeout_ms,
+    approval_timeout_ms = node.approval_timeout_ms,
+    role = 'builder',
+  }) or nil
   local ok, err = ctrl:submit(prompt, {
     input = string.format('[graph:%s] %s', node.id, tostring(node.title or node.id)),
     skip_plan = true,
@@ -1462,6 +1469,10 @@ function GraphEngine:_step_next()
     readonly = eff_ro,
     model = resolved.model,
     effort = resolved.effort,
+    timeout_ms = seq_to and seq_to.hard_timeout_ms or node.timeout_ms,
+    idle_timeout_ms = seq_to and seq_to.idle_timeout_ms or node.idle_timeout_ms,
+    tool_idle_timeout_ms = seq_to and seq_to.tool_idle_timeout_ms or node.tool_idle_timeout_ms,
+    approval_timeout_ms = seq_to and seq_to.approval_timeout_ms or node.approval_timeout_ms,
     execution_profile = resolved.profile,
     node_budget = node.budget,
     require_verification = #(node.verification or {}) > 0,

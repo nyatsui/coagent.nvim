@@ -261,11 +261,18 @@ function M.entry(role, model, res, rates, runtime_id)
     local bu = (type(res) == 'table' and res.billing_unit)
       or (ok_rt and Runtime.BILLING_UNITS and Runtime.BILLING_UNITS[rt_id])
       or 'unknown'
+    local br = acc.by_runtime and acc.by_runtime[rt_id] or nil
     return {
       model = tostring((type(res) == 'table' and res.model) or model or rt_id),
       credits = nil,
       tokens = Usage.budget_tokens(acc, 'billed_equivalent'),
       total_tokens = acc.tokens,
+      input_tokens = tonumber(acc.input_tokens),
+      output_tokens = tonumber(acc.output_tokens),
+      cached_tokens = tonumber(acc.cached_tokens),
+      cache_write_tokens = tonumber(acc.cache_write_tokens),
+      reasoning_tokens = tonumber(acc.reasoning_tokens),
+      cache_accounting = br and br.cache_accounting or nil,
       cost_status = 'external_runtime',
       pricing_source = 'external:' .. tostring(rt_id),
       missing_usage = ((acc.missing_usage_requests or 0) > 0) or nil,
@@ -282,6 +289,12 @@ function M.entry(role, model, res, rates, runtime_id)
     credits = credits,
     tokens = Usage.budget_tokens(acc, 'billed_equivalent'),
     total_tokens = acc.tokens,
+    input_tokens = tonumber(acc.input_tokens),
+    output_tokens = tonumber(acc.output_tokens),
+    cached_tokens = tonumber(acc.cached_tokens),
+    cache_write_tokens = tonumber(acc.cache_write_tokens),
+    reasoning_tokens = tonumber(acc.reasoning_tokens),
+    cache_accounting = 'inclusive',
     cost_status = st,
     pricing_source = detail and detail.pricing_source or nil,
     partial = (credits ~= nil and st ~= 'monetary_estimated') or nil,
@@ -302,6 +315,11 @@ function M.add(dir, period, e, project)
     d.requests = d.requests + 1
     d.tokens = d.tokens + e.tokens
     d.total_tokens = d.total_tokens + e.total_tokens
+    for _, f in ipairs({ 'input_tokens', 'output_tokens', 'cached_tokens', 'cache_write_tokens', 'reasoning_tokens' }) do
+      if tonumber(e[f]) then
+        d[f] = (tonumber(d[f]) or 0) + tonumber(e[f])
+      end
+    end
     if e.missing_usage then
       d.missing_usage_requests = (d.missing_usage_requests or 0) + 1
     end
@@ -311,14 +329,23 @@ function M.add(dir, period, e, project)
       local r = d.by_runtime[rt_id] or {
         runtime = rt_id,
         billing_unit = e.billing_unit or 'unknown',
+        cache_accounting = e.cache_accounting,
         requests = 0,
         tokens = 0,
         total_tokens = 0,
       }
       d.by_runtime[rt_id] = r
+      if e.cache_accounting and not r.cache_accounting then
+        r.cache_accounting = e.cache_accounting
+      end
       r.requests = r.requests + 1
       r.tokens = r.tokens + (e.tokens or 0)
       r.total_tokens = r.total_tokens + (e.total_tokens or 0)
+      for _, f in ipairs({ 'input_tokens', 'output_tokens', 'cached_tokens', 'cache_write_tokens', 'reasoning_tokens' }) do
+        if tonumber(e[f]) then
+          r[f] = (tonumber(r[f]) or 0) + tonumber(e[f])
+        end
+      end
       if e.missing_usage then
         r.missing_usage_requests = (r.missing_usage_requests or 0) + 1
       end

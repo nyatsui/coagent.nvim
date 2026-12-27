@@ -1219,8 +1219,8 @@ local defaults = {
       sandbox = 'workspace-write', -- 'read-only' | 'workspace-write'
       approval_policy = 'on-request', -- NEVER auto-approve by default
       model = nil,
-      timeout_ms = 900000, -- 15 min hard timeout
-      idle_timeout_ms = 300000, -- 5 min idle timeout (0 = disable)
+      timeout_ms = nil, -- nil = inherit runtime.default_timeout_ms (900000 ms / 15 min)
+      idle_timeout_ms = nil, -- nil = inherit runtime.idle_timeout_ms (300000 ms / 5 min; 0 = disable)
       tool_idle_timeout_ms = nil, -- nil = inherit runtime.tool_idle_timeout_ms
     },
     antigravity = {
@@ -1230,8 +1230,8 @@ local defaults = {
       sandbox = true, -- official --sandbox flag
       model = nil,
       effort = nil,
-      timeout_ms = 900000, -- 15 min hard timeout
-      idle_timeout_ms = 300000, -- 5 min idle timeout (0 = disable)
+      timeout_ms = nil, -- nil = inherit runtime.default_timeout_ms (900000 ms / 15 min)
+      idle_timeout_ms = nil, -- nil = inherit runtime.idle_timeout_ms (300000 ms / 5 min; 0 = disable)
       tool_idle_timeout_ms = nil, -- nil = inherit runtime.tool_idle_timeout_ms
     },
     claude_code = {
