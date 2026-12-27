@@ -303,6 +303,8 @@ function GraphEngine:start(graph, opts)
       or (ctrl.config and ctrl.config.graph and ctrl.config.graph.require_supervisor == true)
       or (ctrl:roles().supervisor_opts and ctrl:roles().supervisor_opts.required == true)
       or false,
+    baseline_snapshot = require('coagent.agent.review_ledger').capture_baseline(ctrl),
+    post_integration_reviewed = false,
     research_initial_rq_sig = self:_rq_signature(),
   }
 
@@ -367,7 +369,7 @@ end
 function GraphEngine:_check_graph_budgets(run, opts)
   opts = opts or {}
   local ctrl = self.ctrl
-  local u = self:cumulative_usage(nil)
+  local u = self:cumulative_usage(opts.active_task or (ctrl and ctrl.task))
   local rates = ctrl.config and ctrl.config.usage and ctrl.config.usage.rates
   local btok = Usage.budget_tokens(u)
   local est_cr = Usage.estimate(u, rates)
@@ -3041,6 +3043,117 @@ function GraphEngine:_maybe_finish_graph()
     end
   end
 
+  -- Post-integration Independent Iterative Review Loop (`roles.final_check = 'critic_loop'`):
+  -- Runs ONCE on the integrated workspace changes AFTER all graph nodes have succeeded,
+  -- starting directly with Critic (0 extra Builder calls when clean), strictly enforcing
+  -- the cumulative Graph budget, and re-running affected node verifications after any repair!
+  local FinalCheck = require('coagent.agent.final_check')
+  if not run.post_integration_reviewed and not run.user_stopped and FinalCheck.current(ctrl) == 'critic_loop' then
+    local any_succeeded = false
+    for _, n in ipairs(run.graph.nodes or {}) do
+      if run.node_states[n.id] == 'succeeded' then
+        any_succeeded = true
+        break
+      end
+    end
+    if any_succeeded then
+      -- Enforce cumulative Graph budget BEFORE starting post-integration review!
+      local pre_gberr = self:_check_graph_budgets(run, { ignore_step_limit = true })
+      if pre_gberr then
+        return self:_finish_graph('failed', 'post-integration review blocked by graph budget: ' .. tostring(pre_gberr))
+      end
+      local ReviewLedger = require('coagent.agent.review_ledger')
+      local Roles = require('coagent.agent.roles')
+      local roles_now = ctrl:roles()
+      local critic_rt = Roles.runtime_for(ctrl.config, ctrl.session, 'critic')
+      local builder_rt = Roles.runtime_for(ctrl.config, ctrl.session, roles_now.lead and 'lead' or 'builder')
+      local cur_fp = ReviewLedger.compute_changes(ctrl, run.baseline_snapshot)
+      local state = ReviewLedger.new({
+        task_id = 'graph-' .. tostring(run.graph.graph_id) .. '-r' .. tostring(run.graph.revision or 1),
+        workspace_root = ctrl.ws and ctrl.ws.root or nil,
+        request = tostring(run.original_request or ''),
+        max_rounds = roles_now.critic_opts and roles_now.critic_opts.max_rounds,
+        max_no_progress = roles_now.critic_opts and roles_now.critic_opts.max_no_progress,
+        max_same_failure = roles_now.critic_opts and roles_now.critic_opts.max_same_failure,
+        independent_verification = roles_now.critic_opts and roles_now.critic_opts.independent_verification,
+        final_full_review = roles_now.critic_opts and roles_now.critic_opts.final_full_review,
+        blocking_severities = roles_now.critic_opts and roles_now.critic_opts.blocking_severities,
+        builder_runtime = builder_rt,
+        builder_model = ctrl:active_model(),
+        critic_runtime = critic_rt,
+        critic_model = FinalCheck.critic_loop_model_for(roles_now, ctrl:active_model(), critic_rt),
+        baseline_fingerprint = (run.baseline_snapshot and run.baseline_snapshot.fingerprint) or cur_fp,
+        baseline_snapshot = run.baseline_snapshot,
+      })
+      local integrated_summary = vim.json.encode(run.completed_summaries or {})
+      local integrated_prompt = table.concat({
+        'Post-integration Independent Iterative Review for Task Graph `' .. tostring(run.graph.graph_id) .. '`.',
+        'Original User Request: ' .. tostring(run.original_request or ''),
+        'Completed Node Summaries:\n' .. integrated_summary,
+        'Repair any blocking Critic findings minimally and re-verify.',
+      }, '\n\n')
+      local graph_budget_checker = function(chk_opts)
+        return self:_check_graph_budgets(run, vim.tbl_extend('force', { ignore_step_limit = true, active_task = ctrl.task }, chk_opts or {}))
+      end
+      local graph_verify_fn = function(gen)
+        for _, n in ipairs(run.graph.nodes or {}) do
+          if run.node_states[n.id] == 'succeeded' and type(n.verification) == 'table' and #n.verification > 0 then
+            local node_ro = (n.readonly == true) or (n.type == 'analyze') or (n.type == 'review') or (n.type == 'plan')
+            local _, all_ok = self:_run_verification_specs(n.verification, gen, { readonly = node_ro })
+            if not all_ok then
+              return false, string.format('node `%s` deterministic verification failed after post-integration repair', tostring(n.id))
+            end
+          end
+        end
+        return true, nil
+      end
+      local ok_sub, serr = ctrl:submit(integrated_prompt, {
+        task_id = state.task_id,
+        final_check = 'critic_loop',
+        review_state = state,
+        baseline_snapshot = run.baseline_snapshot,
+        force_critic_loop = true,
+        start_with_critic = true,
+        initial_answer = integrated_summary,
+        graph_budget_checker = graph_budget_checker,
+        graph_verify_fn = graph_verify_fn,
+        skip_graph = true,
+        skip_director = true,
+        skip_plan = true,
+        suppress_supervisor = true,
+        generated = true,
+        on_done = function(sum)
+          if run.user_stopped or run.state ~= 'running' then
+            return
+          end
+          if ctrl.task and ctrl.task.usage and not ctrl.task._graph_usage_merged then
+            ctrl.task._graph_usage_merged = true
+            Usage.merge(run.usage, ctrl.task.usage)
+          end
+          local rstate = ctrl.session.review_state
+          run.review_state = ReviewLedger.serialize(rstate)
+          local accepted = (sum and sum.state == 'COMPLETED') and (type(rstate) == 'table' and rstate.status == 'accepted')
+          if accepted then
+            run.post_integration_reviewed = true
+            vim.schedule(function()
+              self:_maybe_finish_graph()
+            end)
+          else
+            run.post_integration_reviewed = false
+            local why = tostring((sum and sum.message) or (sum and sum.reason) or 'post-integration review loop did not accept')
+            vim.schedule(function()
+              self:_finish_graph('failed', why)
+            end)
+          end
+        end,
+      })
+      if ok_sub then
+        return
+      end
+      return self:_finish_graph('failed', 'post-integration review loop failed to start: ' .. tostring(serr))
+    end
+  end
+
   -- Graph-level Supervisor final verification (runs AT MOST ONCE per completion pass,
   -- never competing with node-level execution!).
   -- Explicitly distinguishes: `disabled`, `ok`, `parse_error`, `timeout`, `runtime_error`.
@@ -3077,7 +3190,9 @@ function GraphEngine:_maybe_finish_graph()
             'Completed Node Results:\n' .. vim.json.encode(run.completed_summaries),
             'Return ONLY a JSON object: {"verdict": "DONE" | "NEED_USER" | "CONTINUE", "reason": "<concise rationale or missing work>"}',
           }, '\n\n')
-          local obackend = (ctrl.orchestration_backend and ctrl:orchestration_backend()) or ctrl.backend
+          local Roles = require('coagent.agent.roles')
+          local sup_rt = Roles.runtime_for(ctrl.config, ctrl.session, 'supervisor')
+          local obackend = (ctrl.orchestration_backend and ctrl:orchestration_backend(sup_rt)) or ctrl.backend
           local resp, err = obackend:ask({
             model = model,
             headless = true,
@@ -3496,6 +3611,7 @@ function GraphEngine:replan(note)
     return false, string.format('reached max_replans (%d)', run.max_replans or 0)
   end
   run.user_stopped = false
+  run.post_integration_reviewed = false
   self:_trigger_replan(run, {
     reason = note and vim.trim(note) ~= '' and vim.trim(note) or 'user requested replan',
     user_note = note,
@@ -3521,6 +3637,7 @@ function GraphEngine:apply_edited_graph(raw_json)
   end
   g.revision = (tonumber(run.graph.revision) or 1) + 1
   run.graph = g
+  run.post_integration_reviewed = false
   for _, n in ipairs(g.nodes) do
     if not run.node_states[n.id] then
       run.node_states[n.id] = 'pending'

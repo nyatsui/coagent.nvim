@@ -128,9 +128,11 @@ describe('.coagent/ stays out of the project', function()
     r = call(ctx, 'git_diff', {})
     assert.is_truthy(r.output:find('needle = 2', 1, true), r.output)
     assert.is_nil(r.output:find('.coagent', 1, true), r.output)
-    -- an explicit path still works
+    -- Protected/internal paths (.coagent/) are refused even when named explicitly (applies to Builder & Critic)
     r = call(ctx, 'git_diff', { path = '.coagent' })
-    assert.is_truthy(r.output:find('changed', 1, true), r.output)
+    assert.is_truthy((r.prepare_error or ''):find('DENIED', 1, true), vim.inspect(r))
+    r = call(ctx, 'git_diff', { path = '.coagent/delegate/1/bundle.md' })
+    assert.is_truthy((r.prepare_error or ''):find('DENIED', 1, true), vim.inspect(r))
 
     local log = Exp.new(h.config(root).experiments, ctx.ws)
     local info = log:_git_info()

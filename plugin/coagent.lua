@@ -67,9 +67,9 @@ cmd('CoagentFinalCheck', function(a)
 end, {
   nargs = '*',
   range = true,
-  desc = 'How a result is checked before a task finishes: off | gate | critic | default, optionally with a task for one run',
+  desc = 'How a result is checked before a task finishes: off | gate | critic | critic_loop | status | resume | default, optionally with a task for one run',
   complete = function()
-    return { 'off', 'gate', 'critic', 'default' }
+    return { 'off', 'gate', 'critic', 'critic_loop', 'status', 'resume', 'default' }
   end,
 })
 cmd('CoagentSupervise', function(a)

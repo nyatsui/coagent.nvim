@@ -197,12 +197,17 @@ M.read_file = {
       note = note .. '\n[note: this file has unsaved changes in the editor; the content above is the version on disk]'
     end
     if total == 0 then
-      return { ok = true, output = '(empty file)', summary = '0 lines' }
+      return { ok = true, output = '(empty file)', summary = '0 lines', meta = { path = info.rel, start_line = 1, end_line = 0, total_lines = 0 } }
     end
     if ctx.seen and disk and e >= s then
       ctx.seen:mark_read(info.real, disk, s, e)
     end
-    return { ok = true, output = table.concat(out, '\n') .. note .. (encoding_note or ''), summary = string.format('%d lines', e - s + 1) }
+    return {
+      ok = true,
+      output = table.concat(out, '\n') .. note .. (encoding_note or ''),
+      summary = string.format('%d lines', e - s + 1),
+      meta = { path = info.rel, start_line = s, end_line = e, total_lines = total },
+    }
   end,
 }
 

@@ -224,6 +224,9 @@ function Session:repair(note)
     if item.type == 'graph' and item.status == 'running' then
       item.status = 'paused'
     end
+    if item.type == 'review_loop' and item.status == 'running' then
+      item.status = 'paused'
+    end
   end
   return repaired
 end
@@ -315,6 +318,7 @@ function Session:serialize(opts)
     }) or nil,
     graph_cfg = self.graph_cfg and next(self.graph_cfg) and vim.deepcopy(self.graph_cfg) or nil,
     graph_state = self.graph_state and vim.deepcopy(self.graph_state) or nil,
+    review_state = self.review_state and require('coagent.agent.review_ledger').serialize(self.review_state) or nil,
     waiting = self.waiting and vim.tbl_extend('force', self.waiting, {
       results = vim.tbl_map(function(r)
         return { call_id = r.call_id, content = clean(r.content, 32 * 1024) }
@@ -379,6 +383,7 @@ function M.deserialize(data)
   s.director_pending = data.director_pending
   s.graph_cfg = type(data.graph_cfg) == 'table' and data.graph_cfg or nil
   s.graph_state = type(data.graph_state) == 'table' and data.graph_state or nil
+  s.review_state = type(data.review_state) == 'table' and require('coagent.agent.review_ledger').deserialize(data.review_state) or nil
   s.waiting = data.waiting
   s.judge_log = data.judge_log
   s.todo = data.todo

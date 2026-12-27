@@ -86,9 +86,9 @@ M.COMMANDS = {
   },
   {
     name = 'finalcheck',
-    args = '[off|gate|critic|default] [task]',
-    desc = 'How a result is checked before a task finishes: a quality gate with takeover, or an independent critic',
-    complete = { 'off', 'gate', 'critic', 'default' },
+    args = '[off|gate|critic|critic_loop|status|resume|default] [task]',
+    desc = 'How a result is checked before a task finishes: quality gate, one-shot critic, or independent iterative review loop',
+    complete = { 'off', 'gate', 'critic', 'critic_loop', 'status', 'resume', 'default' },
     run = function(arg)
       return app().finalcheck(arg)
     end,

@@ -76,18 +76,43 @@ local defaults = {
     -- How the result is checked when the agent is about to finish; the preset
     -- decides who works during the task, so any preset works with any of these.
     -- `/finalcheck` changes it for the session; `/finalcheck <name> <task>` for one task.
-    --   'off'    no check of its own (with an advisor, its final review)
-    --   'gate'   a quality gate (gate_model) checks the draft in one request; if
-    --            it fails, or the same check failed twice, the strong model
-    --            takes over (the switch costs a one-time cache miss)
-    --   'critic' an independent read-only critic (critic_model) reviews the
-    --            draft with its own history; the author revises it once
-    -- Either one replaces the advisor's final review (BEFORE_DONE / ANSWER).
+    --   'off'         no check of its own (with an advisor, its final review)
+    --   'gate'        a quality gate (gate_model) checks the draft in one request; if
+    --                 it fails, or the same check failed twice, the strong model
+    --                 takes over (the switch costs a one-time cache miss)
+    --   'critic'      an independent read-only critic (critic_model) reviews the
+    --                 draft with its own history; the author revises it once
+    --   'critic_loop' independent iterative review loop: structured Review Ledger,
+    --                 isolated independent verification, incremental + final full
+    --                 review rounds, fail-closed stop conditions (opt-in)
+    -- Any non-'off' mode replaces the advisor's final review (BEFORE_DONE / ANSWER).
     final_check = 'off',
+    -- Optional per-role runtime overrides (all nil by default = inherit session/default runtime
+    -- or Runtime Routing; works 100% on GitHub Copilot native runtime when unset).
+    -- Precedence: explicit task/node override > session role runtime > config role runtime
+    --             > Runtime Routing > session runtime > config.runtime.default > 'native'.
+    lead_runtime = nil,
+    builder_runtime = nil,
+    critic_runtime = nil,
+    supervisor_runtime = nil,
     gate_model = nil, -- nil = strong_model, else the lead's
     critic_model = nil, -- nil = strong_model, else the lead's, else the author's own (fresh context); best another family
     gate = { max_brief_bytes = 24000, answer_min_chars = 400 }, -- shorter answers without changes are not checked
-    critic = { max_brief_bytes = 24000, tools = 'read', max_tool_steps = 4, max_tool_result_bytes = 4000 },
+    critic = {
+      max_brief_bytes = 24000,
+      tools = 'read',
+      max_tool_steps = 4,
+      max_tool_result_bytes = 4000,
+      -- Iterative review loop options (`final_check = 'critic_loop'`):
+      max_rounds = 5,
+      max_no_progress = 2,
+      max_same_failure = 2,
+      independent_verification = true,
+      allow_unsandboxed_verify = false, -- fail-closed: refuse potentially mutating verify commands when OS sandbox is unavailable
+      final_full_review = true,
+      blocking_severities = { 'P0', 'P1' },
+      timeout_ms = 120000,
+    },
     -- Unified trigger gate shared by `critic` and `supervisor` (no answer-length
     -- heuristics). When files were edited, both run immediately (0 extra calls).
     -- When no files were edited, decides whether review/supervision is needed:

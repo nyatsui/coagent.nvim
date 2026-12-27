@@ -150,7 +150,19 @@ M.run_command = {
     local shell = process.shell(cfg.shell)
     local argv = { shell, '-c', prepared.command }
     local sandboxed = nil
-    if ctx.sandbox then
+    if ctx.sandbox_mode == 'readonly_workspace' then
+      local wrapped, backend = sandbox.wrap_readonly_workspace(argv, ctx.readonly_workspace_root or (ctx.ws and ctx.ws.root), ctx.sandbox_writable)
+      if wrapped then
+        argv, sandboxed = wrapped, backend .. ':ro-ws'
+      elseif ctx.sandbox_required then
+        return {
+          ok = false,
+          output = 'DENIED: OS-level read-only workspace sandbox is required for Critic verification but unavailable (' .. sandbox.unavailable_reason() .. ').',
+          summary = 'sandbox unavailable',
+          meta = { code = 126, sandbox_unavailable = true },
+        }
+      end
+    elseif ctx.sandbox then
       local wrapped, backend = sandbox.wrap(argv, ctx.ws.root, cfg.sandbox_writable)
       if wrapped then
         argv, sandboxed = wrapped, backend
@@ -351,7 +363,7 @@ M.git_status = {
 M.git_diff = {
   name = 'git_diff',
   kind = 'read',
-  description = 'Show a git diff: target "unstaged" (default), "staged", or a commit/range; optionally limited to a path.',
+  description = 'Show a git diff: target "unstaged" (default), "staged", or a commit/range; optionally limited to a path. Protected and internal (.coagent/) paths are excluded and cannot be inspected even when named explicitly.',
   schema = {
     type = 'object',
     properties = {
@@ -372,30 +384,49 @@ M.git_diff = {
       if not info.inside then
         return nil, 'path must be inside the workspace'
       end
+      if info.protected or Workspace.is_internal(info.rel) then
+        return nil, 'DENIED: protected/internal path cannot be inspected via git_diff (' .. tostring(info.protected or '.coagent/') .. ')'
+      end
       return { path = info }
     end
     return {}
   end,
   run = function(args, ctx, prepared)
     local t = args.target or 'unstaged'
-    local cmd = { 'diff', '--no-color', '--no-ext-diff' }
+    local diff_args = {}
+    local base_sha = nil
     if t == 'staged' then
-      table.insert(cmd, '--staged')
+      table.insert(diff_args, '--staged')
     elseif t ~= 'unstaged' then
-      table.insert(cmd, t)
+      table.insert(diff_args, t)
+      -- Resolve single commit-ish diffed against working tree (not a `A..B` range!)
+      if not t:find('%.%.', 1, false) then
+        local rev = git(ctx, { 'rev-parse', '--verify', t .. '^{commit}' })
+        if rev and rev.code == 0 then
+          base_sha = vim.trim(rev.stdout or '')
+        end
+      end
     end
-    table.insert(cmd, '--')
-    if prepared.path then
-      table.insert(cmd, prepared.path.rel)
-    else
-      vim.list_extend(cmd, { ':/', Workspace.GIT_EXCLUDE })
+    local ReviewLedger = require('coagent.agent.review_ledger')
+    local gd = ReviewLedger.safe_git_diff(ctx.ws.root, ctx.ws, diff_args, prepared.path and prepared.path.rel or nil)
+    if not gd.ok then
+      return { ok = false, output = 'Error: ' .. tostring(gd.err or 'git diff failed') }
     end
-    local res = git(ctx, cmd)
-    if res.code ~= 0 then
-      return { ok = false, output = 'Error: ' .. res.stderr }
-    end
-    local out, _ = util.truncate_middle(res.stdout, ctx.config.limits.max_tool_output_bytes)
-    return { ok = true, output = out ~= '' and out or 'No differences.', summary = #util.lines(res.stdout) .. ' lines' }
+    local raw = gd.diff or ''
+    local out, was_trunc = util.truncate_middle(raw, ctx.config.limits.max_tool_output_bytes)
+    return {
+      ok = true,
+      output = out ~= '' and out or 'No differences.',
+      summary = #util.lines(raw) .. ' lines',
+      meta = {
+        target = t,
+        base_sha = base_sha,
+        truncated = was_trunc == true,
+        files = gd.fetched_files or {},
+        protected_files = gd.protected_files or {},
+        binary_files = gd.binary_files or {},
+      },
+    }
   end,
 }
 

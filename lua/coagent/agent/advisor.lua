@@ -111,6 +111,7 @@ local function run_tool(ctrl, gen, item, tc, max_bytes)
   table.insert(item.children, entry)
   ctrl:_update(item)
   local content
+  local tmeta = { ok = false, truncated = false }
   if not tool or not M.TOOLS[tc.name] or tool.kind ~= 'read' or not args then
     entry.status = 'failed'
     content = 'Error: tool not available to the reviewer: ' .. tostring(tc.name) .. ' (read-only tools only)'
@@ -133,17 +134,25 @@ local function run_tool(ctrl, gen, item, tc, max_bytes)
         local okr, r = pcall(tool.run, args, ctx, prepared)
         async.main()
         if ctrl.gen ~= gen then
-          return nil
+          return nil, nil
         end
         r = okr and r or { ok = false, output = 'Error: ' .. tostring(r) }
         entry.status = r.ok and 'done' or 'failed'
         entry.summary = r.summary
-        content = util.truncate_middle(util.redact(r.output or ''), max_bytes)
+        local redacted = util.redact(r.output or '')
+        local shown, was_trunc = util.truncate_middle(redacted, max_bytes)
+        content = shown
+        tmeta = {
+          ok = r.ok == true,
+          truncated = was_trunc == true or (type(r.meta) == 'table' and r.meta.truncated == true),
+          meta = r.meta,
+          raw_output = redacted,
+        }
       end
     end
   end
   ctrl:_update(item)
-  return content ~= '' and content or '(no output)'
+  return (content ~= '' and content or '(no output)'), tmeta
 end
 
 M.run_tool = run_tool
@@ -154,11 +163,11 @@ M.run_tool = run_tool
 ---@param gen integer
 ---@param kind string checkpoint name (PLAN, BEFORE_RUN, ...)
 ---@param brief string
----@param opts {item:boolean?, title:string?}? item = false: no timeline item (the caller shows the advice)
----@return string?, table? item
+---@param opts {item:boolean?, title:string?, runtime_id:string?, strict_readonly:boolean?, extra_tools:table[]?, extra_tool_runner:fun(gen:integer, item:table, tc:table, max_bytes:integer):string?,table?, timeout_ms:integer?, allow_repeat:boolean?}?
+---@return string?, table? item, string? err_kind
 function Advisor:review(gen, kind, brief, opts)
   opts = opts or {}
-  if M.ONCE[kind] then
+  if M.ONCE[kind] and not opts.allow_repeat then
     if self.used[kind] then
       return nil
     end
@@ -170,6 +179,7 @@ function Advisor:review(gen, kind, brief, opts)
   local aopts = spec.opts or roles.advisor_opts
   local model = spec.model or roles.advisor_model
   local role = spec.role or 'advisor'
+  local rt_override = opts.runtime_id or spec.runtime_id
   local mark = #self.history
   local prefix = '[' .. kind .. ']\n'
   local brief_cap = tonumber(aopts.max_brief_bytes) or 24000
@@ -178,29 +188,104 @@ function Advisor:review(gen, kind, brief, opts)
   -- only apply a single safety excerpt if a raw caller exceeded the cap (never double-truncate).
   local content_body = (#brief <= body_cap) and brief or ReviewBrief.excerpt_middle(brief, body_cap)
   table.insert(self.history, { role = 'user', content = prefix .. content_body })
-  local item = { type = 'advisor', kind = kind, who = spec.who, model = model, text = '', streaming = true, title = opts.title }
+  local item = { type = 'advisor', kind = kind, who = spec.who, model = model, runtime_id = rt_override, text = '', streaming = true, title = opts.title }
   if opts.item ~= false then
     ctrl:_add(item)
   end
   -- the same tool list on every advisor request (prompt cache)
   local tools = aopts.tools == 'read' and M.tools_for(ctrl) or {}
+  local extra_tool_names = {}
+  if type(opts.extra_tools) == 'table' and #opts.extra_tools > 0 then
+    tools = vim.deepcopy(tools)
+    for _, s in ipairs(opts.extra_tools) do
+      table.insert(tools, s)
+      local fn_name = type(s) == 'table' and s['function'] and s['function'].name
+      if fn_name then
+        extra_tool_names[fn_name] = true
+      end
+    end
+  end
   local max_steps = math.max(0, tonumber(aopts.max_tool_steps) or 4)
+  local timeout_ms = tonumber(opts.timeout_ms) or tonumber(aopts.timeout_ms) or nil
   local calls = 0
   local res, err
-  local function fail(why)
+  local function fail(why, err_kind)
     item.streaming = false
-    item.text = (spec.who or 'Advisor') .. ' unavailable: ' .. tostring(why or 'no answer') .. '\nThe task continues without this review.'
+    item.tool_steps = calls
+    item.text = (spec.who or 'Advisor') .. ' unavailable: ' .. tostring(why or 'no answer')
+      .. (opts.fail_closed and '\nReview halted (fail-closed).' or '\nThe task continues without this review.')
     item.failed = true
+    item.error_kind = err_kind or 'error'
     ctrl:_update(item)
     -- keep the advisor history consistent: drop the unanswered checkpoint
     for i = #self.history, mark + 1, -1 do
       self.history[i] = nil
     end
-    return nil
+    return nil, item, err_kind or 'error'
+  end
+  local readonly_violation = nil
+  local repro_tampered = nil
+  local inspected_coverage = {}
+  local function record_read_range(rel, s, e, total)
+    if type(rel) ~= 'string' or rel == '' then
+      return
+    end
+    rel = vim.trim(rel):gsub('^%./', '')
+    local cov = inspected_coverage[rel]
+    if not cov then
+      cov = { ranges = {}, total_lines = nil, full = false, full_diff = false }
+      inspected_coverage[rel] = cov
+    end
+    if type(total) == 'number' and total >= 0 then
+      cov.total_lines = total
+    end
+    if cov.total_lines == 0 then
+      cov.full = true
+      return
+    end
+    if type(s) == 'number' and type(e) == 'number' and e >= s then
+      table.insert(cov.ranges, { s, e })
+      table.sort(cov.ranges, function(a, b) return a[1] < b[1] end)
+      local merged = {}
+      for _, rg in ipairs(cov.ranges) do
+        local last = merged[#merged]
+        if last and rg[1] <= last[2] + 1 then
+          if rg[2] > last[2] then
+            last[2] = rg[2]
+          end
+        else
+          table.insert(merged, { rg[1], rg[2] })
+        end
+      end
+      cov.ranges = merged
+      if cov.total_lines and #merged == 1 and merged[1][1] <= 1 and merged[1][2] >= cov.total_lines then
+        cov.full = true
+      end
+    end
+  end
+  local function record_diff_base(rel, base_sha)
+    if type(rel) ~= 'string' or rel == '' or type(base_sha) ~= 'string' or base_sha == '' then
+      return
+    end
+    rel = vim.trim(rel):gsub('^%./', '')
+    local cov = inspected_coverage[rel]
+    if not cov then
+      cov = { ranges = {}, total_lines = nil, full = false, diff_bases = {} }
+      inspected_coverage[rel] = cov
+    end
+    cov.diff_bases = cov.diff_bases or {}
+    cov.diff_bases[base_sha] = true
   end
   while true do
-    local backend = (ctrl.orchestration_backend and ctrl:orchestration_backend()) or ctrl.backend
-    res, err = backend:ask({
+    local backend = (ctrl.orchestration_backend and ctrl:orchestration_backend(rt_override, {
+      strict_readonly = opts.strict_readonly == true,
+    })) or ctrl.backend
+    if backend and backend.policy_blocked then
+      return fail(select(2, backend:ask({})), 'policy_blocked')
+    end
+    local eff_rt = (backend and backend.is_runtime_bridge and (backend.runtime_id or rt_override or (ctrl.runtime_id and ctrl:runtime_id()))) or 'native'
+    item.runtime_id = eff_rt
+    local req = {
       messages = self.history,
       system_prompt = spec.prompt or M.PROMPT,
       tools = tools,
@@ -208,14 +293,53 @@ function Advisor:review(gen, kind, brief, opts)
       temperature = ctrl.config.temperature,
       effort = roles.advisor_effort,
       role = role,
-    })
-    async.main()
-    if ctrl.gen ~= gen then
-      return nil
+      timeout_ms = timeout_ms,
+    }
+    if timeout_ms and timeout_ms > 0 and backend == ctrl.backend then
+      local r = async.ask_timed(ctrl, req, timeout_ms, {
+        backend = backend,
+        runtime_id = eff_rt,
+        skip_record = true,
+      })
+      if ctrl.gen ~= gen then
+        return nil, item, 'cancelled'
+      end
+      if r.timeout then
+        return fail('timed out after ' .. tostring(timeout_ms) .. ' ms', 'timeout')
+      end
+      if r.cancelled then
+        return fail(r.err or 'cancelled', 'cancelled')
+      end
+      res, err = r.res, r.err
+    else
+      res, err = backend:ask(req)
+      async.main()
+      if ctrl.gen ~= gen then
+        return nil, item, 'cancelled'
+      end
     end
-    ctrl:_record_role(role, model, res)
-    if not res or res.cancelled then
-      return fail(err)
+    if type(res) == 'table' and res.timeout then
+      return fail(err or 'timed out', 'timeout')
+    end
+    if type(res) == 'table' and res.policy_blocked then
+      return fail(err or 'blocked by runtime policy', 'policy_blocked')
+    end
+    if type(res) == 'table' and res.denied then
+      return fail(err or 'external context transfer denied by user', 'denied')
+    end
+    if type(res) == 'table' and res.cancelled then
+      -- Only treat as user task stop when ctrl.gen changed; otherwise fail closed with error_kind!
+      if ctrl.gen ~= gen then
+        return nil, item, 'cancelled'
+      end
+      return fail(err or 'cancelled', 'denied')
+    end
+    ctrl:_record_role(role, model, res, { runtime_id = eff_rt })
+    if not res then
+      local es = type(err) == 'string' and err:lower() or ''
+      local ek = es:find('readonly_violation', 1, true) and 'readonly_violation'
+        or (es:find('timed out', 1, true) and 'timeout' or 'error')
+      return fail(err, ek)
     end
     local tcs = res.tool_calls or {}
     if #tcs == 0 then
@@ -224,32 +348,85 @@ function Advisor:review(gen, kind, brief, opts)
     table.insert(self.history, { role = 'assistant', content = res.content or '', tool_calls = tcs })
     local over = calls >= max_steps
     for _, tc in ipairs(tcs) do
-      local content
+      local content, tmeta
       if over or calls >= max_steps then
         content = 'NOT EXECUTED: tool call limit for this checkpoint reached.'
       else
         calls = calls + 1
-        content = run_tool(ctrl, gen, item, tc, aopts.max_tool_result_bytes or 4000)
+        if type(opts.extra_tool_runner) == 'function'
+          and (extra_tool_names[tc.name] or tc.name == 'write_file' or tc.name == 'edit_file' or tc.name == 'delete_file')
+        then
+          content, tmeta = opts.extra_tool_runner(gen, item, tc, aopts.max_tool_result_bytes or 4000)
+          if tmeta and tmeta.readonly_violation then
+            -- Immediately abort without running any remaining tool calls in this batch!
+            return fail(content, 'readonly_violation')
+          end
+          if tmeta and tmeta.repro_tampered then
+            -- Immediately abort without running any remaining tool calls in this batch!
+            return fail(content, 'repro_tampered')
+          end
+        else
+          content, tmeta = run_tool(ctrl, gen, item, tc, aopts.max_tool_result_bytes or 4000)
+          -- P1-1: Track ACTUAL verified line/diff coverage ONLY on successful, non-truncated tool calls!
+          if content ~= nil and type(tmeta) == 'table' and tmeta.ok == true and not tmeta.truncated then
+            if tc.name == 'read_file' then
+              local rm = type(tmeta.meta) == 'table' and tmeta.meta or nil
+              if rm and rm.path then
+                record_read_range(rm.path, rm.start_line, rm.end_line, rm.total_lines)
+              end
+            elseif tc.name == 'git_diff' then
+              -- P1-1: Only record diff coverage when `git_diff` compared the working tree
+              -- against a specific resolved commit SHA (`base_sha`), was NOT truncated,
+              -- and the file is NOT binary/protected! (`unstaged`/`staged` NEVER satisfy task-baseline!)
+              local gm = type(tmeta.meta) == 'table' and tmeta.meta or nil
+              local raw_out = tostring(tmeta.raw_output or content or '')
+              local looks_clipped = raw_out:find('truncated', 1, true) ~= nil or raw_out:find('\nBinary files ', 1, true) ~= nil
+              if gm and type(gm.base_sha) == 'string' and gm.base_sha ~= '' and not gm.truncated and not looks_clipped then
+                local bins = type(gm.binary_files) == 'table' and gm.binary_files or {}
+                for _, f in ipairs(gm.files or {}) do
+                  if not bins[f] then
+                    record_diff_base(f, gm.base_sha)
+                  end
+                end
+              end
+            end
+          end
+        end
         if content == nil then
-          return nil
+          return nil, item, 'cancelled'
         end
       end
       table.insert(self.history, { role = 'tool', tool_call_id = tc.id, content = content })
+    end
+    if readonly_violation then
+      return fail(readonly_violation, 'readonly_violation')
+    end
+    if repro_tampered then
+      return fail(repro_tampered, 'repro_tampered')
     end
     if over then
       -- it ignored the limit once: no further request
       if vim.trim(res.content or '') ~= '' then
         break
       end
-      return fail('it kept calling tools past its max_tool_steps')
+      return fail('it kept calling tools past its max_tool_steps', 'error')
     end
     if calls >= max_steps then
       table.insert(self.history, { role = 'user', content = spec.step_limit or M.STEP_LIMIT })
     end
   end
+  local inspected_paths = {}
+  for rel, cov in pairs(inspected_coverage) do
+    if cov.full or (type(cov.diff_bases) == 'table' and next(cov.diff_bases) ~= nil) then
+      inspected_paths[rel] = true
+    end
+  end
   item.streaming = false
+  item.tool_steps = calls
+  item.inspected_paths = inspected_paths
+  item.inspected_coverage = inspected_coverage
   if vim.trim(res.content or '') == '' then
-    return fail(err)
+    return fail(err or 'empty response', 'error')
   end
   local text = vim.trim(res.content)
   table.insert(self.history, { role = 'assistant', content = text })
@@ -259,8 +436,10 @@ function Advisor:review(gen, kind, brief, opts)
   item.verdict = verdict
   item.reason = reason
   item.tool_steps = calls > 0 and calls or nil
+  item.inspected_paths = inspected_paths
+  item.inspected_coverage = inspected_coverage
   ctrl:_update(item)
-  return text, item
+  return text, item, nil
 end
 
 return M

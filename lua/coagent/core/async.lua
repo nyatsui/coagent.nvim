@@ -74,11 +74,12 @@ end
 ---@param ctrl Coagent.Controller
 ---@param req table
 ---@param timeout_ms integer
----@param opts {role:string?, record_only_on_res:boolean?, aux:boolean?, runtime_id:string?, backend_opts:table?, skip_record:boolean?}?
----@return {res:table?, err:any?, timeout:boolean?, cancelled:boolean?, policy_blocked:boolean?, backend:table?}
+---@param opts {role:string?, record_only_on_res:boolean?, aux:boolean?, runtime_id:string?, backend:table?, backend_opts:table?, skip_record:boolean?}?
+---@return {res:table?, err:any?, timeout:boolean?, cancelled:boolean?, denied:boolean?, policy_blocked:boolean?, backend:table?}
 function M.ask_timed(ctrl, req, timeout_ms, opts)
   opts = opts or {}
-  local backend = (ctrl and ctrl.orchestration_backend and ctrl:orchestration_backend(opts.runtime_id, opts.backend_opts))
+  local backend = opts.backend
+    or (ctrl and ctrl.orchestration_backend and ctrl:orchestration_backend(opts.runtime_id, opts.backend_opts))
     or (ctrl and ctrl.backend)
   if not backend or type(backend.ask) ~= 'function' then
     return { err = 'no backend' }

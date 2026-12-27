@@ -699,6 +699,7 @@ function M.ask_backend(rt_id, config, workspace_root, opts)
         if type(confirm_fn) ~= 'function' then
           return {
             cancelled = true,
+            denied = true,
             content = '',
             readonly_guarantee = has_ro_sandbox and 'runtime_sandbox' or 'best_effort_isolated_cwd',
             strictly_enforced = has_ro_sandbox,
@@ -722,6 +723,7 @@ function M.ask_backend(rt_id, config, workspace_root, opts)
         if not approved then
           return {
             cancelled = true,
+            denied = true,
             content = '',
             readonly_guarantee = has_ro_sandbox and 'runtime_sandbox' or 'best_effort_isolated_cwd',
             strictly_enforced = has_ro_sandbox,
@@ -736,6 +738,8 @@ function M.ask_backend(rt_id, config, workspace_root, opts)
         if not ok_pol2 then
           return {
             cancelled = true,
+            denied = true,
+            policy_blocked = true,
             content = '',
             readonly_guarantee = has_ro_sandbox and 'runtime_sandbox' or 'best_effort_isolated_cwd',
             strictly_enforced = has_ro_sandbox,
@@ -746,6 +750,7 @@ function M.ask_backend(rt_id, config, workspace_root, opts)
         then
           return {
             cancelled = true,
+            denied = true,
             content = '',
             readonly_guarantee = has_ro_sandbox and 'runtime_sandbox' or 'best_effort_isolated_cwd',
             strictly_enforced = has_ro_sandbox,

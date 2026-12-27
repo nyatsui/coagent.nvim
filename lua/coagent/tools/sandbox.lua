@@ -143,4 +143,107 @@ function M.wrap(argv, root, extra)
   return out, backend
 end
 
+local function is_ancestor_or_same(parent, child)
+  if not (parent and child) then
+    return false
+  end
+  return parent == child or vim.startswith(child, parent .. '/')
+end
+
+--- Writable path list for a strict read-only workspace sandbox (Critic verification):
+--- allows ONLY explicitly supplied scratch directories and non-overlapping tool caches;
+--- NEVER allows writing to `workspace_root` or any parent containing `workspace_root`.
+---@param workspace_root string?
+---@param writable_dirs string[]?
+---@return string[]
+function M.readonly_writable_paths(workspace_root, writable_dirs)
+  local ws = real(workspace_root and vim.fs.normalize(workspace_root) or nil)
+  local raw = {}
+  for _, p in ipairs(writable_dirs or {}) do
+    local rp = real(vim.fs.normalize(p))
+    if rp and (not ws or (not is_ancestor_or_same(rp, ws) and not is_ancestor_or_same(ws, rp))) then
+      table.insert(raw, rp)
+    end
+  end
+  local home = vim.env.HOME
+  if home then
+    local dirs = { '.cache', '.npm', '.cargo/registry', '.cargo/git', 'go/pkg', '.pnpm-store', '.local/share/pnpm', '.gradle', '.m2' }
+    if vim.uv.os_uname().sysname == 'Darwin' then
+      table.insert(dirs, 'Library/Caches')
+    end
+    for _, d in ipairs(dirs) do
+      local rp = real(home .. '/' .. d)
+      if rp and (not ws or (not is_ancestor_or_same(rp, ws) and not is_ancestor_or_same(ws, rp))) then
+        table.insert(raw, rp)
+      end
+    end
+  end
+  local seen, out = {}, {}
+  for _, p in ipairs(raw) do
+    if p and not seen[p] then
+      seen[p] = true
+      table.insert(out, p)
+    end
+  end
+  return out
+end
+
+--- Build a Seatbelt profile that keeps `workspace_root` strictly read-only at the OS level
+--- and permits file writes ONLY inside `writable_dirs` (isolated scratch dir) and safe caches.
+---@param workspace_root string?
+---@param writable_dirs string[]?
+---@return string profile
+function M.readonly_workspace_profile(workspace_root, writable_dirs)
+  local ws = real(workspace_root and vim.fs.normalize(workspace_root) or nil)
+  local writable = M.readonly_writable_paths(ws, writable_dirs)
+  local lines = {
+    '(version 1)',
+    '(allow default)',
+    '(deny file-write*)',
+    '(allow file-write* (literal "/dev/null") (literal "/dev/tty") (regex #"^/dev/fd/") (regex #"^/dev/ttys"))',
+  }
+  for _, p in ipairs(writable) do
+    table.insert(lines, string.format('(allow file-write* (subpath "%s"))', p:gsub('"', '\\"')))
+  end
+  if ws then
+    -- Explicit trailing deny ensures Seatbelt last-match-wins ALWAYS protects workspace_root.
+    table.insert(lines, string.format('(deny file-write* (subpath "%s"))', ws:gsub('"', '\\"')))
+  end
+  return table.concat(lines, '\n')
+end
+
+--- Wrap an argv so `workspace_root` is strictly read-only at the OS level and writes
+--- are permitted ONLY inside `writable_dirs` (Critic scratch directory).
+--- Returns `nil` when no OS sandbox backend is available.
+---@param argv string[]
+---@param workspace_root string?
+---@param writable_dirs string[]?
+---@return string[]?, string? backend
+function M.wrap_readonly_workspace(argv, workspace_root, writable_dirs)
+  local backend = M.backend()
+  if not backend then
+    return nil
+  end
+  local ws = real(workspace_root and vim.fs.normalize(workspace_root) or nil)
+  if backend == 'sandbox-exec' then
+    local out = { 'sandbox-exec', '-p', M.readonly_workspace_profile(ws, writable_dirs) }
+    vim.list_extend(out, argv)
+    return out, backend
+  end
+  local writable = M.readonly_writable_paths(ws, writable_dirs)
+  local out = { 'bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc' }
+  for _, p in ipairs(writable) do
+    if vim.uv.fs_stat(p) then
+      vim.list_extend(out, { '--bind', p, p })
+    end
+  end
+  if ws and vim.uv.fs_stat(ws) then
+    -- Re-bind workspace read-only LAST so no parent bind can ever grant write access to it.
+    vim.list_extend(out, { '--ro-bind', ws, ws })
+  end
+  vim.list_extend(out, { '--die-with-parent', '--' })
+  vim.list_extend(out, argv)
+  return out, backend
+end
+
 return M

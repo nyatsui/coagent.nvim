@@ -53,12 +53,13 @@ M.SUPERVISION_DESCRIPTION = {
 
 --- How the result is checked when the agent is about to finish
 --- (final_check.lua). Any preset works with any of them.
-M.FINAL_CHECKS = { 'off', 'gate', 'critic' }
+M.FINAL_CHECKS = { 'off', 'gate', 'critic', 'critic_loop' }
 
 M.FINAL_CHECK_DESCRIPTION = {
   off = 'no check of its own (with an advisor, its final review)',
   gate = 'a quality gate checks the draft; if it fails, the strong model takes over',
   critic = 'an independent critic (another model) reviews the draft; the author revises it once',
+  critic_loop = 'independent iterative review loop with structured findings and isolated verification',
 }
 
 --- Default critical files for CRITICAL_EDIT (ML-sensitive code and configs).
@@ -188,6 +189,46 @@ function M.effort(config, session, role)
   return v
 end
 
+--- Resolve the effective Runtime ID for a specific role (`builder`, `lead`,
+--- `critic`, `supervisor`) with explicit deterministic precedence:
+---   1. Explicit call/node override (`opts.runtime`)
+---   2. Session role override (`session.roles.<role>_runtime`)
+---   3. Config role override (`config.roles.<role>_runtime`)
+---   4. Explicit fallback/routed runtime (`opts.routed_runtime`)
+---   5. Session runtime (`session.runtime`) -> Config `runtime.default` -> `'native'`
+--- Returns `rt_id, explicit_role_override` so callers know whether a role
+--- explicitly pinned a runtime (preventing silent fallback if unavailable).
+---@param config table?
+---@param session table?
+---@param role 'builder'|'lead'|'critic'|'supervisor'
+---@param opts {runtime:string?, routed_runtime:string?}?
+---@return string runtime_id, boolean explicit_override
+function M.runtime_for(config, session, role, opts)
+  opts = opts or {}
+  if type(opts.runtime) == 'string' and opts.runtime ~= '' then
+    return opts.runtime, true
+  end
+  local key = tostring(role or 'builder') .. '_runtime'
+  local sr = type(session) == 'table' and type(session.roles) == 'table' and session.roles or nil
+  if sr and type(sr[key]) == 'string' and sr[key] ~= '' then
+    return sr[key], true
+  end
+  local cr = type(config) == 'table' and type(config.roles) == 'table' and config.roles or nil
+  if cr and type(cr[key]) == 'string' and cr[key] ~= '' then
+    return cr[key], true
+  end
+  if type(opts.routed_runtime) == 'string' and opts.routed_runtime ~= '' then
+    return opts.routed_runtime, false
+  end
+  if type(session) == 'table' and type(session.runtime) == 'string' and session.runtime ~= '' then
+    return session.runtime, false
+  end
+  local def = type(config) == 'table' and type(config.runtime) == 'table' and config.runtime.default or nil
+  if type(def) == 'string' and def ~= '' then
+    return def, false
+  end
+  return 'native', false
+end
 --- Effective roles for a controller (session overrides config).
 ---@param config table
 ---@param session table
@@ -369,10 +410,27 @@ function M.resolve(config, session, builder_model)
     strong_model = strong,
     escalate = r.escalate_on_repeated_failure == true,
     final_check = vim.tbl_contains(M.FINAL_CHECKS, r.final_check) and r.final_check or 'off',
+    lead_runtime = (type(r.lead_runtime) == 'string' and r.lead_runtime ~= '') and r.lead_runtime or nil,
+    builder_runtime = (type(r.builder_runtime) == 'string' and r.builder_runtime ~= '') and r.builder_runtime or nil,
+    critic_runtime = (type(r.critic_runtime) == 'string' and r.critic_runtime ~= '') and r.critic_runtime or nil,
+    supervisor_runtime = (type(r.supervisor_runtime) == 'string' and r.supervisor_runtime ~= '') and r.supervisor_runtime or nil,
     gate_model = r.gate_model or strong or lead_model,
     critic_model = r.critic_model,
     gate_opts = vim.tbl_extend('force', { max_brief_bytes = 24000, answer_min_chars = 400 }, r.gate or {}),
-    critic_opts = vim.tbl_extend('force', { max_brief_bytes = 24000, tools = 'read', max_tool_steps = 4, max_tool_result_bytes = 4000 }, r.critic or {}),
+    critic_opts = vim.tbl_extend('force', {
+      max_brief_bytes = 24000,
+      tools = 'read',
+      max_tool_steps = 4,
+      max_tool_result_bytes = 4000,
+      max_rounds = 5,
+      max_no_progress = 2,
+      max_same_failure = 2,
+      independent_verification = true,
+      allow_unsandboxed_verify = false,
+      final_full_review = true,
+      blocking_severities = { 'P0', 'P1' },
+      timeout_ms = 120000,
+    }, r.critic or {}),
     review_gate = vim.tbl_extend('force', { mode = 'auto', model = nil, timeout_ms = 10000 }, r.review_gate or {}),
     supervisor = sup_enabled,
     supervisor_model = supervisor_model,

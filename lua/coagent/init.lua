@@ -970,7 +970,8 @@ end
 function M._finalcheck_text(c)
   local r = c:roles()
   local FinalCheck = require('coagent.agent.final_check')
-  local why = FinalCheck.problem(r, r.final_check)
+  local Roles = require('coagent.agent.roles')
+  local why = FinalCheck.problem(r, r.final_check, c)
   local author = r.lead_model or r.builder_model
   local adv = r.advisor and ' It replaces the advisor\'s final review; the other checkpoints stay.' or ''
   if why then
@@ -982,6 +983,18 @@ function M._finalcheck_text(c)
     local critic = FinalCheck.critic_for(r, author)
     local own = critic == author and ' (its own model, in a fresh context without its history)' or ''
     return string.format('Final check: critic. %s reviews the draft of %s%s (read-only, 1-5 requests of about 3-8k input tokens); the author revises once.', critic, author, own) .. adv
+  elseif r.final_check == 'critic_loop' then
+    local critic_rt = Roles.runtime_for(c.config, c.session, 'critic')
+    local critic = FinalCheck.critic_loop_model_for(r, author, critic_rt)
+    local co = r.critic_opts or {}
+    return string.format(
+      'Final check: critic_loop. %s (%s) iteratively reviews up to %d rounds (independent_verification=%s, final_full_review=%s).',
+      tostring(critic),
+      tostring(critic_rt),
+      tonumber(co.max_rounds) or 5,
+      tostring(co.independent_verification ~= false),
+      tostring(co.final_full_review ~= false)
+    ) .. adv
   end
   return 'Final check: off. ' .. require('coagent.agent.roles').FINAL_CHECK_DESCRIPTION.off .. '.'
 end
@@ -1611,6 +1624,23 @@ function M.finalcheck(arg, opts)
     return true
   end
   local name, task = vim.trim(arg or ''):match('^(%S+)%s*(.-)$')
+  if name == 'status' and task == '' then
+    local st = c.session and c.session.review_state
+    if type(st) ~= 'table' then
+      c:notice('info', M._finalcheck_text(c) .. '\nNo review loop state recorded in this session.')
+    else
+      local ReviewLedger = require('coagent.agent.review_ledger')
+      c:notice('info', M._finalcheck_text(c) .. '\n' .. ReviewLedger.format_for_prompt(st, { only_active = false, max_bytes = 3000 }) .. (st.stop_reason and ('\nStop reason: ' .. st.stop_reason) or ''))
+    end
+    return true
+  end
+  if name == 'resume' and task == '' then
+    local ok, err = c:resume_review_loop()
+    if not ok then
+      c:notice('warn', '/finalcheck resume: ' .. tostring(err))
+    end
+    return ok
+  end
   if name and task ~= '' then
     if not vim.tbl_contains(Roles.FINAL_CHECKS, name) then
       c:notice('error', '/finalcheck: unknown final check: ' .. name .. ' (' .. table.concat(Roles.FINAL_CHECKS, ' | ') .. ')')

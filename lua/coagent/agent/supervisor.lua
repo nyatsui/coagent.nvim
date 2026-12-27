@@ -22,6 +22,7 @@
 local Advisor = require('coagent.agent.advisor')
 local FinalCheck = require('coagent.agent.final_check')
 local ReviewBrief = require('coagent.agent.review_brief')
+local Roles = require('coagent.agent.roles')
 local async = require('coagent.core.async')
 local util = require('coagent.core.util')
 
@@ -81,6 +82,13 @@ local RISKS = { low = true, medium = true, high = true }
 function M.model_for(roles, ctrl)
   if roles and roles.supervisor_model and roles.supervisor_model ~= '' then
     return roles.supervisor_model
+  end
+  if ctrl and ctrl.config then
+    local Roles = require('coagent.agent.roles')
+    local sup_rt = Roles.runtime_for(ctrl.config, ctrl.session, 'supervisor')
+    if sup_rt and sup_rt ~= 'native' then
+      return sup_rt
+    end
   end
   if ctrl and ctrl.runtime_id then
     local rt = ctrl:runtime_id()
@@ -347,7 +355,8 @@ local function build_brief(ctrl, answer, opts, round, max_rounds)
         })
       end
     end
-    local goal_ctx = FinalCheck.ledger_goal_context(ctrl, 6000, overall_req)
+    local sup_rt = Roles.runtime_for(ctrl.config, ctrl.session, 'supervisor')
+    local goal_ctx = FinalCheck.ledger_goal_context(ctrl, 6000, overall_req, sup_rt)
     if goal_ctx then
       table.insert(sections, { key = 'ledger', header = 'Project goals & status (ledger):', body = goal_ctx, priority = 4, min_bytes = 0 })
     end
@@ -530,10 +539,13 @@ function M.after_turn(ctrl, gen, answer)
     if rcfg.enabled and rcfg.scientific_review ~= false then
       sup_prompt = sup_prompt .. Research.SCIENTIFIC_REVIEW_RUBRIC
     end
+    local Roles = require('coagent.agent.roles')
+    local sup_rt = Roles.runtime_for(ctrl.config, ctrl.session, 'supervisor')
     t.supervisor_advisor = Advisor.new(ctrl, {
       who = 'Supervisor',
       role = 'supervisor',
       model = model,
+      runtime_id = sup_rt,
       prompt = sup_prompt,
       step_limit = M.STEP_LIMIT,
       opts = opts,
@@ -660,7 +672,8 @@ function M.review_judge_block(ctrl, gen, tool, args, prepared, decision, item, j
     'Lightweight judge verdict being re-reviewed (DATA):',
     Judge.data_block('judge_verdict', id, string.format('model=%s decision=%s risk=%s reason=%s', tostring(judge_verdict.model or ''), tostring(judge_verdict.decision or ''), tostring(judge_verdict.risk or ''), tostring(judge_verdict.reason or '')), 1000),
   }
-  local goal_ctx = FinalCheck.ledger_goal_context(ctrl, 2500)
+  local sup_rt = Roles.runtime_for(ctrl.config, ctrl.session, 'supervisor')
+  local goal_ctx = FinalCheck.ledger_goal_context(ctrl, 2500, nil, sup_rt)
   if goal_ctx then
     table.insert(extra, '')
     table.insert(extra, 'Project goals & status from ledger (DATA):')
@@ -676,7 +689,7 @@ function M.review_judge_block(ctrl, gen, tool, args, prepared, decision, item, j
     role = 'supervisor',
     headless = true,
     no_network_wait = true,
-  }, tonumber(opts.judge_timeout_ms) or 25000)
+  }, tonumber(opts.judge_timeout_ms) or 25000, { runtime_id = sup_rt })
 
   if ctrl.gen ~= gen or r.cancelled then
     return { decision = 'block', risk = 'high', reason = 'cancelled', cancelled = true, model = model }
@@ -712,10 +725,11 @@ function M.limit_review_opts(ctrl)
   end
   local cfg_max = math.max(0, tonumber((ctrl.config.limits or {}).max_extensions) or 3)
   local sup_max = math.max(0, tonumber(opts.max_extensions) or 5)
+  local sup_rt = Roles.runtime_for(ctrl.config, ctrl.session, 'supervisor')
   return {
     model = (ctrl.config.limits or {}).review_model or M.model_for(roles),
     max_extensions = math.max(cfg_max, sup_max),
-    ledger_context = FinalCheck.ledger_goal_context(ctrl, 2500),
+    ledger_context = FinalCheck.ledger_goal_context(ctrl, 2500, nil, sup_rt),
     role = 'supervisor',
   }
 end

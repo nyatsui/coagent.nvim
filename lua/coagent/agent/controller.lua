@@ -403,7 +403,7 @@ function Controller:set_final_check(name)
   if name ~= nil and not Roles.valid_final_check(name) then
     return false, 'unknown final check: ' .. tostring(name) .. ' (' .. table.concat(Roles.FINAL_CHECKS, ' | ') .. ' | default)'
   end
-  local why = name and FinalCheck.problem(self:roles(), name)
+  local why = name and FinalCheck.problem(self:roles(), name, self)
   if why then
     return false, why
   end
@@ -1594,6 +1594,27 @@ end
 ---@param opts table
 function Controller:_run_external_runtime(gen, rt_id, text, opts)
   opts = opts or {}
+  -- Post-integration Task Graph review starts directly with the Independent Critic
+  -- (0 external Builder invocations if integrated changes are already clean!).
+  if self.task and self.task.start_with_critic then
+    self.task.start_with_critic = nil
+    local note, stopped = FinalCheck.final(self, gen, self.task.initial_answer or '')
+    if self.gen ~= gen or stopped then
+      return
+    end
+    if not note then
+      self:_finish(gen, S.COMPLETED, { reason = 'done' })
+      return
+    end
+    text = note
+  end
+  if self.task and type(self.task.graph_budget_checker) == 'function' then
+    local gberr = self.task.graph_budget_checker()
+    if gberr then
+      self:_finish(gen, S.FAILED, { reason = 'critic_loop_budget', message = gberr })
+      return
+    end
+  end
   local Runtime = require('coagent.runtime')
   local rt = Runtime.get(rt_id)
   if not rt then
@@ -2054,7 +2075,7 @@ function Controller:_run_external_runtime(gen, rt_id, text, opts)
         return
       end
     end
-    if not note then
+    if not note and not (t.graph_node_id and FinalCheck.current(self) == 'critic_loop') then
       local stopped
       note, stopped = FinalCheck.final(self, gen, reply_text)
       if self.gen ~= gen or stopped then
@@ -2216,7 +2237,8 @@ function Controller:submit(text, opts)
     -- (never interrupting a running tool or an approval prompt).
     return self:_enqueue(text, opts)
   end
-  local effective_rt = opts.runtime or self:runtime_id()
+  local roles_pre = self:roles()
+  local effective_rt = Roles.runtime_for(self.config, self.session, roles_pre.lead and 'lead' or 'builder', { runtime = opts.runtime })
   if effective_rt and effective_rt ~= 'native' then
     local Runtime = require('coagent.runtime')
     local rcfg_pre = self:research()
@@ -2245,7 +2267,7 @@ function Controller:submit(text, opts)
     if not Roles.valid_final_check(opts.final_check) then
       return false, 'unknown final check: ' .. tostring(opts.final_check)
     end
-    local why = FinalCheck.problem(self:roles(), opts.final_check)
+    local why = FinalCheck.problem(self:roles(), opts.final_check, self)
     if why then
       return false, why
     end
@@ -2748,6 +2770,16 @@ function Controller:submit(text, opts)
     model_override = opts.model,
     routed_effort = opts.effort,
     final_check = opts.final_check,
+    task_id = opts.task_id or (opts.review_state and opts.review_state.task_id) or (tostring(vim.uv.hrtime()) .. '-' .. tostring(self.gen + 1)),
+    original_request = vim.trim(text or ''),
+    review_state = opts.review_state or nil,
+    force_critic_loop = opts.force_critic_loop or nil,
+    start_with_critic = opts.start_with_critic or nil,
+    initial_answer = opts.initial_answer or nil,
+    graph_budget_checker = opts.graph_budget_checker or nil,
+    graph_verify_fn = opts.graph_verify_fn or nil,
+    baseline_snapshot = opts.baseline_snapshot or ((opts.final_check == 'critic_loop' or self:roles().final_check == 'critic_loop') and require('coagent.agent.review_ledger').capture_baseline(self) or nil),
+    baseline_fingerprint = opts.baseline_fingerprint or nil,
     supervisor = opts.supervisor,
     suppress_supervisor = opts.suppress_supervisor or nil,
     graph_node_id = opts.graph_node_id or nil,
@@ -2758,6 +2790,57 @@ function Controller:submit(text, opts)
     multi_perspective_review = opts.multi_perspective_review or nil,
     skip_routing_telemetry = opts.skip_routing_telemetry or nil,
     on_done = opts.on_done or nil,
+  })
+end
+
+--- Resume a paused/interrupted Independent Iterative Review Loop preserving
+--- `session.review_state` (open findings, round counter, fingerprints).
+---@return boolean ok, string? err
+function Controller:resume_review_loop()
+  if self:busy() then
+    return false, 'agent is currently busy'
+  end
+  local st = self.session and self.session.review_state
+  if type(st) ~= 'table' then
+    return false, 'no saved review loop state in this session'
+  end
+  if st.status == 'accepted' then
+    return false, 'review loop already accepted'
+  end
+  local ReviewLedger = require('coagent.agent.review_ledger')
+  if st.readonly_violated then
+    return false, 'cannot resume review loop after a readonly_violation'
+  end
+  if st.repro_tampered then
+    return false, 'cannot resume review loop after a reproduction script tampering violation'
+  end
+  if (st.round or 0) >= (st.max_rounds or 5) then
+    return false, string.format('review loop already reached max_rounds (%d/%d)', st.round or 0, st.max_rounds or 5)
+  end
+  local cur_fp = ReviewLedger.compute_changes(self, st.baseline_snapshot)
+  ReviewLedger.refresh_verification_freshness(st, cur_fp)
+  local c = ReviewLedger.counts(st)
+  local prompt
+  if c.blocking_open > 0 then
+    prompt = table.concat({
+      'Resuming Independent Iterative Review Loop with preserved Review Ledger state.',
+      ReviewLedger.format_for_prompt(st, { only_active = true, include_resolved_ids = true, max_bytes = 5000 }),
+      'Address all remaining blocking findings, re-run verification tests, and report the verified outcome.',
+    }, '\n\n')
+  else
+    prompt = 'Resuming Independent Iterative Review Loop to verify the latest changes against the original request: ' .. tostring(st.request or '')
+  end
+  st.status = 'running'
+  return self:submit(prompt, {
+    task_id = st.task_id,
+    final_check = 'critic_loop',
+    review_state = st,
+    baseline_snapshot = st.baseline_snapshot,
+    force_critic_loop = true,
+    skip_plan = true,
+    skip_director = true,
+    skip_graph = true,
+    generated = true,
   })
 end
 
@@ -4541,6 +4624,27 @@ function Controller:_loop(gen)
       end
     end
 
+    -- Post-integration Task Graph review starts directly with the Independent Critic
+    -- (0 unnecessary Builder turns when integrated changes are already clean!).
+    if self.task and self.task.start_with_critic then
+      self.task.start_with_critic = nil
+      local note, stopped = FinalCheck.final(self, gen, self.task.initial_answer or '')
+      if self.gen ~= gen or stopped then
+        return
+      end
+      if not note then
+        return self:_finish(gen, S.COMPLETED, { reason = 'done' })
+      end
+      table.insert(self.session.messages, { role = 'user', content = note, injected = true })
+    end
+
+    if self.task and type(self.task.graph_budget_checker) == 'function' then
+      local gberr = self.task.graph_budget_checker()
+      if gberr then
+        return self:_finish(gen, S.FAILED, { reason = 'critic_loop_budget', message = gberr })
+      end
+    end
+
     local limit, kind = self:_check_limits()
     while limit do
       if not RESUMABLE_LIMITS[kind] then
@@ -4647,7 +4751,7 @@ function Controller:_loop(gen)
           return
         end
       end
-      if not note then
+      if not note and not (self.task.graph_node_id and FinalCheck.current(self) == 'critic_loop') then
         -- the quality gate or the independent critic
         local stopped
         note, stopped = FinalCheck.final(self, gen, res.content)
@@ -6937,6 +7041,10 @@ function Controller:_finish_now(state, info)
     if c.status ~= 'unchanged' then
       table.insert(changes, c)
     end
+  end
+  if t._critic_verifier then
+    pcall(t._critic_verifier.cleanup, t._critic_verifier)
+    t._critic_verifier = nil
   end
   local summary = {
     type = 'summary',

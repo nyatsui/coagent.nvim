@@ -673,6 +673,59 @@ function M.item(item, o)
         b.line('  ' .. lines[k], lines[k]:match('^✗') and 'CoagentError' or (lines[k]:match('^⚠') and 'CoagentWarn' or 'CoagentDim'))
       end
     end
+  elseif item.type == 'review_loop' then
+    local st_group = item.status == 'accepted' and 'CoagentOk'
+      or ((item.status == 'failed' or item.status == 'stopped') and 'CoagentError'
+      or ((item.status == 'need_user' or item.status == 'paused') and 'CoagentWarn' or 'CoagentInfo'))
+    local head = string.format(
+      '%s Independent Review · Round %d / %d · %s (%s)',
+      i.advisor or '#',
+      tonumber(item.round) or 0,
+      tonumber(item.max_rounds) or 5,
+      tostring(item.phase or 'REVIEW'),
+      tostring(item.status or 'running')
+    )
+    local r = b.line(head)
+    b.hl(r, 0, -1, st_group)
+    b.line(
+      string.format(
+        '  Builder: %s (%s)  %s  Critic: %s (%s)',
+        tostring(item.builder_runtime or 'native'),
+        tostring(item.builder_model or 'default'),
+        i.dot,
+        tostring(item.critic_runtime or 'native'),
+        tostring(item.critic_model or 'default')
+      ),
+      'CoagentDim'
+    )
+    b.line(
+      string.format(
+        '  Resolved: %d  %s  Open: %d (blocking: %d)',
+        tonumber(item.resolved_count) or 0,
+        i.dot,
+        tonumber(item.open_count) or 0,
+        tonumber(item.blocking_count) or 0
+      ),
+      (tonumber(item.blocking_count) or 0) > 0 and 'CoagentWarn' or 'CoagentDim'
+    )
+    if type(item.activity) == 'string' and item.activity ~= '' then
+      b.line('  Current: ' .. item.activity, 'CoagentDim')
+    end
+    for _, f in ipairs(item.findings or {}) do
+      local fgrp = (f.status == 'resolved' or f.status == 'rejected') and 'CoagentDim'
+        or ((f.severity == 'P0' or f.severity == 'P1') and 'CoagentWarn' or 'CoagentInfo')
+      local loc = f.path and (f.path .. (f.line and (':' .. tostring(f.line)) or '')) or ''
+      b.line(
+        string.format('    [%s] %s (%s) %s %s', tostring(f.id), tostring(f.severity), tostring(f.status), loc, tostring(f.description or '')),
+        fgrp
+      )
+    end
+    if item.usage and (item.usage.requests or 0) > 0 then
+      b.line(string.format('  Review usage: %d req · %s tok', item.usage.requests or 0, require('coagent.agent.usage').k(item.usage.tokens or 0)), 'CoagentDim')
+    end
+    if type(item.stop_reason) == 'string' and item.stop_reason ~= '' then
+      b.line('  Stop reason: ' .. item.stop_reason, st_group)
+    end
   elseif item.type == 'summary' then
     summary(b, item, o)
   end

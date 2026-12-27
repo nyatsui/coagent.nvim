@@ -399,12 +399,13 @@ describe('final check: with other features', function()
       for _, name in ipairs(Roles.FINAL_CHECKS) do
         local label = preset .. ' + ' .. name
         local roles = vim.tbl_extend('force', all, { preset = preset, final_check = name })
-        local r = build(root, steps({ { content = LONG } }), answer('LGTM'), roles)
+        local reply = name == 'critic_loop' and '{"verdict":"ACCEPT","summary":"LGTM","findings":[]}' or 'LGTM'
+        local r = build(root, steps({ { content = LONG } }), answer(reply), roles)
         assert.is_true(r.c:set_final_check(name), label)
         local d = run(r, 'explain')
         assert.are.equal('COMPLETED', d.state, label)
         assert.are.equal(name == 'gate' and 1 or 0, #by_role(r, 'gate'), label)
-        assert.are.equal(name == 'critic' and 1 or 0, #by_role(r, 'critic'), label)
+        assert.are.equal((name == 'critic' or name == 'critic_loop') and 1 or 0, #by_role(r, 'critic'), label)
         -- with an advisor: its final review only when there is no final check
         local has_advisor = preset == 'advisor' or preset == 'full'
         assert.are.equal((has_advisor and name == 'off') and 1 or 0, #by_role(r, 'advisor'), label)

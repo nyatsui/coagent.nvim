@@ -1164,7 +1164,10 @@ end
 ---@param text string
 ---@return string
 function M.strip_digest(text)
-  return vim.trim((text:gsub('%s*<project_ledger rev="%x+">.-</project_ledger>', '')))
+  local out = tostring(text or '')
+  out = out:gsub('%s*<project_ledger rev="%x+">.-</project_ledger>', '')
+  out = out:gsub('%s*<research_ledger rev="%x+">.-</research_ledger>', '')
+  return vim.trim(out)
 end
 
 --- Rev of the newest digest block the model still sees in `messages`
