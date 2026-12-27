@@ -482,7 +482,7 @@ vim.keymap.set('x', '<leader>ai', ':CoagentInline<CR>', { desc = 'Coagent inline
 | `/exp [show\|diff\|note\|compare\|run\|watch\|unwatch ...]` | 実験ログ: 表・詳細・差分・メモ・Markdown の比較・実行の記録（ローカルのみ、リクエストなし）。実行中の `/exp run` をエージェントの見守りに渡す（下記「実験ログ」） |
 | `/ledger [init\|refresh[!]\|capture\|note\|decision\|finding\|update\|review\|undo\|log\|open\|bundle\|info ...]` | プロジェクト台帳: ファイルを開く・概要の生成と更新・チャットやコードやドキュメントからの実験手法・決定・知見の取り込み・メモの追記・編集した節への更新の確認・取り消し（下記「プロジェクト台帳」。リクエストを送るのは init / refresh / capture / update だけ） |
 | `/loop [間隔] [xN] <プロンプト\|/コマンド>\|stop\|now` | プロンプトやコマンドを繰り返し実行: 一定間隔、または間隔なしでエージェントが次の時期を決める（下記「繰り返し実行」） |
-| `/config [get\|set\|unset\|edit\|path ...]` / `/update-config <依頼>` | 設定の表示と変更（`settings_file` に保存してすぐ反映）/ 普通の言葉で設定を変更（1 リクエスト。適用か取り消しを選ぶ。下記「Neovim の中から設定を変更」） |
+| `/config [load <path>\|unload\|reload\|status\|get\|set\|unset\|edit\|path ...]` / `/update-config <依頼>` | プロジェクト一時設定 Overlay（`load`/`unload`/`reload`/`status`）と永続設定（`get`/`set`/`unset`/`edit`/`path`、`settings_file` に保存）/ 普通の言葉で永続設定を変更 |
 | `/delegate <種類> [指示]\|list\|open\|cancel\|detach` | 手で操作する別のチャット向けにサブタスクのバンドルを作る（「サブタスクを別のチャットに任せる」参照。ローカル、リクエストなし） |
 | `/receive [id] [paste\|clipboard\|files]` | 結果を取り込む: 貼り付けたテキストやダウンロードしたファイル。変更はすべてレビュー付き |
 | `/new [default] [指示]` / `/sessions` | 新規セッション: 今のセッションのモデル・役割分担・final check・supervision・effort・承認モードを引き継ぐ（会話は引き継がない）。`/new default` は設定値から始める。後ろに指示を書くと新しいセッションですぐ実行する（`/new パーサーを直して`）ので、別の場所で書いた指示の先頭に `/new` を付けておける / 保存済みセッション一覧 |
@@ -1400,7 +1400,7 @@ terminal = {
 | `:CoagentExp [show\|diff\|note\|compare\|run ...]` | 実験ログ（`/exp` と同じ） |
 | `:CoagentLedger [init\|refresh[!]\|capture\|note\|decision\|finding\|update\|review\|undo\|log\|open\|bundle\|info ...]` | プロジェクト台帳（`/ledger` と同じ） |
 | `:CoagentLoop [間隔] [xN] <プロンプト\|/コマンド>\|stop\|now` | 繰り返し実行（`/loop` と同じ） |
-| `:CoagentConfig [get\|set\|unset\|edit\|path ...]` / `:CoagentUpdateConfig <依頼>` | 設定（`/config` / `/update-config` と同じ） |
+| `:CoagentConfig [load <path>\|unload\|reload\|status\|get\|set\|unset\|edit\|path ...]` / `:CoagentUpdateConfig <依頼>` | 設定・プロジェクト一時設定 Overlay（`/config` / `/update-config` と同じ） |
 | `:CoagentDelegate <種類> [指示]\|list\|open\|cancel\|detach` / `:CoagentReceive [id]` | サブタスクを任せる / 結果を取り込む（`/delegate`、`/receive` と同じ） |
 | `:CoagentPrompt [name] [text]` | プロンプトテンプレートを実行（範囲指定で選択範囲。名前なしなら一覧から選択） |
 | `:CoagentToggle` / `Open` / `Close` | パネル開閉 |
@@ -1769,11 +1769,25 @@ require('coagent').setup({
 | `/config set <パス> <値>` | 保存して反映。値は JSON（`300000`、`true`、`"文字列"`、`["make test"]`）か、そのままの文字列。リストは丸ごと置き換え |
 | `/config unset <パス>` | `setup()` の値 / 既定値に戻す |
 | `/config edit` | ファイルを開く。保存すると読み込み直す（JSON が壊れていれば反映しない） |
+| `/config load <パス>` | ワークスペース内の JSON を非永続の **Project Configuration Overlay（L3）** として一時適用（`settings_file` は変更しない） |
+| `/config reload` | 現在の Overlay JSON を再検証して再読み込み（失敗時は直前の有効な Overlay を維持） |
+| `/config unload` | Overlay を解除して L0〜L2（`setup()` + `settings_file`）へ完全復元 |
+| `/config status` | 永続設定パス、有効な Overlay（パス・SHA-256）、実効設定、およびセッション上書きとの優先関係を表示 |
 | `/update-config <依頼>` | 普通の言葉で。例: `/update-config advisorを claude-sonnet-4.6 にして、監督を strict に`。1 リクエストで、モデルに既定値の説明（`config.lua`）・設定ファイル・いまの値を渡し、`set` / `unset` を提案させます。`パス: 変更前 -> 変更後` を見て「Apply」か「Cancel」を選びます。依頼があいまいなら聞き返します |
 
 パスと型は既定値と照らして確かめます（`limits.max_tokenz` や `ui.width = "wide"` は拒否）。`backend` と `settings_file` は
 ここでは変えられません。確認なしで実行される範囲を変える設定（`mode`・`auto.*`・`judge.*`・`commands.*`・`terminal.*` など）は
 変更案に印を付けます。このファイルを書くのはあなただけで、リポジトリのファイルが書くことはありません。
+
+#### Project Configuration Overlay（`/config load`）
+
+論文再現や比較実験（`off` / `critic` / `critic_loop`、Builder/Critic の Runtime 切替など）向けに、プロジェクト固有の JSON 設定を
+Neovim 再起動や `settings_file` の変更なしに一時適用できます。
+
+- **設定レイヤーの優先順位（右ほど優先）**: `L0 Default` → `L1 setup()` → `L2 settings_file` → **`L3 Project Configuration Overlay`** → `L4 Session Overrides`（`/runtime`・`/finalcheck`・`/model` など。`/new default` でリセット可） → `L5 Task / Node Overrides`
+- **スコープとライフサイクル**: 同一プロジェクト内の新規セッション・再開では維持され、別プロジェクトへの切替や Neovim 終了で自動解除されます。別ファイルを `load` すると置換され、累積マージされません。
+- **セキュリティ制約（明示 allowlist・非緩和原則）**: 自動読み込みは行いません（明示的な `/config load <path.json>` のみ。`.lua` やワークスペース外・symlink 脱出は拒否）。`backend`、`settings_file`、`mode`、`auto.*`、`judge.*`、`runtime.project_policies`、`runtime.allowed_runtimes`、`runtime.*.cmd`/`args`/`enabled`、`usage.dir`、`session.dir` は変更不可。Sandbox・readonly・承認要件・Ledger/Experiment 共有・ハード予算上限の緩和は拒否します。
+- Overlay 適用中は永続設定の編集系（`/config set|unset|edit`・`/update-config`）は `/config unload` を求めます。タスク・Critic Loop・承認待ち・Task Graph の実行中は `load`/`reload`/`unload` を拒否します。
 
 ### render-markdown.nvim
 

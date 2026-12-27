@@ -1308,145 +1308,336 @@ local M = {}
 ---@type table
 M.options = vim.deepcopy(defaults)
 
----@param opts table?
-function M.setup(opts)
-  M.user_opts = opts or {}
-  M.options = vim.tbl_deep_extend('force', vim.deepcopy(defaults), opts or {})
+local function build_base_options(opts, silent, strict_l2, explicit_overrides)
+  opts = opts or {}
+  local built = vim.tbl_deep_extend('force', vim.deepcopy(defaults), opts)
   -- Lists must replace, not merge, so users can shrink them.
-  if opts and opts.auto and opts.auto.allowed_commands then
-    M.options.auto.allowed_commands = opts.auto.allowed_commands
+  if opts.auto and opts.auto.allowed_commands then
+    built.auto.allowed_commands = opts.auto.allowed_commands
   end
-  if opts and opts.notify and opts.notify.on then
-    M.options.notify.on = opts.notify.on
+  if opts.notify and opts.notify.on then
+    built.notify.on = opts.notify.on
   end
-  if opts and opts.skills and opts.skills.paths then
-    M.options.skills.paths = opts.skills.paths
+  if opts.skills and opts.skills.paths then
+    built.skills.paths = opts.skills.paths
   end
-  if opts and opts.commands and opts.commands.allow_prefixes then
-    M.options.commands.allow_prefixes = opts.commands.allow_prefixes
+  if opts.commands and opts.commands.allow_prefixes then
+    built.commands.allow_prefixes = opts.commands.allow_prefixes
   end
-  if opts and opts.commands and opts.commands.rule_env then
-    M.options.commands.rule_env = opts.commands.rule_env
+  if opts.commands and opts.commands.rule_env then
+    built.commands.rule_env = opts.commands.rule_env
   end
-  if opts and opts.judge and opts.judge.allowed_paths then
-    M.options.judge.allowed_paths = opts.judge.allowed_paths
+  if opts.judge and opts.judge.allowed_paths then
+    built.judge.allowed_paths = opts.judge.allowed_paths
   end
-  if opts and opts.judge and opts.judge.instructions then
-    M.options.judge.instructions = opts.judge.instructions
+  if opts.judge and opts.judge.instructions then
+    built.judge.instructions = opts.judge.instructions
   end
-  if opts and opts.roles and opts.roles.advisor and opts.roles.advisor.critical_globs then
-    M.options.roles.advisor.critical_globs = opts.roles.advisor.critical_globs
+  if opts.roles and opts.roles.advisor and opts.roles.advisor.critical_globs then
+    built.roles.advisor.critical_globs = opts.roles.advisor.critical_globs
   end
-  local sup = (M.options.roles or {}).supervision
-  if sup ~= nil and not require('coagent.agent.roles').valid_supervision(sup) then
-    vim.notify(string.format("[coagent] roles.supervision = %q is not 'light' | 'standard' | 'strict'; 'standard' is used", tostring(sup)), vim.log.levels.WARN)
-  end
-  local fc = (M.options.roles or {}).final_check
-  if not require('coagent.agent.roles').valid_final_check(fc) then
-    vim.notify(string.format("[coagent] roles.final_check = %q is not 'off' | 'gate' | 'critic'; 'off' is used", tostring(fc)), vim.log.levels.WARN)
-  end
-  local rgm = ((M.options.roles or {}).review_gate or {}).mode
-  if not require('coagent.agent.review_gate').valid_mode(rgm) then
-    vim.notify(string.format("[coagent] roles.review_gate.mode = %q is not 'auto' | 'edits_only' | 'always'; 'auto' is used", tostring(rgm)), vim.log.levels.WARN)
-  end
-  local pd = (M.options.roles or {}).prompt_director
-  if type(pd) == 'table' then
-    local PD = require('coagent.agent.prompt_director')
-    if pd.mode ~= nil and not PD.valid_mode(pd.mode) then
-      vim.notify(string.format("[coagent] roles.prompt_director.mode = %q is not 'auto' | 'review'; 'auto' is used", tostring(pd.mode)), vim.log.levels.WARN)
+  if not silent then
+    local sup = (built.roles or {}).supervision
+    if sup ~= nil and not require('coagent.agent.roles').valid_supervision(sup) then
+      vim.notify(string.format("[coagent] roles.supervision = %q is not 'light' | 'standard' | 'strict'; 'standard' is used", tostring(sup)), vim.log.levels.WARN)
     end
-    if pd.on_error ~= nil and not PD.valid_on_error(pd.on_error) then
-      vim.notify(string.format("[coagent] roles.prompt_director.on_error = %q is not 'passthrough' | 'stop'; 'passthrough' is used", tostring(pd.on_error)), vim.log.levels.WARN)
+    local fc = (built.roles or {}).final_check
+    if not require('coagent.agent.roles').valid_final_check(fc) then
+      vim.notify(string.format("[coagent] roles.final_check = %q is not 'off' | 'gate' | 'critic' | 'critic_loop'; 'off' is used", tostring(fc)), vim.log.levels.WARN)
+    end
+    local rgm = ((built.roles or {}).review_gate or {}).mode
+    if not require('coagent.agent.review_gate').valid_mode(rgm) then
+      vim.notify(string.format("[coagent] roles.review_gate.mode = %q is not 'auto' | 'edits_only' | 'always'; 'auto' is used", tostring(rgm)), vim.log.levels.WARN)
+    end
+    local pd = (built.roles or {}).prompt_director
+    if type(pd) == 'table' then
+      local PD = require('coagent.agent.prompt_director')
+      if pd.mode ~= nil and not PD.valid_mode(pd.mode) then
+        vim.notify(string.format("[coagent] roles.prompt_director.mode = %q is not 'auto' | 'review'; 'auto' is used", tostring(pd.mode)), vim.log.levels.WARN)
+      end
+      if pd.on_error ~= nil and not PD.valid_on_error(pd.on_error) then
+        vim.notify(string.format("[coagent] roles.prompt_director.on_error = %q is not 'passthrough' | 'stop'; 'passthrough' is used", tostring(pd.on_error)), vim.log.levels.WARN)
+      end
+    end
+    local res_cfg = built.research
+    if type(res_cfg) == 'table' and res_cfg.granularity ~= nil then
+      local Research = require('coagent.agent.research')
+      if not Research.valid_granularity(res_cfg.granularity) then
+        vim.notify(string.format("[coagent] research.granularity = %q is not 'advisory' | 'planning' | 'execution' | 'iterative'; 'advisory' is used", tostring(res_cfg.granularity)), vim.log.levels.WARN)
+      end
+    end
+    local rt_cfg = built.routing
+    if type(rt_cfg) == 'table' and rt_cfg.mode ~= nil then
+      local ModelRouter = require('coagent.agent.model_router')
+      if not ModelRouter.valid_mode(rt_cfg.mode) then
+        vim.notify(string.format("[coagent] routing.mode = %q is not 'disabled' | 'observe' | 'recommend' | 'evaluate' | 'adaptive'; 'disabled' is used", tostring(rt_cfg.mode)), vim.log.levels.WARN)
+      end
     end
   end
-  local res_cfg = M.options.research
-  if type(res_cfg) == 'table' and res_cfg.granularity ~= nil then
-    local Research = require('coagent.agent.research')
-    if not Research.valid_granularity(res_cfg.granularity) then
-      vim.notify(string.format("[coagent] research.granularity = %q is not 'advisory' | 'planning' | 'execution' | 'iterative'; 'advisory' is used", tostring(res_cfg.granularity)), vim.log.levels.WARN)
-    end
+  if opts.routing and opts.routing.candidates then
+    built.routing.candidates = opts.routing.candidates
   end
-  local rt_cfg = M.options.routing
-  if type(rt_cfg) == 'table' and rt_cfg.mode ~= nil then
-    local ModelRouter = require('coagent.agent.model_router')
-    if not ModelRouter.valid_mode(rt_cfg.mode) then
-      vim.notify(string.format("[coagent] routing.mode = %q is not 'disabled' | 'observe' | 'recommend' | 'evaluate' | 'adaptive'; 'disabled' is used", tostring(rt_cfg.mode)), vim.log.levels.WARN)
-    end
+  if opts.routing and opts.routing.allowed_models then
+    built.routing.allowed_models = opts.routing.allowed_models
   end
-  if opts and opts.routing and opts.routing.candidates then
-    M.options.routing.candidates = opts.routing.candidates
+  if opts.runtime and opts.runtime.allowed_runtimes then
+    built.runtime.allowed_runtimes = opts.runtime.allowed_runtimes
   end
-  if opts and opts.routing and opts.routing.allowed_models then
-    M.options.routing.allowed_models = opts.routing.allowed_models
+  if opts.runtime and opts.runtime.codex and opts.runtime.codex.args then
+    built.runtime.codex.args = opts.runtime.codex.args
   end
-  if opts and opts.runtime and opts.runtime.allowed_runtimes then
-    M.options.runtime.allowed_runtimes = opts.runtime.allowed_runtimes
+  if opts.auto and opts.auto.protected_globs then
+    built.auto.protected_globs = opts.auto.protected_globs
   end
-  if opts and opts.runtime and opts.runtime.codex and opts.runtime.codex.args then
-    M.options.runtime.codex.args = opts.runtime.codex.args
+  if opts.auto and opts.auto.deletable_globs then
+    built.auto.deletable_globs = opts.auto.deletable_globs
   end
-  if opts and opts.auto and opts.auto.protected_globs then
-    M.options.auto.protected_globs = opts.auto.protected_globs
+  if opts.delegate and opts.delegate.env_commands then
+    built.delegate.env_commands = opts.delegate.env_commands
   end
-  if opts and opts.auto and opts.auto.deletable_globs then
-    M.options.auto.deletable_globs = opts.auto.deletable_globs
+  if opts.terminal and opts.terminal.local_commands then
+    built.terminal.local_commands = opts.terminal.local_commands
   end
-  if opts and opts.delegate and opts.delegate.env_commands then
-    M.options.delegate.env_commands = opts.delegate.env_commands
+  if opts.ledger and opts.ledger.exclude_dirs then
+    built.ledger.exclude_dirs = opts.ledger.exclude_dirs
   end
-  if opts and opts.terminal and opts.terminal.local_commands then
-    M.options.terminal.local_commands = opts.terminal.local_commands
-  end
-  if opts and opts.ledger and opts.ledger.exclude_dirs then
-    M.options.ledger.exclude_dirs = opts.ledger.exclude_dirs
-  end
-  local target = (M.options.commands or {}).target
+  local target = (built.commands or {}).target
   if target ~= nil and target ~= 'terminal' and target ~= 'local' then
-    vim.notify(string.format("[coagent] commands.target = %q is not 'terminal' | 'local'; 'terminal' is used", tostring(target)), vim.log.levels.WARN)
-    M.options.commands.target = 'terminal'
+    if not silent then
+      vim.notify(string.format("[coagent] commands.target = %q is not 'terminal' | 'local'; 'terminal' is used", tostring(target)), vim.log.levels.WARN)
+    end
+    built.commands.target = 'terminal'
   end
   for _, k in ipairs({ 'commands', 'exclude', 'metrics', 'metric_prefixes', 'patterns', 'log_files', 'lower_is_better', 'neutral', 'columns' }) do
-    if opts and opts.experiments and opts.experiments[k] then
-      M.options.experiments[k] = opts.experiments[k]
+    if opts.experiments and opts.experiments[k] then
+      built.experiments[k] = opts.experiments[k]
     end
   end
-  local Roles = require('coagent.agent.roles')
-  local function check(path, v)
-    if not Roles.valid_effort(v) then
-      vim.notify(
-        string.format("[coagent] %s = %q is not a reasoning effort (%s | 'off'); it is ignored", path, tostring(v), table.concat(Roles.EFFORTS, ' | ')),
-        vim.log.levels.WARN
-      )
+  if not silent then
+    local Roles = require('coagent.agent.roles')
+    local function check(path, v)
+      if not Roles.valid_effort(v) then
+        vim.notify(
+          string.format("[coagent] %s = %q is not a reasoning effort (%s | 'off'); it is ignored", path, tostring(v), table.concat(Roles.EFFORTS, ' | ')),
+          vim.log.levels.WARN
+        )
+      end
+    end
+    local loc = (built.delegate or {}).location
+    if loc ~= nil and loc ~= 'repo' and loc ~= 'home' and loc ~= 'state' then
+      vim.notify(string.format("[coagent] delegate.location = %q is not 'repo' | 'home' | 'state'; 'repo' is used", tostring(loc)), vim.log.levels.WARN)
+    end
+    check('reasoning_effort', built.reasoning_effort)
+    for _, role in ipairs(Roles.ROLES) do
+      check('roles.' .. role .. '_effort', (built.roles or {})[role .. '_effort'])
+    end
+    local pd = (built.roles or {}).prompt_director
+    if type(pd) == 'table' and pd.effort ~= nil then
+      check('roles.prompt_director.effort', pd.effort)
     end
   end
-  local loc = (M.options.delegate or {}).location
-  if loc ~= nil and loc ~= 'repo' and loc ~= 'home' and loc ~= 'state' then
-    vim.notify(string.format("[coagent] delegate.location = %q is not 'repo' | 'home' | 'state'; 'repo' is used", tostring(loc)), vim.log.levels.WARN)
-  end
-  check('reasoning_effort', M.options.reasoning_effort)
-  for _, role in ipairs(Roles.ROLES) do
-    check('roles.' .. role .. '_effort', (M.options.roles or {})[role .. '_effort'])
-  end
-  if type(pd) == 'table' and pd.effort ~= nil then
-    check('roles.prompt_director.effort', pd.effort)
-  end
-  -- /config set, /update-config: saved settings on top of opts
+  -- L2: saved persistent settings on top of L0 + L1
   local Settings = require('coagent.agent.settings')
-  M.overrides = Settings.read(M.options)
-  Settings.apply(M.options, M.overrides)
+  local overrides, rerr
+  if explicit_overrides ~= nil then
+    overrides = vim.deepcopy(explicit_overrides)
+  elseif strict_l2 then
+    overrides, rerr = Settings.read_strict(built)
+    if not overrides then
+      return nil, nil, rerr
+    end
+  else
+    overrides = Settings.read(built)
+  end
+  Settings.apply(built, overrides)
+  return built, overrides, nil
+end
+
+--- Pre-validate derived component invariants (Workspace globs, Permission mode)
+--- on a candidate config before committing to disk or memory.
+---@param candidate table
+---@return boolean ok, string? err
+local function validate_derived_config(candidate)
+  local Workspace = require('coagent.tools.workspace')
+  local auto_cfg = type(candidate.auto) == 'table' and candidate.auto or {}
+  local ok_p, perr = Workspace.compile_globs(auto_cfg.protected_globs, 'auto.protected_globs')
+  if not ok_p then
+    return false, perr
+  end
+  local ok_w, werr = Workspace.compile_globs(auto_cfg.writable_globs, 'auto.writable_globs')
+  if not ok_w then
+    return false, werr
+  end
+  if candidate.mode ~= nil then
+    local Permissions = require('coagent.agent.permissions')
+    local m = candidate.mode == 'read-only' and 'readonly' or candidate.mode
+    if not vim.tbl_contains(Permissions.MODES, m) then
+      return false, 'unknown permission mode: ' .. tostring(candidate.mode)
+    end
+  end
+  return true, nil
+end
+
+--- Prepare a validated candidate options table from explicit L2 `overrides`
+--- (without reading or writing disk), checking Busy Guard, Workspace glob
+--- compilation, and Permission mode invariants.
+--- Used by `Settings.commit()` to guarantee pre-write validation & atomic commit.
+---@param overrides table
+---@param opts {ctrl:Coagent.Controller?, force:boolean?}?
+---@return table? prepared, string? err
+function M.prepare_overrides(overrides, opts)
+  opts = opts or {}
+  local ok_ov, Overlay = pcall(require, 'coagent.agent.config_overlay')
+  local ctrl = opts.ctrl
+  if not ctrl then
+    local app = package.loaded['coagent']
+    if app and type(app.active_controller) == 'function' then
+      ctrl = app.active_controller()
+    end
+  end
+  if not opts.force and ok_ov and Overlay.check_idle and ctrl then
+    local ok_idle, ierr = Overlay.check_idle(ctrl)
+    if not ok_idle then
+      return nil, ierr
+    end
+  end
+  local base, ov_copy, rerr = build_base_options(M.user_opts or {}, false, true, overrides)
+  if not base then
+    return nil, rerr
+  end
+  local ok_der, derr = validate_derived_config(base)
+  if not ok_der then
+    return nil, derr
+  end
+  return {
+    candidate = base,
+    overrides = ov_copy,
+    ctrl = ctrl,
+  }, nil
+end
+
+--- Commit a pre-validated candidate from `M.prepare_overrides()` atomically in
+--- place (preserving `M.options` table identity) and re-sync Controller state.
+---@param prepared {candidate:table, overrides:table, ctrl:Coagent.Controller?}
+---@return table options
+function M.commit_prepared(prepared)
+  local live = M.options
+  M.overrides = prepared.overrides
+  if live and live ~= prepared.candidate then
+    require('coagent.agent.settings').sync(live, prepared.candidate)
+    M.options = live
+  else
+    M.options = prepared.candidate
+  end
+  local ok_ov, Overlay = pcall(require, 'coagent.agent.config_overlay')
+  if ok_ov and Overlay.sync_controller and prepared.ctrl then
+    Overlay.sync_controller(prepared.ctrl)
+  end
   return M.options
 end
 
---- Rebuild the options from setup() opts + the settings file, keeping the
---- same tables (modules hold references to them).
-function M.reload()
-  local live = M.options
-  M.setup(M.user_opts or {})
-  if live and live ~= M.options then
-    require('coagent.agent.settings').sync(live, M.options)
-    M.options = live
+--- Build a fresh copy of L0 (defaults) + L1 (setup opts) + L2 (settings_file)
+--- without mutating `M.options` or applying any L3 Project Configuration Overlay.
+--- Fails cleanly (returns `nil, nil, err`) if `settings_file` exists but is
+--- unreadable or corrupted, so L2 restrictions are never silently dropped.
+---@param opts table?
+---@return table? base_options, table? overrides, string? err
+function M.build_base(opts)
+  return build_base_options(opts or M.user_opts or {}, true, true)
+end
+
+---@param opts table?
+function M.setup(opts)
+  M.user_opts = opts or {}
+  -- Fresh setup() clears any prior in-process L3 Project Configuration Overlay.
+  local ok_ov, Overlay = pcall(require, 'coagent.agent.config_overlay')
+  if ok_ov and Overlay.reset then
+    Overlay.reset()
   end
+  M.options, M.overrides = build_base_options(M.user_opts, false, false)
   return M.options
+end
+
+--- Rebuild the options from setup() opts + the settings file (+ re-validated
+--- active L3 Project Configuration Overlay when present), keeping the exact
+--- same table references (modules hold references to `config.options`).
+--- Unified lifecycle:
+---   1. Busy guard (refuses mid-flight mutation while task/graph/loop/approval active)
+---   2. Strict L2 build + L3 overlay validation (keeps previous live config on failure)
+---   3. Atomic in-place sync (`Settings.sync`)
+---   4. Re-sync derived Controller components (`Overlay.sync_controller`)
+---@param opts {ctrl:Coagent.Controller?, force:boolean?}?
+---@return table options, string? err
+function M.reload(opts)
+  opts = opts or {}
+  local live = M.options
+  local ok_ov, Overlay = pcall(require, 'coagent.agent.config_overlay')
+  local ctrl = opts.ctrl
+  if not ctrl then
+    local app = package.loaded['coagent']
+    if app and type(app.active_controller) == 'function' then
+      ctrl = app.active_controller()
+    end
+  end
+  if not opts.force and ok_ov and Overlay.check_idle and ctrl then
+    local ok_idle, ierr = Overlay.check_idle(ctrl)
+    if not ok_idle then
+      vim.notify(
+        string.format('[coagent] Could not reload settings while busy (%s); keeping previous configuration.', tostring(ierr)),
+        vim.log.levels.WARN
+      )
+      return live, ierr
+    end
+  end
+  local base, overrides, rerr = build_base_options(M.user_opts or {}, false, true)
+  if not base then
+    vim.notify(
+      string.format('[coagent] Could not reload settings (%s); keeping previous configuration.', tostring(rerr)),
+      vim.log.levels.ERROR
+    )
+    return live, rerr
+  end
+  local ok_der, derr = validate_derived_config(base)
+  if not ok_der then
+    vim.notify(
+      string.format('[coagent] Could not reload settings (%s); keeping previous configuration.', tostring(derr)),
+      vim.log.levels.ERROR
+    )
+    return live, derr
+  end
+  local candidate = base
+  local unloaded_ov, unload_err = nil, nil
+  if ok_ov and Overlay.is_active and Overlay.is_active() then
+    local ov = Overlay.get()
+    local ok_val, verr = Overlay.validate(ov.data, base, {
+      workspace_root = ov.workspace_root,
+      readonly = (ctrl and ctrl.effective_readonly and ctrl:effective_readonly()) or (base.mode == 'readonly'),
+    })
+    if ok_val then
+      candidate = vim.deepcopy(base)
+      Overlay.apply(candidate, ov.data)
+    else
+      unloaded_ov, unload_err = ov, verr
+    end
+  end
+  M.overrides = overrides
+  if unloaded_ov then
+    Overlay.reset()
+    vim.notify(
+      string.format('[coagent] Configuration overlay (%s) unloaded after reload: %s', tostring(unloaded_ov.display_path), tostring(unload_err)),
+      vim.log.levels.WARN
+    )
+  end
+  if live and live ~= candidate then
+    require('coagent.agent.settings').sync(live, candidate)
+    M.options = live
+  else
+    M.options = candidate
+  end
+  if ok_ov and Overlay.sync_controller and ctrl then
+    Overlay.sync_controller(ctrl)
+  end
+  return M.options, nil
 end
 
 function M.defaults()

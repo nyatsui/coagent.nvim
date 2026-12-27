@@ -35,17 +35,67 @@ function M.path(options)
   return vim.fn.stdpath('state') .. '/coagent/settings.json'
 end
 
+local EMPTY_DICT_MT = getmetatable(vim.empty_dict())
+
+local function is_json_object(t)
+  if type(t) ~= 'table' then
+    return false
+  end
+  if next(t) == nil then
+    -- Decoded `{}` has empty_dict metatable; decoded `[]` has nil metatable.
+    return EMPTY_DICT_MT ~= nil and getmetatable(t) == EMPTY_DICT_MT
+  end
+  return not (vim.islist or vim.tbl_islist)(t)
+end
+
+--- Strict reader that distinguishes a genuinely absent file (`ENOENT`) from
+--- stat/permission/I/O failures, empty truncated files, non-object JSON, or
+--- corrupted `settings_file`.
+--- Used by Configuration Overlay, `config.reload()`, and `Settings.commit()`
+--- so L2 restrictions are NEVER silently dropped on transient errors.
+---@param options table?
+---@return table? overrides, string? err
+function M.read_strict(options)
+  local path = M.path(options)
+  if not path then
+    return {}, nil
+  end
+  local st, stat_err, stat_code = vim.uv.fs_stat(path)
+  if not st then
+    local is_enoent = (stat_code == 'ENOENT')
+      or (type(stat_err) == 'string' and stat_err:match('^ENOENT') ~= nil)
+    if is_enoent then
+      return {}, nil
+    end
+    return nil, string.format(
+      'could not stat persistent settings file %s: %s',
+      vim.fn.fnamemodify(path, ':~'),
+      tostring(stat_err or stat_code or 'unknown error')
+    )
+  end
+  if st.type ~= 'file' then
+    return nil, string.format('persistent settings path %s is not a regular file', vim.fn.fnamemodify(path, ':~'))
+  end
+  local raw = util.read_file(path)
+  if not raw then
+    return nil, string.format('could not read persistent settings file %s', vim.fn.fnamemodify(path, ':~'))
+  end
+  if vim.trim(raw) == '' then
+    return nil, string.format('persistent settings file %s is empty (expected a JSON object such as "{}")', vim.fn.fnamemodify(path, ':~'))
+  end
+  local ok, data = pcall(vim.json.decode, raw, { luanil = { object = true, array = true } })
+  if not ok or not is_json_object(data) then
+    return nil, string.format('persistent settings file %s is not a valid JSON object', vim.fn.fnamemodify(path, ':~'))
+  end
+  return data, nil
+end
+
 ---@param options table?
 ---@return table overrides (nested, like setup() opts)
 function M.read(options)
-  local path = M.path(options)
-  local raw = path and util.read_file(path)
-  if not raw or vim.trim(raw) == '' then
-    return {}
-  end
-  local ok, data = pcall(vim.json.decode, raw, { luanil = { object = true, array = true } })
-  if not ok or type(data) ~= 'table' then
-    vim.notify('[coagent] ' .. vim.fn.fnamemodify(path, ':~') .. ' is not valid JSON; its settings are ignored', vim.log.levels.WARN)
+  local data, err = M.read_strict(options)
+  if not data then
+    vim.notify('[coagent] ' .. tostring(err) .. '; its settings are ignored', vim.log.levels.WARN)
     return {}
   end
   return data
@@ -133,8 +183,11 @@ function M.write(options, data)
   end
   vim.fn.mkdir(vim.fs.dirname(path), 'p')
   local ok, err = util.write_file(path, M.encode(data) .. '\n', FILE_MODE)
+  if not ok then
+    return false, err
+  end
   pcall(vim.uv.fs_chmod, path, FILE_MODE)
-  return ok, err
+  return true, nil
 end
 
 ------------------------------------------------------------------------------
@@ -305,26 +358,58 @@ end
 
 --- Save and apply changes (validated first; nothing is written on error).
 ---@param changes Coagent.SettingsChange[]
+---@param opts {ctrl:Coagent.Controller?}?
 ---@return boolean ok, string? err
-function M.commit(changes)
+function M.commit(changes, opts)
+  local ok_ov, Overlay = pcall(require, 'coagent.agent.config_overlay')
+  if ok_ov and Overlay.is_active and Overlay.is_active() then
+    local ov = Overlay.get and Overlay.get() or nil
+    return false, string.format(
+      'cannot modify persistent settings while a configuration overlay (%s) is active (run /config unload first)',
+      tostring(ov and ov.display_path or '?')
+    )
+  end
+  local ctrl = opts and opts.ctrl
+  if not ctrl then
+    local app = package.loaded['coagent']
+    if app and type(app.active_controller) == 'function' then
+      ctrl = app.active_controller()
+    end
+  end
+  if ok_ov and Overlay.check_idle and ctrl then
+    local ok_idle, ierr = Overlay.check_idle(ctrl)
+    if not ok_idle then
+      return false, ierr
+    end
+  end
   local config = require('coagent.config')
-  local data = M.read(config.options)
+  local data, rerr = M.read_strict(config.options)
+  if not data then
+    return false, rerr
+  end
+  local candidate_data = vim.deepcopy(data)
   for _, ch in ipairs(changes) do
     local parts, err = M.validate(ch.path, ch.value)
     if not parts then
       return false, err
     end
     if ch.value == nil then
-      unset_in(data, parts)
+      unset_in(candidate_data, parts)
     else
-      set_in(data, parts, vim.deepcopy(ch.value))
+      set_in(candidate_data, parts, vim.deepcopy(ch.value))
     end
   end
-  local ok, err = M.write(config.options, data)
+  -- Build & validate the full candidate in memory BEFORE touching disk so a
+  -- post-write reload error can never leave disk and memory out of sync.
+  local prepared, perr = config.prepare_overrides(candidate_data, { ctrl = ctrl })
+  if not prepared then
+    return false, perr
+  end
+  local ok, err = M.write(config.options, candidate_data)
   if not ok then
     return false, err
   end
-  config.reload()
+  config.commit_prepared(prepared)
   return true
 end
 

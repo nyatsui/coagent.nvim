@@ -507,7 +507,7 @@ input history (`<C-p>`/`<C-n>`) like normal prompts.
 | `/exp [show\|diff\|note\|compare\|run\|watch\|unwatch ...]` | Experiment log: table, details, diff, notes, Markdown comparison, record a run (local, no request); hand a running `/exp run` to the agent for monitoring (see "Experiment log") |
 | `/ledger [init\|refresh[!]\|capture\|note\|decision\|finding\|update\|review\|undo\|log\|open\|bundle\|info ...]` | Project ledger: open the files, generate / refresh the overview, capture methods / decisions / findings from the chat, code and docs, notes, review updates of sections you edited, undo (see "Project ledger"; only init / refresh / capture / update send a request) |
 | `/loop [interval] [xN] <prompt\|/command>\|stop\|now` | Run a prompt or command again and again: every interval, or self-paced by the agent (see "Loops") |
-| `/config [get\|set\|unset\|edit\|path ...]` / `/update-config <request>` | Show and change settings (saved in `settings_file`, applied at once) / change them in plain words (one request; you apply or cancel; see "Changing settings from inside Neovim") |
+| `/config [load <path>\|unload\|reload\|status\|get\|set\|unset\|edit\|path ...]` / `/update-config <request>` | Project configuration overlay (`load`/`unload`/`reload`/`status`, non-persistent JSON) & persistent settings (`get`/`set`/`unset`/`edit`/`path`, saved in `settings_file`) / change persistent settings in plain words |
 | `/delegate <kind> [instruction]\|list\|open\|cancel\|detach` | Bundle a subtask for another chat you operate (see "Delegating subtasks"; local, no request) |
 | `/receive [id] [paste\|clipboard\|files]` | Import its result: pasted text and/or downloaded files, every change reviewed |
 | `/new [default] [task]` / `/sessions` | New session: it keeps the model, roles, final check, supervision, effort and permission mode of the current one (not the conversation); `/new default` starts from the config. A task after them is sent in the new session right away (`/new fix the parser`), so an instruction written elsewhere can start with `/new` / saved sessions |
@@ -1461,7 +1461,7 @@ terminal = {
 | `:CoagentExp [show\|diff\|note\|compare\|run ...]` | Experiment log (same as `/exp`) |
 | `:CoagentLedger [init\|refresh[!]\|capture\|note\|decision\|finding\|update\|review\|undo\|log\|open\|bundle\|info ...]` | Project ledger (same as `/ledger`) |
 | `:CoagentLoop [interval] [xN] <prompt\|/command>\|stop\|now` | Loops (same as `/loop`) |
-| `:CoagentConfig [get\|set\|unset\|edit\|path ...]` / `:CoagentUpdateConfig <request>` | Settings (same as `/config` / `/update-config`) |
+| `:CoagentConfig [load <path>\|unload\|reload\|status\|get\|set\|unset\|edit\|path ...]` / `:CoagentUpdateConfig <request>` | Settings & project configuration overlay (same as `/config` / `/update-config`) |
 | `:CoagentDelegate <kind> [instruction]\|list\|open\|cancel\|detach` / `:CoagentReceive [id]` | Delegate a subtask / import its result (same as `/delegate`, `/receive`) |
 | `:CoagentPrompt [name] [text]` | Run a prompt template (a range attaches the selection; no name = pick from a list) |
 | `:CoagentToggle` / `Open` / `Close` | Toggle / open / close the panel |
@@ -1839,11 +1839,25 @@ and highlights after a restart).
 | `/config set <path> <value>` | Save and apply: the value is JSON (`300000`, `true`, `"text"`, `["make test"]`) or plain text. Lists replace the whole list |
 | `/config unset <path>` | Back to the `setup()` / default value |
 | `/config edit` | Open the file; saving it reloads the settings (invalid JSON is not applied) |
+| `/config load <path>` | Load a workspace-contained JSON file as a temporary **Project Configuration Overlay** (L3) without modifying `settings_file` |
+| `/config reload` | Re-read and re-validate the active overlay JSON file (preserves the previous valid overlay on failure) |
+| `/config unload` | Unload the active overlay and restore L0–L2 (`setup()` + `settings_file`) cleanly |
+| `/config status` | Show persistent settings path, active overlay path + SHA-256, effective configuration, and any session overrides shadowing the overlay |
 | `/update-config <request>` | In plain words, e.g. `/update-config advisorを claude-sonnet-4.6 にして、監督を strict に`. ONE request: the model gets the documented defaults (`config.lua`), your settings file and the current values, and proposes `set` / `unset`; you see `path: old -> new` and choose Apply or Cancel. It asks back when the request is ambiguous |
 
 Paths and types are checked against the defaults (`limits.max_tokenz` or `ui.width = "wide"` are rejected); `backend`
 and `settings_file` cannot be set here. Changes to what runs without asking (`mode`, `auto.*`, `judge.*`, `commands.*`,
 `terminal.*`, ...) are marked in the preview. Only you write the file — repository files never do.
+
+#### Project Configuration Overlay (`/config load`)
+
+For reproducible experiments (paper reproductions, `off` / `critic` / `critic_loop` comparisons, runtime/model switching),
+you can keep project-specific JSON files in your repo and apply one temporarily without editing `settings_file` or restarting Neovim:
+
+- **Layer precedence (highest wins)**: `L0 Default` → `L1 setup()` → `L2 settings_file` → **`L3 Project Configuration Overlay`** → `L4 Session Overrides` (`/runtime`, `/finalcheck`, `/model`, reset with `/new default`) → `L5 Task / Node Overrides`.
+- **Workspace-scoped & non-persistent**: maintained across `/new` and session resumes within the same project; automatically unloaded on switching to another workspace or exiting Neovim; loading a new overlay replaces the previous one (no accumulation).
+- **Security constraints (explicit allowlist, non-weakening)**: never auto-loaded (explicit `/config load <path.json>` required; `.lua`/non-JSON and outside-workspace/symlink paths are rejected); cannot modify `backend`, `settings_file`, `mode`, `auto.*`, `judge.*`, `runtime.project_policies`, `runtime.allowed_runtimes`, `runtime.*.cmd`/`args`/`enabled`, `usage.dir`, `session.dir`; cannot weaken sandboxes, `strict_readonly_orchestration`, `confirm_external_context`, `share_ledger`/`share_experiments`, or hard token/credit/monthly/step budgets.
+- While an overlay is active, persistent edits (`/config set|unset|edit`, `/update-config`) require `/config unload` first, and overlay mutations are rejected while any task, Critic Loop, approval wait, or Task Graph is active.
 
 ### render-markdown.nvim
 

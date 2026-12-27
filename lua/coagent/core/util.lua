@@ -515,7 +515,9 @@ function M.read_file(path)
   return data
 end
 
---- Write a file atomically (temp file + rename) preserving permissions.
+--- Write a file atomically (temp file + verified write/close/chmod + rename)
+--- preserving permissions. Cleans up the temporary file and leaves any existing
+--- target file untouched on failure.
 ---@param path string
 ---@param data string
 ---@param mode integer?
@@ -523,7 +525,10 @@ end
 function M.write_file(path, data, mode)
   local dir = vim.fs.dirname(path)
   if dir and vim.fn.isdirectory(dir) == 0 then
-    vim.fn.mkdir(dir, 'p')
+    local ok_mk = vim.fn.mkdir(dir, 'p')
+    if ok_mk == 0 and vim.fn.isdirectory(dir) == 0 then
+      return false, 'could not create directory: ' .. tostring(dir)
+    end
   end
   local stat = vim.uv.fs_stat(path)
   local tmp = path .. '.coagent.' .. M.uuid():sub(1, 8) .. '.tmp'
@@ -531,13 +536,27 @@ function M.write_file(path, data, mode)
   if not fd then
     return false, err
   end
-  fd:write(data)
-  fd:close()
-  vim.uv.fs_chmod(tmp, stat and stat.mode % 4096 or mode or 420)
-  local ok, rerr = vim.uv.fs_rename(tmp, path)
-  if not ok then
+  local ok_w, werr = fd:write(data)
+  if not ok_w then
+    pcall(function() fd:close() end)
     os.remove(tmp)
-    return false, rerr
+    return false, tostring(werr or 'write failed')
+  end
+  local ok_c, cerr = fd:close()
+  if not ok_c then
+    os.remove(tmp)
+    return false, tostring(cerr or 'close failed')
+  end
+  local target_mode = stat and (stat.mode % 4096) or mode or 420
+  local ok_ch, cherr = vim.uv.fs_chmod(tmp, target_mode)
+  if not ok_ch then
+    os.remove(tmp)
+    return false, tostring(cherr or 'chmod failed')
+  end
+  local ok_rn, rerr = vim.uv.fs_rename(tmp, path)
+  if not ok_rn then
+    os.remove(tmp)
+    return false, tostring(rerr or 'rename failed')
   end
   return true
 end

@@ -364,9 +364,17 @@ M.COMMANDS = {
   },
   {
     name = 'config',
-    args = '[get|set|unset|edit|path ...]',
-    desc = 'Settings changed here (saved in settings_file, applied at once): show, get, set, unset, edit',
-    complete = { 'get', 'set', 'unset', 'edit', 'path' },
+    args = '[load <path>|unload|reload|status|get|set|unset|edit|path ...]',
+    desc = 'Project configuration overlay (load/unload/reload/status) and persistent settings (get/set/unset/edit/path)',
+    complete = { 'load', 'unload', 'reload', 'status', 'get', 'set', 'unset', 'edit', 'path' },
+    complete_arg = function(sub, argp)
+      if sub == 'load' then
+        local ok_c, c = pcall(app().controller)
+        local ws_root = ok_c and c and c.ws and c.ws.root or vim.fn.getcwd()
+        return require('coagent.agent.config_overlay').complete_paths(ws_root, argp)
+      end
+      return {}
+    end,
     run = function(arg)
       return app().config_cmd(arg)
     end,
@@ -652,6 +660,17 @@ function M.complete(before)
       end
     end
     return #before - #argp, items
+  end
+  local name2, sub2, argp2 = before:match('^/(%a[%w_-]*)%s+(%S+)%s+(%S*)$')
+  local cmd2 = name2 and M.get(name2)
+  if cmd2 and type(cmd2.complete_arg) == 'function' then
+    local items = {}
+    for _, a in ipairs(cmd2.complete_arg(sub2, argp2) or {}) do
+      if vim.startswith(a, argp2) then
+        table.insert(items, { word = a, menu = '/' .. name2 .. ' ' .. sub2 })
+      end
+    end
+    return #before - #argp2, items
   end
   return nil, {}
 end

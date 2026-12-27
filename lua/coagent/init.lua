@@ -56,6 +56,8 @@ end
 -- Setup
 ------------------------------------------------------------------------------
 
+local root
+
 ---@param opts table?
 function M.setup(opts)
   config.setup(opts)
@@ -114,6 +116,42 @@ function M.setup(opts)
     vim.keymap.set('x', inline, ':CoagentInline<CR>', { desc = 'Coagent: inline edit of the selection' })
     vim.keymap.set('n', inline, '<cmd>CoagentInline<CR>', { desc = 'Coagent: inline edit of the current line' })
   end
+
+  -- Automatically unload any workspace-scoped L3 configuration overlay when
+  -- switching to a different project directory (`:cd`, `:tcd`).
+  -- Ignores window-local `:lcd` when a controller owns its workspace and never
+  -- mutates `config.options` mid-flight while a task/loop/approval is active.
+  local ov_grp = vim.api.nvim_create_augroup('coagent_config_overlay_ws', { clear = true })
+  vim.api.nvim_create_autocmd('DirChanged', {
+    group = ov_grp,
+    callback = function()
+      local ok_ov, Overlay = pcall(require, 'coagent.agent.config_overlay')
+      if not (ok_ov and Overlay.is_active()) then
+        return
+      end
+      local scope = vim.v.event and vim.v.event.scope
+      if scope == 'window' and state.controller and state.controller.ws and state.controller.ws.root then
+        return
+      end
+      local ev_cwd = vim.v.event and type(vim.v.event.cwd) == 'string' and vim.v.event.cwd ~= '' and vim.v.event.cwd or nil
+      local new_root = root(ev_cwd)
+      local unloaded, prev, blocked_err = Overlay.ensure_workspace(new_root, state.controller)
+      if unloaded and prev then
+        if state.controller then
+          state.controller:notice('info', string.format('Configuration overlay (%s) unloaded after switching workspace.', tostring(prev.display_path)))
+        end
+        if state.view then
+          state.view:refresh_bar()
+        end
+      elseif blocked_err and state.controller then
+        local ov = Overlay.get()
+        state.controller:notice(
+          'warn',
+          string.format('Workspace directory changed while busy; configuration overlay (%s) remains active until the current run finishes.', tostring(ov and ov.display_path or '?'))
+        )
+      end
+    end,
+  })
 end
 
 local function ensure_setup()
@@ -170,9 +208,9 @@ function M.store()
   return state.store
 end
 
-local function root()
+root = function(dir)
   local Workspace = require('coagent.tools.workspace')
-  return config.options.root and (vim.uv.fs_realpath(vim.fs.normalize(config.options.root)) or config.options.root) or Workspace.detect_root(vim.fn.getcwd())
+  return config.options.root and (vim.uv.fs_realpath(vim.fs.normalize(config.options.root)) or config.options.root) or Workspace.detect_root(dir or vim.fn.getcwd())
 end
 
 local function active_root()
@@ -184,6 +222,23 @@ end
 
 local function build(session, opts)
   opts = opts or {}
+  local target_root = session and session.root or root()
+  -- Enforce workspace boundary BEFORE constructing the new Controller so
+  -- config-initialized components (builtin skills, permissions, ledger) never
+  -- see a previous workspace's L3 overlay. If unloading the existing overlay
+  -- fails (e.g. active task/graph/loop or corrupted/unreadable L2 settings),
+  -- abort the workspace switch cleanly and keep the original state intact.
+  local ok_ov, Overlay = pcall(require, 'coagent.agent.config_overlay')
+  local unloaded_prev = nil
+  if ok_ov and Overlay.is_active() and target_root then
+    local unloaded, prev, uerr = Overlay.ensure_workspace(target_root, state.controller, { session_switch = true })
+    if uerr then
+      return nil, 'cannot switch workspace because configuration overlay could not be unloaded: ' .. tostring(uerr)
+    end
+    if unloaded and prev then
+      unloaded_prev = prev
+    end
+  end
   local registry = require('coagent.tools').new()
   for _, t in ipairs(state.extra_tools) do
     registry:register(t)
@@ -191,14 +246,17 @@ local function build(session, opts)
   local c = require('coagent.agent').build({
     config = config.options,
     backend = M.backend(),
-    root = session and session.root or root(),
+    root = target_root,
     session = session,
     carry = opts.carry,
     store = M.store(),
     registry = registry,
   })
   c.source = source()
-  return c
+  if unloaded_prev then
+    c:notice('info', string.format('Configuration overlay (%s) unloaded after switching workspace.', tostring(unloaded_prev.display_path)))
+  end
+  return c, nil
 end
 
 --- Compact the conversation now (see Controller:compact).
@@ -239,7 +297,26 @@ function M.refresh_usage(cb)
 end
 
 local function set_controller(c)
+  if not c then
+    return nil, 'no controller'
+  end
   local old = state.controller
+  local ok_ov, Overlay = pcall(require, 'coagent.agent.config_overlay')
+  if ok_ov and Overlay.is_active() and c.ws and c.ws.root then
+    local unloaded, prev, uerr = Overlay.ensure_workspace(c.ws.root, old or c, { session_switch = true })
+    if uerr then
+      if old and old ~= c then
+        old:notice('error', 'Cannot switch workspace: ' .. tostring(uerr))
+      end
+      if c ~= old then
+        pcall(c.dispose, c)
+      end
+      return nil, uerr
+    end
+    if unloaded and prev then
+      c:notice('info', string.format('Configuration overlay (%s) unloaded after switching workspace.', tostring(prev.display_path)))
+    end
+  end
   state.controller = c
   if state.unnotify then
     state.unnotify()
@@ -260,15 +337,30 @@ local function set_controller(c)
   if state.view then
     state.view:attach(c)
   end
-  return c
+  return c, nil
+end
+
+--- Return the currently active controller without lazily constructing one.
+---@return Coagent.Controller?
+function M.active_controller()
+  return state.controller
 end
 
 --- Current controller (created on demand for the current workspace).
----@return Coagent.Controller
+---@return Coagent.Controller?
 function M.controller()
   ensure_setup()
   if not state.controller then
-    set_controller(build())
+    local built, berr = build()
+    if not built then
+      notify(berr or 'could not initialize controller', vim.log.levels.ERROR)
+      return nil, berr
+    end
+    local sc, serr = set_controller(built)
+    if not sc then
+      notify(serr or 'could not attach controller', vim.log.levels.ERROR)
+      return nil, serr
+    end
   end
   return state.controller
 end
@@ -573,35 +665,110 @@ end
 -- Settings (/config, /update-config)
 ------------------------------------------------------------------------------
 
-M.CONFIG_USAGE = '/config [get <path> | set <path> <value> | unset <path> | edit | path]'
+M.CONFIG_USAGE = '/config [load <path> | unload | reload | status | get <path> | set <path> <value> | unset <path> | edit | path]'
 
 local function open_settings_file(c)
   local Settings = require('coagent.agent.settings')
+  local Overlay = require('coagent.agent.config_overlay')
+  local ok_idle, ierr = Overlay.check_idle(c)
+  if not ok_idle then
+    c:notice('warn', '/config edit: ' .. tostring(ierr))
+    return false
+  end
   local path = Settings.path(config.options)
   if not path then
     c:notice('warn', 'settings_file = false: there is no settings file.')
     return false
   end
-  if not vim.uv.fs_stat(path) then
-    Settings.write(config.options, {})
+  local st, stat_err, stat_code = vim.uv.fs_stat(path)
+  if not st then
+    local is_enoent = (stat_code == 'ENOENT')
+      or (type(stat_err) == 'string' and stat_err:match('^ENOENT') ~= nil)
+    if not is_enoent then
+      c:notice(
+        'error',
+        string.format(
+          '/config edit: could not stat %s: %s (existing settings not modified)',
+          vim.fn.fnamemodify(path, ':~'),
+          tostring(stat_err or stat_code or 'unknown error')
+        )
+      )
+      return false
+    end
+    local ok_w, werr = Settings.write(config.options, {})
+    if not ok_w then
+      c:notice('error', '/config edit: ' .. tostring(werr))
+      return false
+    end
+  elseif st.type ~= 'file' then
+    c:notice('error', '/config edit: settings path is not a regular file: ' .. vim.fn.fnamemodify(path, ':~'))
+    return false
   end
   vim.cmd('botright split ' .. vim.fn.fnameescape(path))
   local buf = vim.api.nvim_get_current_buf()
   vim.bo[buf].swapfile = false
   if not vim.b[buf].coagent_settings then
     vim.b[buf].coagent_settings = true
+    vim.api.nvim_create_autocmd('BufWritePre', {
+      buffer = buf,
+      callback = function()
+        local Overlay = require('coagent.agent.config_overlay')
+        local cur = state.controller or c
+        if Overlay.is_active() then
+          local ov = Overlay.get()
+          local msg = string.format(
+            'Cannot write persistent settings while configuration overlay (%s) is active. Run /config unload first.',
+            tostring(ov and ov.display_path or '?')
+          )
+          cur:notice('warn', msg)
+          error(msg, 0)
+        end
+        local ok_idle, ierr = Overlay.check_idle(cur)
+        if not ok_idle then
+          local msg = 'Cannot write persistent settings while busy: ' .. tostring(ierr)
+          cur:notice('warn', msg)
+          error(msg, 0)
+        end
+      end,
+    })
     vim.api.nvim_create_autocmd('BufWritePost', {
       buffer = buf,
       callback = function()
+        local Overlay = require('coagent.agent.config_overlay')
+        local cur = state.controller or c
+        if Overlay.is_active() then
+          local ov = Overlay.get()
+          cur:notice(
+            'warn',
+            string.format(
+              'Settings reload blocked while configuration overlay (%s) is active; run /config unload first.',
+              tostring(ov and ov.display_path or '?')
+            )
+          )
+          return
+        end
+        local ok_idle, ierr = Overlay.check_idle(cur)
+        if not ok_idle then
+          cur:notice('warn', 'Settings reload deferred while busy: ' .. tostring(ierr))
+          return
+        end
         local raw = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), '\n')
         local ok, data = pcall(vim.json.decode, raw)
-        if not ok or type(data) ~= 'table' then
-          c:notice('error', 'Settings: ' .. vim.fn.fnamemodify(path, ':~') .. ' is not a JSON object; not applied.')
+        local empty_mt = getmetatable(vim.empty_dict())
+        local is_obj = type(data) == 'table'
+          and ((next(data) == nil and empty_mt ~= nil and getmetatable(data) == empty_mt)
+            or (next(data) ~= nil and not (vim.islist or vim.tbl_islist)(data)))
+        if not ok or not is_obj then
+          cur:notice('error', 'Settings: ' .. vim.fn.fnamemodify(path, ':~') .. ' is not a JSON object; not applied.')
           return
         end
         pcall(vim.uv.fs_chmod, path, tonumber('600', 8))
-        config.reload()
-        c:notice('info', 'Settings reloaded from ' .. vim.fn.fnamemodify(path, ':~') .. ' (keymaps and the backend after a restart).')
+        local _, rerr = config.reload({ ctrl = cur })
+        if rerr then
+          cur:notice('error', 'Settings reload failed: ' .. tostring(rerr))
+          return
+        end
+        cur:notice('info', 'Settings reloaded from ' .. vim.fn.fnamemodify(path, ':~') .. ' (keymaps and the backend after a restart).')
       end,
     })
   end
@@ -615,11 +782,73 @@ end
 function M.config_cmd(arg)
   local c = M.controller()
   local Settings = require('coagent.agent.settings')
+  local Overlay = require('coagent.agent.config_overlay')
   arg = vim.trim(arg or '')
   local verb, rest = arg:match('^(%S+)%s*(.-)$')
   local path = Settings.path(config.options)
-  if arg == '' or verb == 'path' then
+  if verb == 'status' then
+    c:notice('info', Overlay.format_status(c))
+    return true
+  elseif verb == 'load' then
+    local ok, res = Overlay.load(rest, { workspace_root = c.ws and c.ws.root or active_root(), ctrl = c })
+    if not ok then
+      c:notice('error', '/config load: ' .. tostring(res))
+      return false
+    end
+    local ov = res.overlay
+    local lines = {
+      string.format('Configuration overlay loaded: %s (sha256: %s...)', tostring(ov.display_path), tostring(ov.sha256):sub(1, 16)),
+    }
+    if #(res.changes or {}) > 0 then
+      table.insert(lines, 'Applied changes:')
+      vim.list_extend(lines, Settings.describe(res.changes))
+    else
+      table.insert(lines, 'No effective values changed (overlay matches current base configuration).')
+    end
+    table.insert(lines, 'Persistent settings have not been modified.')
+    c:notice('info', table.concat(lines, '\n'))
+    if state.view then
+      state.view:refresh_bar()
+    end
+    return true, res
+  elseif verb == 'reload' then
+    local ok, res = Overlay.reload({ ctrl = c })
+    if not ok then
+      c:notice('error', '/config reload: ' .. tostring(res))
+      return false
+    end
+    local ov = res.overlay
+    local lines = {
+      string.format('Configuration overlay reloaded: %s (sha256: %s...)', tostring(ov.display_path), tostring(ov.sha256):sub(1, 16)),
+    }
+    if #(res.changes or {}) > 0 then
+      table.insert(lines, 'Updated values:')
+      vim.list_extend(lines, Settings.describe(res.changes))
+    else
+      table.insert(lines, 'No effective values changed.')
+    end
+    c:notice('info', table.concat(lines, '\n'))
+    if state.view then
+      state.view:refresh_bar()
+    end
+    return true, res
+  elseif verb == 'unload' then
+    local ok, res = Overlay.unload({ ctrl = c })
+    if not ok then
+      c:notice('warn', '/config unload: ' .. tostring(res))
+      return false
+    end
+    c:notice('info', string.format('Configuration overlay unloaded (%s). Restored base configuration (L0–L2); persistent settings were not modified.', tostring(res.unloaded and res.unloaded.display_path or '?')))
+    if state.view then
+      state.view:refresh_bar()
+    end
+    return true, res
+  elseif arg == '' or verb == 'path' then
     local lines = { 'Settings file: ' .. (path and vim.fn.fnamemodify(path, ':~') or '(off: settings_file = false)') }
+    local ov = Overlay.get()
+    if ov and verb ~= 'path' then
+      table.insert(lines, string.format('Configuration overlay: %s (active; sha256: %s...)', ov.display_path, tostring(ov.sha256):sub(1, 16)))
+    end
     local flat = Settings.flatten(Settings.read(config.options))
     if verb ~= 'path' then
       if #flat == 0 then
@@ -644,6 +873,11 @@ function M.config_cmd(arg)
     c:notice('info', rest .. ' = ' .. (type(v) == 'table' and vim.inspect(v) or Settings.show(v)))
     return true, v
   elseif verb == 'set' or verb == 'unset' then
+    if Overlay.is_active() then
+      local ov = Overlay.get()
+      c:notice('warn', string.format('/config %s: a configuration overlay (%s) is active. Run /config unload first before modifying persistent settings.', verb, tostring(ov and ov.display_path or '?')))
+      return false
+    end
     local key, value = rest:match('^(%S+)%s*(.-)$')
     if not key or (verb == 'set' and value == '') then
       c:notice('error', '/config ' .. verb .. ': ' .. (verb == 'set' and '/config set <path> <value>' or '/config unset <path>'))
@@ -659,12 +893,18 @@ function M.config_cmd(arg)
       c:notice('error', '/config ' .. verb .. ': ' .. tostring(cerr))
       return false
     end
+    Overlay.sync_controller(c)
     c:notice('info', 'Setting saved:\n' .. table.concat(Settings.describe({ ch }), '\n'))
     if state.view then
       state.view:refresh_bar()
     end
     return true
   elseif verb == 'edit' then
+    if Overlay.is_active() then
+      local ov = Overlay.get()
+      c:notice('warn', string.format('/config edit: a configuration overlay (%s) is active. Run /config unload first before editing persistent settings.', tostring(ov and ov.display_path or '?')))
+      return false
+    end
     return open_settings_file(c)
   end
   c:notice('error', '/config: unknown argument "' .. arg .. '". Usage: ' .. M.CONFIG_USAGE)
@@ -678,18 +918,30 @@ end
 ---@return boolean started
 function M.update_config(request, cb)
   local c = M.controller()
+  local Overlay = require('coagent.agent.config_overlay')
+  if Overlay.is_active() then
+    local ov = Overlay.get()
+    c:notice('warn', string.format('/update-config: a configuration overlay (%s) is active. Run /config unload first before modifying persistent settings.', tostring(ov and ov.display_path or '?')))
+    if cb then cb(false) end
+    return false
+  end
   request = vim.trim(request or '')
   if request == '' then
     c:notice('error', '/update-config <what to change, in plain words> (e.g. /update-config 1タスクのトークン上限を30万にして)')
     return false
   end
   local Settings = require('coagent.agent.settings')
+  local gen_before = Overlay.generation()
   c:notice('info', 'Settings: asking the model for the change (1 request)...')
   Settings.propose(c, request, function(changes, info)
     local function done(applied)
       if cb then
         cb(applied)
       end
+    end
+    if Overlay.is_active() or Overlay.generation() ~= gen_before then
+      c:notice('warn', '/update-config: configuration overlay changed while proposal was pending; proposal cancelled. Run /config unload and retry.')
+      return done(false)
     end
     if not changes then
       if info.question then
@@ -720,11 +972,21 @@ function M.update_config(request, cb)
         c:notice('info', 'Settings unchanged.')
         return done(false)
       end
+      if Overlay.is_active() or Overlay.generation() ~= gen_before then
+        c:notice('warn', '/update-config: configuration overlay changed before Apply; persistent settings were not modified.')
+        return done(false)
+      end
+      local ok_idle, ierr = Overlay.check_idle(state.controller or c)
+      if not ok_idle then
+        c:notice('warn', '/update-config: cannot apply persistent settings while busy: ' .. tostring(ierr))
+        return done(false)
+      end
       local ok, err = Settings.commit(changes)
       if not ok then
         c:notice('error', '/update-config: ' .. tostring(err))
         return done(false)
       end
+      Overlay.sync_controller(state.controller or c)
       c:notice('info', 'Settings applied (/config shows them; /config unset <path> reverts one).')
       if state.view then
         state.view:refresh_bar()
@@ -2952,7 +3214,17 @@ function M.receive(arg, opts)
     end
     local s = M.store():load(c.session.root, sub.session)
     if s and s.waiting and s.waiting.id == sub.id then
-      c = set_controller(build(s))
+      local built, berr = build(s)
+      if not built then
+        c:notice('error', '/receive: ' .. tostring(berr))
+        return false
+      end
+      local sc, serr = set_controller(built)
+      if not sc then
+        c:notice('error', '/receive: ' .. tostring(serr))
+        return false
+      end
+      c = sc
       c:notice('info', string.format('Loaded the session "%s", whose task waits for subtask #%d.', s.title, sub.id))
     end
   end
@@ -3221,9 +3493,18 @@ end
 ---@return boolean? ok false: nothing done (the input keeps the text)
 function M.new_session(arg)
   local c = state.controller
-  if c and c:busy() then
-    notify('stop the running task first', vim.log.levels.WARN)
-    return false
+  local Overlay = require('coagent.agent.config_overlay')
+  if c then
+    if c:busy() then
+      notify('stop the running task first', vim.log.levels.WARN)
+      return false
+    end
+    local ok_act, aerr = Overlay.check_active_execution(c)
+    if not ok_act then
+      notify(tostring(aerr), vim.log.levels.WARN)
+      c:notice('warn', '/new: ' .. tostring(aerr))
+      return false
+    end
   end
   arg = vim.trim(arg or '')
   local reset, task = false, arg
@@ -3233,7 +3514,22 @@ function M.new_session(arg)
     reset, task = true, vim.trim(arg:sub(8))
   end
   local keep = c and not reset and M._carry(c) or nil
-  local n = set_controller(build(nil, { carry = keep }))
+  local built, berr = build(nil, { carry = keep })
+  if not built then
+    notify(tostring(berr), vim.log.levels.ERROR)
+    if c then
+      c:notice('error', '/new: ' .. tostring(berr))
+    end
+    return false
+  end
+  local n, serr = set_controller(built)
+  if not n then
+    notify(tostring(serr), vim.log.levels.ERROR)
+    if c then
+      c:notice('error', '/new: ' .. tostring(serr))
+    end
+    return false
+  end
   local line = keep and M._apply_carry(n, keep)
   if line then
     n:notice('info', line)
@@ -3252,9 +3548,18 @@ end
 function M.load_session(id, opts)
   opts = opts or {}
   local c = state.controller
-  if c and c:busy() then
-    notify('stop the running task first', vim.log.levels.WARN)
-    return
+  local Overlay = require('coagent.agent.config_overlay')
+  if c then
+    if c:busy() then
+      notify('stop the running task first', vim.log.levels.WARN)
+      return false
+    end
+    local ok_act, aerr = Overlay.check_active_execution(c)
+    if not ok_act then
+      notify(tostring(aerr), vim.log.levels.WARN)
+      c:notice('warn', 'Cannot switch session while active: ' .. tostring(aerr))
+      return false
+    end
   end
   local cur_root = active_root()
   local s, err
@@ -3265,14 +3570,30 @@ function M.load_session(id, opts)
   end
   if not s then
     notify(err, vim.log.levels.ERROR)
-    return
+    return false
   end
   if not s.root or vim.fn.isdirectory(s.root) == 0 then
     -- e.g. CIFS/NFS remounted under a new path: adopt the current workspace root
     s.root = cur_root
   end
   local prev_keep = c and M._carry(c) or nil
-  c = set_controller(build(s, { carry = prev_keep }))
+  local built, berr = build(s, { carry = prev_keep })
+  if not built then
+    notify(tostring(berr), vim.log.levels.ERROR)
+    if c then
+      c:notice('error', tostring(berr))
+    end
+    return false
+  end
+  local next_c, serr = set_controller(built)
+  if not next_c then
+    notify(tostring(serr), vim.log.levels.ERROR)
+    if c then
+      c:notice('error', tostring(serr))
+    end
+    return false
+  end
+  c = next_c
   if prev_keep and prev_keep.root == c.ws.root then
     c.permissions.auto_enabled = c.permissions.auto_enabled or prev_keep.auto_enabled
     c.permissions.judge_enabled = c.permissions.judge_enabled or prev_keep.judge_enabled
@@ -5261,6 +5582,7 @@ end
 
 --- Reset all state (tests).
 function M._reset()
+  pcall(function() require('coagent.agent.config_overlay').reset() end)
   require('coagent.ui.layout').size = nil
   pcall(vim.fn.delete, vim.fn.stdpath('state') .. '/coagent/ui_size.json')
   local inline = package.loaded['coagent.ui.inline']

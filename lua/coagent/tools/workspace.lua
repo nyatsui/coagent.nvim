@@ -54,16 +54,66 @@ function Workspace.new(root, opts)
   opts = opts or {}
   local real = vim.uv.fs_realpath(root) or vim.fs.normalize(root)
   local self = setmetatable({ root = real, protected = {}, writable = {}, remote_roots = {} }, Workspace)
-  for _, g in ipairs(opts.protected_globs or {}) do
-    table.insert(self.protected, { glob = g, lpeg = vim.glob.to_lpeg(g) })
-  end
-  for _, g in ipairs(opts.writable_globs or {}) do
-    table.insert(self.writable, { glob = g, lpeg = vim.glob.to_lpeg(g) })
-  end
+  self:set_globs(opts)
   if opts.remote_roots then
     self:set_remote_roots(opts.remote_roots)
   end
   return self
+end
+
+--- Validate and compile a glob list into `{ glob, lpeg }` entries without mutating state.
+---@param list any
+---@param label string?
+---@return table[]? compiled, string? err
+function Workspace.compile_globs(list, label)
+  label = label or 'globs'
+  if list == nil then
+    return {}, nil
+  end
+  if type(list) ~= 'table' then
+    return nil, string.format('%s must be a list of glob strings, got %s', label, type(list))
+  end
+  local n = 0
+  for k in pairs(list) do
+    if type(k) ~= 'number' or k < 1 or math.floor(k) ~= k then
+      return nil, string.format('%s must be a list of glob strings (unexpected key %q)', label, tostring(k))
+    end
+    n = n + 1
+  end
+  if n ~= #list then
+    return nil, string.format('%s must be a contiguous list of glob strings', label)
+  end
+  local out = {}
+  for i, g in ipairs(list) do
+    if type(g) ~= 'string' then
+      return nil, string.format('%s[%d] must be a string, got %s', label, i, type(g))
+    end
+    local ok, lpeg = pcall(vim.glob.to_lpeg, g)
+    if not ok or not lpeg then
+      return nil, string.format('invalid glob pattern in %s[%d] (%q): %s', label, i, g, tostring(lpeg))
+    end
+    table.insert(out, { glob = g, lpeg = lpeg })
+  end
+  return out, nil
+end
+
+--- Atomically re-compile protected/writable glob matchers from updated config.
+--- Leaves existing matchers untouched if any pattern is invalid.
+---@param opts {protected_globs:string[]?, writable_globs:string[]?}?
+---@return boolean ok, string? err
+function Workspace:set_globs(opts)
+  opts = opts or {}
+  local prot, perr = Workspace.compile_globs(opts.protected_globs, 'auto.protected_globs')
+  if not prot then
+    return false, perr
+  end
+  local writ, werr = Workspace.compile_globs(opts.writable_globs, 'auto.writable_globs')
+  if not writ then
+    return false, werr
+  end
+  self.protected = prot
+  self.writable = writ
+  return true, nil
 end
 
 --- Register remote workspace root path(s) for an attached shared terminal

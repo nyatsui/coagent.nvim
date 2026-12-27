@@ -64,10 +64,10 @@ Check the setup with |:checkhealth| coagent.
 :CoagentLoop [interval] [xN] {prompt|/command} | stop | now
                          Run a prompt again and again (same as /loop;
                               |coagent-loop|).
-:CoagentConfig [get|set|unset|edit|path ...]
+:CoagentConfig [load <path>|unload|reload|status|get|set|unset|edit|path ...]
 :CoagentUpdateConfig {request}
-                         Show and change settings (same as /config and
-                              /update-config; |coagent-settings|).
+                         Show, change, or overlay settings (same as /config
+                              and /update-config; |coagent-settings|).
 :CoagentDelegate <kind> [instruction] | list | open | cancel | detach
                          Bundle a subtask for another chat (same as
                               /delegate; |coagent-delegate|).
@@ -515,10 +515,11 @@ Commands go into the input history like prompts.
   /loop [interval] [xN] <prompt|/command> | stop | now
                       Run a prompt or a command again and again
                       (|coagent-loop|).
-  /config [get|set|unset|edit|path ...]
+  /config [load <path>|unload|reload|status|get|set|unset|edit|path ...]
   /update-config <request>
-                      Show and change settings; change them in plain
-                      words (one request; you apply or cancel)
+                      Show, change, or load a temporary Project Configuration
+                      Overlay; change persistent settings in plain words
+                      (one request; you apply or cancel)
                       (|coagent-settings|).
   /delegate <kind> [instruction] | list | open | cancel | detach
   /receive [id] [paste|clipboard|files]
@@ -1326,6 +1327,38 @@ effect at once (keymaps, the backend, highlights after a restart).
 Paths and types are checked against the defaults; `backend` and
 `settings_file` cannot be set. Changes to what runs without asking (mode,
 auto, judge, commands, terminal, ...) are marked in the preview.
+
+Project Configuration Overlay (temporary, non-persistent): ~
+Load a project-specific JSON overlay explicitly without modifying
+`settings_file` or restarting Neovim. Overlays are NEVER auto-loaded and
+always remain scoped to the active workspace (switching workspaces unloads
+the active overlay automatically).
+
+Layer precedence (lowest to highest):
+  L0 Default -> L1 User setup() -> L2 Persistent Settings (settings_file)
+  -> L3 Project Configuration Overlay -> L4 Session Overrides
+  -> L5 Task / Node Overrides
+
+  /config load <path>           Load a workspace `.json` overlay atomically.
+  /config reload                Re-read the active overlay file from disk.
+  /config unload                Remove the active overlay and restore L2 base.
+  /config status                Show active overlay path, SHA-256, applied
+                                keys, and any shadowed L4 session overrides.
+
+Security & lifecycle rules:
+- Only `.json` files strictly inside the workspace (no symlink escape, no
+  `..` outside workspace, no protected files) are accepted.
+- Only explicitly allowlisted keys may be overridden. Security-sensitive keys
+  (`backend`, `settings_file`, `mode`, `auto.*`, `judge.*`,
+  `runtime.project_policies`, `runtime.allowed_runtimes`, runtime command/args
+  definitions, `usage.dir`, `session.dir`) are forbidden.
+- Overlays cannot weaken existing safety or sharing policies (sandbox,
+  readonly, approval, external confirmation, ledger/experiment sharing) and
+  cannot raise or remove existing hard budget caps.
+- Loading, reloading, or unloading is blocked while a task, approval prompt,
+  Critic Loop, Task Graph, or Research Loop is active.
+- While an overlay is active, persistent edits (`/config set|unset|edit`,
+  `/update-config`) are blocked until `/config unload` is run.
 
                                                       *coagent-delegate*
 coagent stays the orchestrator and hands heavy subtasks (result analysis

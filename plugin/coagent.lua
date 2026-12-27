@@ -192,9 +192,21 @@ cmd('CoagentConfig', function(a)
   agent().config_cmd(a.args)
 end, {
   nargs = '*',
-  desc = 'Settings: [get <path> | set <path> <value> | unset <path> | edit | path]',
-  complete = function()
-    return { 'get', 'set', 'unset', 'edit', 'path' }
+  desc = 'Settings & project overlay: [load <path> | unload | reload | status | get <path> | set <path> <value> | unset <path> | edit | path]',
+  complete = function(lead, line)
+    if line:match('^%S+%s+load%s+%S*$') then
+      local ok_c, c = pcall(agent().controller)
+      local ws_root = ok_c and c and c.ws and c.ws.root or vim.fn.getcwd()
+      return require('coagent.agent.config_overlay').complete_paths(ws_root, lead)
+    end
+    if line:match('^%S+%s+%S+%s') then
+      return {}
+    end
+    local subs = { 'load', 'unload', 'reload', 'status', 'get', 'set', 'unset', 'edit', 'path' }
+    if not lead or lead == '' then
+      return subs
+    end
+    return vim.tbl_filter(function(s) return vim.startswith(s, lead) end, subs)
   end,
 })
 cmd('CoagentUpdateConfig', function(a)
