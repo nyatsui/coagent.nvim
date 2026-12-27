@@ -139,7 +139,7 @@ function M.expectations_hash(rt)
     'contains=' .. tostring(rt.expect_stdout_contains or ''),
     'not_contains=' .. tostring(rt.expect_stdout_not_contains or ''),
   }, '\0')
-  return vim.fn.sha256(payload)
+  return util.sha256(payload)
 end
 
 --- Normalize a reproduction command for consistent matching (replacing any resolved
@@ -197,7 +197,7 @@ end
 local function hash_file_deterministic(abs, size)
   if size <= 1024 * 1024 then
     local body = util.read_file(abs)
-    return vim.fn.sha256(body or '')
+    return util.sha256(body or '')
   end
   local fd = uv.fs_open(abs, 'r', 0)
   if not fd then
@@ -211,11 +211,11 @@ local function hash_file_deterministic(abs, size)
     if not data or #data == 0 then
       break
     end
-    table.insert(chunk_hashes, vim.fn.sha256(data))
+    table.insert(chunk_hashes, util.sha256(data))
     offset = offset + #data
   end
   pcall(uv.fs_close, fd)
-  return 'chunked:' .. tostring(size) .. ':' .. vim.fn.sha256(table.concat(chunk_hashes, ':'))
+  return 'chunked:' .. tostring(size) .. ':' .. util.sha256(table.concat(chunk_hashes, ':'))
 end
 
 --- Walk all files under `root` when not in a git repository.
@@ -328,7 +328,7 @@ function M.capture_workspace_files(root, ws)
           type = 'link',
           mode = (lst.mode or 0) % 512,
           size = #target,
-          sha256 = 'link:' .. vim.fn.sha256(target),
+          sha256 = 'link:' .. util.sha256(target),
         }
       end
     end
@@ -354,7 +354,7 @@ local function hash_workspace_snapshot(files, git_head)
     local f = files[rel]
     table.insert(parts, string.format('%s|%s|%04o|%d|%s', rel, tostring(f.type or 'file'), tonumber(f.mode) or 0, tonumber(f.size) or 0, tostring(f.sha256 or '')))
   end
-  return vim.fn.sha256(table.concat(parts, '\n'))
+  return util.sha256(table.concat(parts, '\n'))
 end
 
 --- Capture the real workspace baseline at task start (`git_head` + complete file snapshot).
@@ -1113,7 +1113,7 @@ function M.finding_repro_verified(f, cur_fp, scratch_dir)
   -- Script content SHA-256 binding check (catches same-round script rewrites!)
   local current_sha = rt.sha256
   if type(rt.content) == 'string' then
-    local computed = vim.fn.sha256(rt.content)
+    local computed = util.sha256(rt.content)
     if current_sha and current_sha ~= computed then
       v.status = 'stale'
       return false, 'reproduction script content/sha256 mismatch'

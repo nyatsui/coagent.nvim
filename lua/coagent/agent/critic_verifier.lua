@@ -153,7 +153,7 @@ function Verifier:_read_disk_script_shas()
     if body == nil then
       table.insert(mismatches, string.format('%s: script missing or unreadable on disk', tostring(rname)))
     else
-      local actual = vim.fn.sha256(body)
+      local actual = util.sha256(body)
       shas[rname] = actual
       if rrec.sha256 and actual ~= rrec.sha256 then
         table.insert(mismatches, string.format('%s: on-disk sha256 %s != recorded %s', tostring(rname), actual:sub(1, 12), rrec.sha256:sub(1, 12)))
@@ -244,7 +244,7 @@ function Verifier:write_repro(name, content, command, extra)
     path = abs,
     command = type(command) == 'string' and vim.trim(command) ~= '' and vim.trim(command) or nil,
     content = body,
-    sha256 = vim.fn.sha256(body),
+    sha256 = util.sha256(body),
     cwd_mode = extra.cwd_mode == 'scratch' and 'scratch' or nil,
     expect_exit = tonumber(extra.expect_exit),
     expect_stdout_contains = type(extra.expect_stdout_contains) == 'string' and extra.expect_stdout_contains or nil,
@@ -266,7 +266,7 @@ function Verifier:ensure_repro_file(f)
   end
   -- If persisted content exists, validate SHA-256 strictly before touching disk!
   if type(rt.content) == 'string' then
-    local actual_hash = vim.fn.sha256(rt.content)
+    local actual_hash = util.sha256(rt.content)
     if type(rt.sha256) ~= 'string' or rt.sha256 == '' or rt.sha256 ~= actual_hash then
       return false, string.format('repro_hash_mismatch for %s (%s): expected %s, got %s', tostring(f.id), tostring(rt.name), tostring(rt.sha256 or 'nil'), actual_hash), nil
     end
@@ -274,7 +274,7 @@ function Verifier:ensure_repro_file(f)
   local existing = self.repros[rt.name]
   if existing and existing.path and uv.fs_stat(existing.path) then
     local disk_body = util.read_file(existing.path)
-    local disk_hash = disk_body and vim.fn.sha256(disk_body) or nil
+    local disk_hash = disk_body and util.sha256(disk_body) or nil
     if rt.sha256 and disk_hash ~= rt.sha256 then
       return false, string.format('repro_hash_mismatch on disk for %s (%s): expected %s, got %s', tostring(f.id), tostring(rt.name), tostring(rt.sha256), tostring(disk_hash or 'unreadable')), nil
     end
