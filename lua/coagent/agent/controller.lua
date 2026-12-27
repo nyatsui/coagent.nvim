@@ -58,6 +58,7 @@ function Controller.new(opts)
     gen = 0,
     task = nil,
     pending_approval = nil,
+    _approval_queue = {},
     cancel_fn = nil,
     _aux_cancels = {},
     _aux_cancel_seq = 0,
@@ -1037,7 +1038,12 @@ end
 
 --- Per-role request/token accounting (shown in :CoagentUsage), plus the
 --- running task's and the session's totals.
-function Controller:_record_role(role, model, res)
+---@param role string
+---@param model string
+---@param res table?
+---@param opts {runtime_id:string?, billing_unit:string?}?
+function Controller:_record_role(role, model, res, opts)
+  opts = opts or {}
   -- backend notices (reasoning effort clamped / unsupported), once per text
   self.effort_notices = self.effort_notices or {}
   for _, text in ipairs(res and res.notices or {}) do
@@ -1052,11 +1058,17 @@ function Controller:_record_role(role, model, res)
   elseif role == 'routing_eval' or role == 'routing_branch' or role == 'routing_control' then
     exec_role = 'routing_evaluation'
   end
-  local usage_opts = { rates = self.config.usage.rates }
+  local rt_id = opts.runtime_id
+    or (type(res) == 'table' and res.runtime_id)
+    or (self.task and not self.task.finished and self.task.runtime_id)
+    or (self.runtime_id and self:runtime_id())
+    or 'native'
+  local billing_unit = opts.billing_unit or (type(res) == 'table' and res.billing_unit) or nil
+  local usage_opts = { rates = self.config.usage.rates, runtime_id = rt_id, billing_unit = billing_unit }
   self.session.usage_totals = self.session.usage_totals or Usage.new()
   Usage.add(self.session.usage_totals, role, model, res, exec_role, usage_opts)
   -- monthly ledger shared by every session, project and instance
-  pcall(Monthly.add, self.config.usage.dir, self:month_period(), Monthly.entry(role, model, res, self.config.usage.rates), self.ws and self.ws.root or self.session.root)
+  pcall(Monthly.add, self.config.usage.dir, self:month_period(), Monthly.entry(role, model, res, self.config.usage.rates, rt_id), self.ws and self.ws.root or self.session.root)
   -- `/compact summary` runs while idle or paused: it counts for the session only
   if self.task and self.task.usage and State.is_busy(self.machine.current) then
     Usage.add(self.task.usage, role, model, res, exec_role, usage_opts)
@@ -1195,6 +1207,138 @@ function Controller:aux_timeout_ms(override)
   return tonumber(override) or tonumber(rcfg.aux_timeout_ms) or 120000
 end
 
+--- Return the runtime ID of an actively executing (unfinished) task, or nil.
+--- Completed tasks (`task.finished == true`) MUST NOT stick after the user
+--- switches runtimes (e.g. external -> native).
+---@return string?
+function Controller:_active_task_runtime()
+  if self.task and not self.task.finished and self.task.runtime_id then
+    return self.task.runtime_id
+  end
+  return nil
+end
+
+--- Single canonical effective read-only predicate across `/plan`, plan revision,
+--- Research Advisory mode, readonly templates, and global `permissions.mode = 'readonly'`.
+---@param opts {readonly:boolean?}?
+---@return boolean
+function Controller:effective_readonly(opts)
+  if type(opts) == 'table' and opts.readonly == true then
+    return true
+  end
+  if self.permissions and self.permissions.effective_mode then
+    return self.permissions:effective_mode() == 'readonly'
+  end
+  return self.permissions ~= nil and self.permissions.mode == 'readonly'
+end
+
+--- Whether Project/Research Ledger content may be shared with the active runtime.
+--- Always true for `native`; for external runtimes strictly respects `runtime.share_ledger`.
+---@param rt_override string?
+---@return boolean
+function Controller:can_share_ledger(rt_override)
+  local rt_id = rt_override or self:_active_task_runtime() or self:runtime_id()
+  if not rt_id or rt_id == 'native' then
+    return true
+  end
+  local rcfg = self.config and self.config.runtime or {}
+  return rcfg.share_ledger ~= false
+end
+
+--- Whether Experiment Log summaries may be shared with the active runtime.
+--- Always true for `native`; for external runtimes strictly respects `runtime.share_experiments`.
+---@param rt_override string?
+---@return boolean
+function Controller:can_share_experiments(rt_override)
+  local rt_id = rt_override or self:_active_task_runtime() or self:runtime_id()
+  if not rt_id or rt_id == 'native' then
+    return true
+  end
+  local rcfg = self.config and self.config.runtime or {}
+  return rcfg.share_experiments ~= false
+end
+
+--- Enqueue an approval request without overwriting an already-pending approval.
+--- Immediately promotes and emits `approval_request` if idle; otherwise queues
+--- FIFO until `Controller:approve()` or removal resolves the active one.
+---@param entry table {item, future, external?, request_id?, set_waiting?}
+function Controller:_enqueue_approval(entry)
+  self._approval_queue = self._approval_queue or {}
+  if not self.pending_approval then
+    self.pending_approval = entry
+    if entry.set_waiting and self.machine and State.is_busy(self.machine.current) and self.machine.current ~= S.WAITING_APPROVAL then
+      pcall(self.machine.to, self.machine, S.WAITING_APPROVAL, { item = entry.item })
+    end
+    self.events:emit('approval_request', entry.item)
+  else
+    table.insert(self._approval_queue, entry)
+  end
+end
+
+--- Promote the next queued approval request (if any) into `self.pending_approval`.
+function Controller:_pump_approval_queue()
+  if self.pending_approval then
+    return
+  end
+  self._approval_queue = self._approval_queue or {}
+  while #self._approval_queue > 0 do
+    local nxt = table.remove(self._approval_queue, 1)
+    if nxt and not nxt.settled then
+      self.pending_approval = nxt
+      if nxt.set_waiting and self.machine and State.is_busy(self.machine.current) and self.machine.current ~= S.WAITING_APPROVAL then
+        pcall(self.machine.to, self.machine, S.WAITING_APPROVAL, { item = nxt.item })
+      end
+      self.events:emit('approval_request', nxt.item)
+      return
+    end
+  end
+end
+
+--- Remove a specific approval entry (whether active or queued) and pump next.
+---@param entry table
+function Controller:_drop_approval_entry(entry)
+  if not entry then
+    return
+  end
+  entry.settled = true
+  if self.pending_approval == entry then
+    self.pending_approval = nil
+    self:_pump_approval_queue()
+    return
+  end
+  for i = #(self._approval_queue or {}), 1, -1 do
+    if self._approval_queue[i] == entry then
+      table.remove(self._approval_queue, i)
+    end
+  end
+end
+
+--- Drain and deny all pending/queued approvals on stop/finish so no coroutine leaks.
+---@param reason string?
+function Controller:_clear_all_approvals(reason)
+  local active = self.pending_approval
+  self.pending_approval = nil
+  local q = self._approval_queue or {}
+  self._approval_queue = {}
+  local function deny_one(p)
+    if p and not p.settled then
+      p.settled = true
+      if p.item and p.item.status == 'awaiting_approval' then
+        p.item.status = 'cancelled'
+        p.item.expanded = false
+        self:_update(p.item)
+      end
+      if p.future and p.future.resolve then
+        pcall(p.future.resolve, { action = 'deny', reason = reason or 'cancelled' })
+      end
+    end
+  end
+  deny_one(active)
+  for _, p in ipairs(q) do
+    deny_one(p)
+  end
+end
+
 --- Resolve model for an auxiliary headless command while preserving 100%
 --- native-mode model selection compatibility and avoiding leaking Copilot
 --- default model IDs (e.g. `gpt-4.1`) into external runtimes.
@@ -1203,7 +1347,7 @@ end
 ---@param rt_override string?
 ---@return string? req_model, string display_label
 function Controller:resolve_aux_model(explicit_model, native_fallback, rt_override)
-  local rt_id = rt_override or (self.task and self.task.runtime_id) or self:runtime_id()
+  local rt_id = rt_override or self:_active_task_runtime() or self:runtime_id()
   if not rt_id or rt_id == 'native' then
     local m = native_fallback or explicit_model or self:model()
     return m, tostring(m or 'default')
@@ -1219,10 +1363,13 @@ end
 --- Confirm sending context to an external runtime when `runtime.confirm_external_context == true`.
 --- Reuses `runtime.on_confirm_external_context`, the chat approval UI if attached,
 --- or `vim.ui.select` when invoked outside an active chat approval listener.
+--- Accepts optional `set_cancel(fn)` so timeouts/cancellations cleanly abort the
+--- confirmation wait AND unregister all cancel handles (zero leaked handles!).
 ---@param rt_id string
 ---@param info table
+---@param set_cancel fun(fn:fun())?
 ---@return boolean approved, string? reason
-function Controller:confirm_external_context_transfer(rt_id, info)
+function Controller:confirm_external_context_transfer(rt_id, info, set_cancel)
   local rcfg = self.config and self.config.runtime or {}
   if type(rcfg.on_confirm_external_context) == 'function' then
     local ok, ans, why = pcall(rcfg.on_confirm_external_context, rt_id, info)
@@ -1239,7 +1386,7 @@ function Controller:confirm_external_context_transfer(rt_id, info)
   local has_ui_listener = self.events
     and self.events.handlers
     and next(self.events.handlers.approval_request or {}) ~= nil
-  if has_ui_listener and not self.pending_approval then
+  if has_ui_listener then
     local item = self:_add({
       type = 'tool',
       tool = 'external_context',
@@ -1259,16 +1406,40 @@ function Controller:confirm_external_context_transfer(rt_id, info)
       expanded = true,
     })
     local fut = async.future()
-    self.pending_approval = { item = item, future = fut, external = true }
-    self.events:emit('approval_request', item)
-    local unreg = self:register_aux_cancel(function()
-      if self.pending_approval and self.pending_approval.future == fut then
-        self.pending_approval = nil
+    local entry = {
+      item = item,
+      future = fut,
+      external = true,
+      set_waiting = info and info.set_waiting == true,
+    }
+    local unreg = nil
+    local function cancel_wait(why)
+      if unreg then
+        local u = unreg
+        unreg = nil
+        u()
       end
-      fut.resolve({ action = 'deny', reason = 'cancelled' })
+      if not entry.settled then
+        self:_drop_approval_entry(entry)
+        fut.resolve({ action = 'deny', reason = why or 'cancelled' })
+      end
+    end
+    unreg = self:register_aux_cancel(function()
+      cancel_wait('cancelled')
     end)
+    if type(set_cancel) == 'function' then
+      set_cancel(function()
+        cancel_wait('cancelled')
+      end)
+    end
+    self:_enqueue_approval(entry)
     local decision = fut.wait()
-    unreg()
+    if unreg then
+      local u = unreg
+      unreg = nil
+      u()
+    end
+    self:_drop_approval_entry(entry)
     async.main()
     local approved = type(decision) == 'table' and (decision.action == 'approve' or decision.action == 'approve_always')
     item.status = approved and 'done' or 'denied'
@@ -1282,10 +1453,27 @@ function Controller:confirm_external_context_transfer(rt_id, info)
 
   -- Fallback when invoked without a mounted approval panel listener: vim.ui.select
   local fut = async.future()
-  local unreg = self:register_aux_cancel(function()
-    fut.resolve(false)
-  end)
+  local settled = false
+  local unreg = nil
+  local function cancel_sel()
+    if unreg then
+      local u = unreg
+      unreg = nil
+      u()
+    end
+    if not settled then
+      settled = true
+      fut.resolve(false)
+    end
+  end
+  unreg = self:register_aux_cancel(cancel_sel)
+  if type(set_cancel) == 'function' then
+    set_cancel(cancel_sel)
+  end
   vim.schedule(function()
+    if settled then
+      return
+    end
     vim.ui.select(
       { 'Send to ' .. rt_id, 'Cancel' },
       {
@@ -1298,12 +1486,19 @@ function Controller:confirm_external_context_transfer(rt_id, info)
         ),
       },
       function(choice)
-        fut.resolve(choice == ('Send to ' .. rt_id))
+        if not settled then
+          settled = true
+          fut.resolve(choice == ('Send to ' .. rt_id))
+        end
       end
     )
   end)
   local ok_sel = fut.wait()
-  unreg()
+  if unreg then
+    local u = unreg
+    unreg = nil
+    u()
+  end
   async.main()
   if not ok_sel then
     return false, 'external context transfer denied by user'
@@ -1323,7 +1518,7 @@ end
 ---@return table backend
 function Controller:orchestration_backend(rt_override, opts)
   opts = opts or {}
-  local rt_id = rt_override or (self.task and self.task.runtime_id) or self:runtime_id()
+  local rt_id = rt_override or self:_active_task_runtime() or self:runtime_id()
   local rcfg = self.config and self.config.runtime or {}
   if rt_id and rt_id ~= 'native' then
     if rcfg.use_for_orchestration == false then
@@ -1343,7 +1538,7 @@ function Controller:orchestration_backend(rt_override, opts)
     local ws_root = self.ws and self.ws.root or nil
     local strict_ro = opts.strict_readonly == true
       or rcfg.strict_readonly_orchestration == true
-      or (self.permissions and self.permissions.mode == 'readonly')
+      or self:effective_readonly(opts)
     local ok_pol, perr = Runtime.check_policy(rt_id, self.config, {
       workspace_root = ws_root,
       readonly = strict_ro,
@@ -1364,8 +1559,8 @@ function Controller:orchestration_backend(rt_override, opts)
     return Runtime.ask_backend(rt_id, self.config, ws_root, {
       strict_readonly = strict_ro,
       confirmed_external_context = opts.confirmed_external_context,
-      confirm_fn = function(rid, info)
-        return self:confirm_external_context_transfer(rid, info)
+      confirm_fn = function(rid, info, set_cancel)
+        return self:confirm_external_context_transfer(rid, info, set_cancel)
       end,
     })
   end
@@ -1388,14 +1583,17 @@ function Controller:runtime_status()
 end
 
 --- Execute a task through a non-native official external Agent Runtime.
---- Outer coagent orchestration controls context packet, policy, approvals,
---- workspace observation, and Evidence/Ledger recording; the external runtime
+--- Outer coagent orchestration controls effective readonly, budget limits,
+--- context packet, policy, approvals (queued FIFO, never overwritten),
+--- workspace observation, `/plan` ready flow, quality gates (Advisor, FinalCheck,
+--- EvidenceLoop, Supervisor), and Evidence/Ledger recording; the external runtime
 --- runs its own inner agentic harness.
 ---@param gen integer
 ---@param rt_id string
 ---@param text string
 ---@param opts table
 function Controller:_run_external_runtime(gen, rt_id, text, opts)
+  opts = opts or {}
   local Runtime = require('coagent.runtime')
   local rt = Runtime.get(rt_id)
   if not rt then
@@ -1403,7 +1601,9 @@ function Controller:_run_external_runtime(gen, rt_id, text, opts)
     return
   end
   local rcfg = (self.config and self.config.runtime) or {}
-  local effective_readonly = (opts.readonly == true) or (self.permissions and self.permissions.mode == 'readonly')
+  -- Single canonical readonly resolution: covers `/plan`, plan revision, Research Advisory,
+  -- readonly templates, `opts.readonly`, and `permissions.mode == 'readonly'`!
+  local effective_readonly = self:effective_readonly(opts)
   local ok_pol, pol_err = Runtime.check_policy(rt_id, self.config, {
     readonly = effective_readonly,
     workspace_root = self.ws and self.ws.root or nil,
@@ -1414,65 +1614,82 @@ function Controller:_run_external_runtime(gen, rt_id, text, opts)
   end
 
   local cwd = (type(opts.workspace_root) == 'string' and opts.workspace_root ~= '') and opts.workspace_root or self.ws.root
-  local packet = Runtime.build_context_packet(self, text, {
+  local initial_packet = Runtime.build_context_packet(self, text, {
     max_bytes = tonumber(rcfg.max_context_bytes) or 12000,
     share_ledger = rcfg.share_ledger ~= false,
     share_experiments = rcfg.share_experiments ~= false,
     task_spec = opts.task_spec,
     goal = opts.goal,
     extra = opts.extra,
+    structured_context = opts.structured_context,
+    readonly = effective_readonly,
   })
 
   if rcfg.confirm_external_context == true and not opts.confirmed_external_context then
-    local probe_st = Runtime.probe(rt_id, self.config)
-    local item = self:_add({
-      type = 'tool',
-      tool = 'external_context',
-      kind = 'other',
-      title = string.format('Send context & grant workspace access to %s (%s)', rt_id, tostring(probe_st.label or rt_id)),
-      status = 'awaiting_approval',
-      summary = string.format('%d bytes (%s) + direct workspace access to %s', packet.context_bytes or 0, table.concat(packet.shared_sources or {}, ', '), tostring(cwd)),
-      output = string.format(
-        'Destination runtime: %s (%s)\nWorkspace directly readable by external runtime: %s\n\n%s',
-        rt_id,
-        tostring(probe_st.label or rt_id),
-        tostring(cwd),
-        util.clip(packet.prompt or '(prompt only)', 2000)
-      ),
-      expanded = true,
-    })
-    local fut = async.future()
-    self.pending_approval = { item = item, future = fut, external = true }
-    self.machine:to(S.WAITING_APPROVAL, { item = item })
-    self.events:emit('approval_request', item)
-    local decision = fut.wait()
-    async.main()
+    local my_confirm_cancel = nil
+    local approved, deny_reason = self:confirm_external_context_transfer(rt_id, {
+      role = opts.graph_node_id and ('graph_node:' .. tostring(opts.graph_node_id)) or 'task',
+      bytes = initial_packet.context_bytes or 0,
+      workspace_root = cwd,
+      readonly_guarantee = effective_readonly and 'runtime_sandbox' or 'workspace_access',
+      preview = util.clip(initial_packet.prompt or '(prompt only)', 2000),
+      set_waiting = true,
+    }, function(fn)
+      my_confirm_cancel = fn
+      if self.gen == gen then
+        self.cancel_fn = fn
+      elseif type(fn) == 'function' then
+        pcall(fn)
+      end
+    end)
+    if self.gen == gen and self.cancel_fn == my_confirm_cancel then
+      self.cancel_fn = nil
+    end
     if self.gen ~= gen then
       return
     end
-    local approved = type(decision) == 'table' and (decision.action == 'approve' or decision.action == 'approve_always')
-    item.status = approved and 'done' or 'denied'
-    item.expanded = false
-    self:_update(item)
     if not approved then
       self.task.denials = (self.task.denials or 0) + 1
-      self:_finish(gen, S.CANCELLED, { reason = 'denied', message = 'External runtime context transfer denied by user' })
+      self:_finish(gen, S.CANCELLED, { reason = 'denied', message = tostring(deny_reason or 'External runtime context transfer denied by user') })
       return
     end
-    self.machine:to(S.THINKING)
+    if self.machine.current == S.WAITING_APPROVAL then
+      self.machine:to(S.THINKING)
+    end
+    -- P0-1: Re-evaluate effective readonly, runtime policy, AND live sharing policy
+    -- AFTER approval wait (rebuilding the packet unconditionally with live config so
+    -- toggling `share_ledger = false` during approval wait takes immediate effect!).
+    local post_ro = self:effective_readonly(opts)
+    local ok_pol2, pol_err2 = Runtime.check_policy(rt_id, self.config, {
+      readonly = post_ro,
+      workspace_root = self.ws and self.ws.root or nil,
+    })
+    if not ok_pol2 then
+      self:_finish(gen, S.FAILED, { reason = 'runtime_policy', message = pol_err2 or 'runtime blocked by policy after approval' })
+      return
+    end
+    effective_readonly = post_ro
+    rcfg = (self.config and self.config.runtime) or {}
+    initial_packet = Runtime.build_context_packet(self, text, {
+      max_bytes = tonumber(rcfg.max_context_bytes) or 12000,
+      share_ledger = rcfg.share_ledger ~= false,
+      share_experiments = rcfg.share_experiments ~= false,
+      task_spec = opts.task_spec,
+      goal = opts.goal,
+      extra = opts.extra,
+      structured_context = opts.structured_context,
+      readonly = effective_readonly,
+    })
   end
 
   local snap_ws = cwd == self.ws.root and self.ws or require('coagent.tools.workspace').new(cwd)
-  local before_snap = Runtime.snapshot_workspace_files(snap_ws)
-
   self.session.runtime_sessions = self.session.runtime_sessions or {}
-  local prev_sid = (not opts.fresh_session) and self.session.runtime_sessions[rt_id] or nil
 
   local user_msg = {
     role = 'user',
     content = text,
     from_user = not opts.generated or nil,
-    user_text = not opts.generated and text or nil,
+    user_text = not opts.generated and (opts.raw_user_text or text) or nil,
     runtime = rt_id,
   }
   table.insert(self.session.messages, user_msg)
@@ -1481,246 +1698,448 @@ function Controller:_run_external_runtime(gen, rt_id, text, opts)
   local probe_info = Runtime.probe(rt_id, self.config)
   t.runtime_id = rt_id
   t.runtime_version = probe_info.version
-  t.steps = (t.steps or 0) + 1
 
-  local assistant_item = nil
-  local streamed_chunks = {}
-  local done_future = async.future()
-  local handle = nil
+  local max_outer_turns = math.max(1, tonumber((self.config.limits or {}).max_steps) or 12)
+  local turn_idx = 0
+  local turn_prompt = nil -- nil on turn 1 uses `initial_packet.prompt`
 
-  local rt_task = {
-    prompt = packet.prompt,
-    cwd = cwd,
-    readonly = effective_readonly,
-    resume_session_id = prev_sid,
-    model = opts.model or (rcfg[rt_id] and rcfg[rt_id].model) or nil,
-    effort = opts.effort or (rcfg[rt_id] and rcfg[rt_id].effort) or nil,
-    timeout_ms = opts.timeout_ms or (rcfg[rt_id] and rcfg[rt_id].timeout_ms) or rcfg.default_timeout_ms or 300000,
-    graph_node_id = opts.graph_node_id,
-    context_packet = packet,
-  }
-  local rt_ctx = {
-    config = self.config,
-    cwd = cwd,
-    workspace_root = cwd,
-    workspace = snap_ws,
-    session = self.session,
-  }
+  while true do
+    if self.gen ~= gen then
+      return
+    end
+    -- P0-1: Re-evaluate effective readonly & runtime policy right BEFORE every turn!
+    local turn_ro = self:effective_readonly(opts)
+    local ok_tpol, tpol_err = Runtime.check_policy(rt_id, self.config, {
+      readonly = turn_ro,
+      workspace_root = self.ws and self.ws.root or nil,
+    })
+    if not ok_tpol then
+      self:_finish(gen, S.FAILED, { reason = 'runtime_policy', message = tpol_err or 'runtime blocked by policy before turn' })
+      return
+    end
+    effective_readonly = turn_ro
 
-  local ok_start, start_res, start_err = pcall(rt.start, rt_task, rt_ctx, {
-    on_delta = function(chunk)
-      if self.gen ~= gen or type(chunk) ~= 'string' or chunk == '' then
-        return
-      end
-      table.insert(streamed_chunks, chunk)
-      if not assistant_item then
-        assistant_item = self:_add({
-          type = 'assistant',
-          text = chunk,
-          streaming = true,
-          runtime = rt_id,
-        })
-        if self.machine:can(S.STREAMING) then
-          self.machine:to(S.STREAMING)
-        end
-      else
-        assistant_item.text = assistant_item.text .. chunk
-        self.events:emit('assistant_delta', { item = assistant_item, delta = chunk })
-      end
-    end,
-    on_item = function(ev_or_kind, payload)
-      if self.gen ~= gen then
-        return
-      end
-      local ev = type(ev_or_kind) == 'table' and ev_or_kind or {
-        kind = tostring(ev_or_kind or 'runtime_event'),
-        title = type(payload) == 'table' and (payload.title or payload.type or payload.command) or tostring(ev_or_kind or 'activity'),
-        summary = type(payload) == 'table' and (payload.summary or payload.status or payload.command) or '',
-        detail = type(payload) == 'table' and vim.json.encode(payload) or tostring(payload or ''),
-      }
-      t.tool_calls = (t.tool_calls or 0) + 1
-      self:_add({
-        type = 'tool',
-        tool = tostring(ev.kind or 'runtime_event'),
-        kind = 'other',
-        title = string.format('[%s] %s', rt_id, tostring(ev.title or ev.kind or 'activity')),
-        status = ev.status == 'running' and 'running' or (ev.status == 'failed' and 'error' or 'done'),
-        summary = util.clip(tostring(ev.summary or ev.detail or ''), 160),
-        output = ev.detail and util.redact(tostring(ev.detail)) or nil,
-      })
-    end,
-    on_approval = function(req, respond)
-      if self.gen ~= gen then
-        respond(false, 'task cancelled')
-        return
-      end
-      -- NEVER auto-approve external runtime approval requests; always route to user UI
-      -- with per-request correlation ID and safe decline on approval timeout.
-      local req_id = tostring(req.id or ('ext-req-' .. tostring(util.now())))
-      local responded = false
-      local function safe_respond(ok_flag, why)
-        if responded then
+    local berr = self:_check_budgets()
+    if berr then
+      self:notice('warn', 'Budget limit reached before external runtime turn: ' .. tostring(berr))
+      self:_finish(gen, S.PAUSED, { reason = 'limit', message = tostring(berr), runtime_id = rt_id })
+      return
+    end
+    turn_idx = turn_idx + 1
+    if turn_idx > max_outer_turns then
+      self:_finish(gen, S.PAUSED, { reason = 'limit', message = 'max outer turns reached on external runtime', runtime_id = rt_id })
+      return
+    end
+
+    local before_snap = Runtime.snapshot_workspace_files(snap_ws)
+    local prev_sid = (not opts.fresh_session or turn_idx > 1) and self.session.runtime_sessions[rt_id] or nil
+    t.steps = (t.steps or 0) + 1
+
+    local assistant_item = nil
+    local streamed_chunks = {}
+    local done_future = async.future()
+    local handle = nil
+
+    local prompt_for_turn = turn_idx == 1 and initial_packet.prompt or Runtime.build_context_packet(self, turn_prompt, {
+      max_bytes = tonumber(rcfg.max_context_bytes) or 12000,
+      share_ledger = false,
+      share_experiments = false,
+      readonly = effective_readonly,
+    }).prompt
+
+    local rt_task = {
+      prompt = prompt_for_turn,
+      cwd = cwd,
+      readonly = effective_readonly,
+      plan = t.planning == true,
+      resume_session_id = prev_sid,
+      model = opts.model or (rcfg[rt_id] and rcfg[rt_id].model) or nil,
+      effort = opts.effort or (rcfg[rt_id] and rcfg[rt_id].effort) or nil,
+      timeout_ms = opts.timeout_ms or (rcfg[rt_id] and rcfg[rt_id].timeout_ms) or rcfg.default_timeout_ms or 300000,
+      graph_node_id = opts.graph_node_id,
+      context_packet = turn_idx == 1 and initial_packet or nil,
+    }
+    local rt_ctx = {
+      config = self.config,
+      cwd = cwd,
+      workspace_root = cwd,
+      workspace = snap_ws,
+      session = self.session,
+    }
+
+    local ok_start, start_res, start_err = pcall(rt.start, rt_task, rt_ctx, {
+      on_delta = function(chunk)
+        if self.gen ~= gen or type(chunk) ~= 'string' or chunk == '' then
           return
         end
-        responded = true
-        respond(ok_flag, why)
-      end
-      local item = self:_add({
-        type = 'tool',
-        tool = tostring(req.kind or 'runtime_approval'),
-        kind = req.kind == 'fileChange' and 'write' or 'exec',
-        title = string.format('[%s approval #%s] %s', rt_id, req_id, tostring(req.title or req.command or req.kind or 'action')),
-        status = 'awaiting_approval',
-        summary = util.clip(tostring(req.command or req.detail or ''), 160),
-        output = req.detail and util.redact(tostring(req.detail)) or nil,
-        expanded = true,
-      })
-      local fut = async.future()
-      self.pending_approval = { item = item, future = fut, external = true, request_id = req_id }
-      self.machine:to(S.WAITING_APPROVAL, { item = item })
-      self.events:emit('approval_request', item)
-      local approval_timeout = tonumber((rcfg[rt_id] and rcfg[rt_id].approval_timeout_ms) or rcfg.approval_timeout_ms) or 120000
-      local ap_timer = nil
-      if approval_timeout > 0 then
-        ap_timer = vim.defer_fn(function()
+        table.insert(streamed_chunks, chunk)
+        if not assistant_item then
+          assistant_item = self:_add({
+            type = 'assistant',
+            text = chunk,
+            streaming = true,
+            runtime = rt_id,
+          })
+          t.last_item = assistant_item
+          if self.machine:can(S.STREAMING) then
+            self.machine:to(S.STREAMING)
+          end
+        else
+          assistant_item.text = assistant_item.text .. chunk
+          self.events:emit('assistant_delta', { item = assistant_item, delta = chunk })
+        end
+      end,
+      on_item = function(ev_or_kind, payload)
+        if self.gen ~= gen then
+          return
+        end
+        local ev = type(ev_or_kind) == 'table' and ev_or_kind or {
+          kind = tostring(ev_or_kind or 'runtime_event'),
+          title = type(payload) == 'table' and (payload.title or payload.type or payload.command) or tostring(ev_or_kind or 'activity'),
+          summary = type(payload) == 'table' and (payload.summary or payload.status or payload.command) or '',
+          detail = type(payload) == 'table' and vim.json.encode(payload) or tostring(payload or ''),
+        }
+        t.tool_calls = (t.tool_calls or 0) + 1
+        self:_add({
+          type = 'tool',
+          tool = tostring(ev.kind or 'runtime_event'),
+          kind = 'other',
+          title = string.format('[%s] %s', rt_id, tostring(ev.title or ev.kind or 'activity')),
+          status = ev.status == 'running' and 'running' or (ev.status == 'failed' and 'error' or 'done'),
+          summary = util.clip(tostring(ev.summary or ev.detail or ''), 160),
+          output = ev.detail and util.redact(tostring(ev.detail)) or nil,
+        })
+      end,
+      on_approval = function(req, respond)
+        if self.gen ~= gen then
+          respond(false, 'task cancelled')
+          return
+        end
+        -- NEVER auto-approve external runtime approval requests; classify both `write`
+        -- and `fileChange`, show path/command/reason/diff clearly, and queue FIFO so
+        -- concurrent approvals NEVER overwrite each other!
+        local req_id = tostring(req.id or ('ext-req-' .. tostring(util.now())))
+        local is_write = (req.kind == 'write' or req.kind == 'fileChange' or req.method == 'item/fileChange/requestApproval')
+        local responded = false
+        local function safe_respond(ok_flag, why)
           if responded then
             return
           end
-          if self.pending_approval and self.pending_approval.request_id == req_id then
-            self.pending_approval = nil
+          responded = true
+          respond(ok_flag, why)
+        end
+        local target_label = req.path or req.command or req.title or req.kind or 'action'
+        local out_parts = {}
+        if req.path then
+          table.insert(out_parts, 'Path: ' .. tostring(req.path))
+        end
+        if req.command then
+          table.insert(out_parts, 'Command: ' .. tostring(req.command))
+        end
+        if req.reason then
+          table.insert(out_parts, 'Reason: ' .. tostring(req.reason))
+        end
+        if req.diff then
+          table.insert(out_parts, 'Diff:\n' .. util.redact(tostring(req.diff)))
+        elseif req.detail then
+          table.insert(out_parts, util.redact(tostring(req.detail)))
+        end
+        local item = self:_add({
+          type = 'tool',
+          tool = tostring(req.kind or (is_write and 'write' or 'runtime_approval')),
+          kind = is_write and 'write' or 'exec',
+          title = string.format('[%s approval #%s] %s', rt_id, req_id, tostring(target_label)),
+          status = 'awaiting_approval',
+          summary = util.clip(tostring(req.reason or req.path or req.command or req.detail or ''), 160),
+          output = #out_parts > 0 and table.concat(out_parts, '\n') or nil,
+          expanded = true,
+        })
+        local fut = async.future()
+        local entry = {
+          item = item,
+          future = fut,
+          external = true,
+          request_id = req_id,
+          set_waiting = true,
+        }
+        self:_enqueue_approval(entry)
+        local approval_timeout = tonumber((rcfg[rt_id] and rcfg[rt_id].approval_timeout_ms) or rcfg.approval_timeout_ms) or 120000
+        local ap_timer = nil
+        if approval_timeout > 0 then
+          ap_timer = vim.defer_fn(function()
+            if responded then
+              return
+            end
+            self:_drop_approval_entry(entry)
+            fut.resolve({ action = 'deny', reason = 'approval timed out (auto-declined safely)' })
+          end, approval_timeout)
+        end
+        async.run(function()
+          local decision = fut.wait()
+          async.main()
+          if ap_timer and not ap_timer:is_closing() then
+            ap_timer:stop()
+            ap_timer:close()
           end
-          fut.resolve({ action = 'deny', reason = 'approval timed out (auto-declined safely)' })
-        end, approval_timeout)
-      end
-      async.run(function()
-        local decision = fut.wait()
-        async.main()
-        if ap_timer and not ap_timer:is_closing() then
-          ap_timer:stop()
-          ap_timer:close()
+          self:_drop_approval_entry(entry)
+          local approved = type(decision) == 'table' and (decision.action == 'approve' or decision.action == 'approve_always')
+          item.status = approved and 'done' or 'denied'
+          item.expanded = false
+          self:_update(item)
+          if not approved then
+            t.denials = (t.denials or 0) + 1
+          end
+          if self.gen == gen and self.machine.current == S.WAITING_APPROVAL and not self.pending_approval then
+            self.machine:to(S.THINKING)
+          end
+          safe_respond(approved, type(decision) == 'table' and decision.reason or (approved and 'approved' or 'denied'))
+        end)
+      end,
+      on_usage = function(u)
+        if self.gen ~= gen or type(u) ~= 'table' then
+          return
         end
-        local approved = type(decision) == 'table' and (decision.action == 'approve' or decision.action == 'approve_always')
-        item.status = approved and 'done' or 'denied'
-        item.expanded = false
-        self:_update(item)
-        if not approved then
-          t.denials = (t.denials or 0) + 1
-        end
-        if self.gen == gen and self.machine.current == S.WAITING_APPROVAL then
-          self.machine:to(S.THINKING)
-        end
-        safe_respond(approved, type(decision) == 'table' and decision.reason or (approved and 'approved' or 'denied'))
-      end)
-    end,
-    on_usage = function(u)
-      if self.gen ~= gen or type(u) ~= 'table' then
-        return
-      end
-      t.runtime_usage = u
-    end,
-    on_done = function(result)
-      done_future.resolve(result)
-    end,
-  })
-
-  if not ok_start or not start_res then
-    self:_finish(gen, S.FAILED, {
-      reason = 'runtime_start_failed',
-      message = string.format('%s failed to start: %s', rt_id, tostring(start_err or start_res)),
+        t.runtime_usage = u
+      end,
+      on_done = function(result)
+        done_future.resolve(result)
+      end,
     })
-    return
-  end
 
-  handle = start_res
-  self.cancel_fn = function()
-    if type(handle) == 'table' and type(handle.cancel) == 'function' then
-      pcall(handle.cancel)
-    elseif type(rt.cancel) == 'function' then
-      pcall(rt.cancel, handle)
+    if not ok_start or not start_res then
+      self:_finish(gen, S.FAILED, {
+        reason = 'runtime_start_failed',
+        message = string.format('%s failed to start: %s', rt_id, tostring(start_err or start_res)),
+      })
+      return
     end
-  end
 
-  local raw_result = done_future.wait()
-  async.main()
-  self.cancel_fn = nil
-  if self.gen ~= gen then
-    return
-  end
+    handle = start_res
+    local my_cancel = function()
+      if type(handle) == 'table' and type(handle.cancel) == 'function' then
+        pcall(handle.cancel)
+      elseif type(rt.cancel) == 'function' then
+        pcall(rt.cancel, handle)
+      end
+    end
+    if self.gen ~= gen then
+      pcall(my_cancel)
+      return
+    end
+    self.cancel_fn = my_cancel
 
-  local res = Runtime.normalize_result(raw_result, rt_id)
-  t.runtime_result = res
-  t.runtime_version = res.version or t.runtime_version
-  t.runtime_session_id = res.session_id
-  if res.session_id and res.session_id ~= '' then
-    self.session.runtime_sessions[rt_id] = res.session_id
-  end
+    local raw_result = done_future.wait()
+    async.main()
+    -- P0-2: NEVER clear a newer task's `self.cancel_fn` from a stale delayed callback!
+    if self.gen ~= gen then
+      return
+    end
+    if self.cancel_fn == my_cancel then
+      self.cancel_fn = nil
+    end
 
-  local after_snap = Runtime.snapshot_workspace_files(snap_ws)
-  local snap_diff = Runtime.diff_workspace_snapshots(before_snap, after_snap)
-  local diff_files = snap_diff.all or {}
-  t.external_diff_files = diff_files
-  if #diff_files > 0 then
-    t.edit_seq = (t.seq or 0) + 1
-    t.seq = t.edit_seq
-  end
+    local res = Runtime.normalize_result(raw_result, rt_id)
+    t.runtime_result = res
+    t.runtime_version = res.version or t.runtime_version
+    t.runtime_session_id = res.session_id
+    if res.session_id and res.session_id ~= '' then
+      self.session.runtime_sessions[rt_id] = res.session_id
+    end
 
-  -- Record token usage ONLY when explicitly reported (never fabricate 0 for unknown usage)
-  if res.usage and res.usage.unknown ~= true and (tonumber(res.usage.input_tokens) or tonumber(res.usage.output_tokens) or tonumber(res.usage.total_tokens)) then
-    local used_model = res.model or rt_task.model or rt_id
+    local after_snap = Runtime.snapshot_workspace_files(snap_ws)
+    local snap_diff = Runtime.diff_workspace_snapshots(before_snap, after_snap)
+    local diff_files = snap_diff.all or {}
+    if #diff_files > 0 then
+      t.external_diff_files = t.external_diff_files or {}
+      for _, f in ipairs(diff_files) do
+        if not vim.tbl_contains(t.external_diff_files, f) then
+          table.insert(t.external_diff_files, f)
+        end
+      end
+      t.edit_seq = (t.seq or 0) + 1
+      t.seq = t.edit_seq
+    end
+
+    -- Record EVERY external runtime request (including unknown-usage responses so
+    -- `requests` and `missing_usage_requests` are accurately tracked for budgets &
+    -- routing) strictly tagged with `runtime_id` & `billing_unit` so external
+    -- runtime usage is NEVER priced with Copilot's pricing table!
+    -- Round-7 P1-1: When `res.model_fallback` is true and the server did not
+    -- confirm its actual model (`res.model == nil`), record `'unknown'` rather
+    -- than attributing usage to the rejected requested model!
+    local used_model = res.model
+      or (res.model_fallback and 'unknown')
+      or rt_task.model
+      or rt_id
+    local has_u = type(res.usage) == 'table' and res.usage.unknown ~= true
+      and (tonumber(res.usage.input_tokens) or tonumber(res.usage.output_tokens) or tonumber(res.usage.total_tokens)) ~= nil
+    local u_payload = has_u and {
+      input_tokens = tonumber(res.usage.input_tokens) or 0,
+      output_tokens = tonumber(res.usage.output_tokens) or 0,
+      cached_tokens = tonumber(res.usage.cached_tokens) or 0,
+      total_tokens = tonumber(res.usage.total_tokens) or ((tonumber(res.usage.input_tokens) or 0) + (tonumber(res.usage.output_tokens) or 0)),
+    } or nil
     self:_record_role('builder', used_model, {
       model = used_model,
-      usage = {
-        input_tokens = tonumber(res.usage.input_tokens) or 0,
-        output_tokens = tonumber(res.usage.output_tokens) or 0,
-        cached_tokens = tonumber(res.usage.cached_tokens) or 0,
-        total_tokens = tonumber(res.usage.total_tokens) or ((tonumber(res.usage.input_tokens) or 0) + (tonumber(res.usage.output_tokens) or 0)),
-      },
+      runtime_id = rt_id,
+      billing_unit = res.billing_unit,
+      notices = res.notices,
+      usage = u_payload,
+    }, { runtime_id = rt_id, billing_unit = res.billing_unit })
+
+    local reply_text = (res.text and res.text ~= '') and res.text or table.concat(streamed_chunks)
+    if assistant_item then
+      assistant_item.text = reply_text ~= '' and reply_text or assistant_item.text
+      assistant_item.streaming = false
+      self:_update(assistant_item)
+    elseif reply_text ~= '' then
+      assistant_item = self:_add({
+        type = 'assistant',
+        text = reply_text,
+        streaming = false,
+        runtime = rt_id,
+      })
+      t.last_item = assistant_item
+    end
+    if reply_text ~= '' then
+      table.insert(self.session.messages, {
+        role = 'assistant',
+        content = reply_text,
+        runtime = rt_id,
+      })
+    end
+
+    if res.status ~= 'completed' then
+      local final_state = S.FAILED
+      local info = { runtime_id = rt_id, runtime_session_id = res.session_id }
+      if res.status == 'cancelled' then
+        final_state = S.CANCELLED
+        info.reason = 'cancelled'
+        info.message = res.error or 'Cancelled'
+      elseif res.status == 'rate_limited' or res.rate_limited == true then
+        final_state = S.PAUSED
+        info.reason = 'rate_limited'
+        info.message = res.error or (rt_id .. ' rate/quota limit reached (official limit respected)')
+        self:notice('warn', info.message)
+      elseif res.status == 'timeout' then
+        final_state = S.FAILED
+        info.reason = 'timeout'
+        info.message = res.error or (rt_id .. ' timed out')
+      else
+        final_state = S.FAILED
+        info.reason = 'runtime_error'
+        info.message = res.error or (rt_id .. ' returned status: ' .. tostring(res.status))
+      end
+      self:_finish(gen, final_state, info)
+      return
+    end
+
+    -- `/plan` mode parity: transition plan into `ready` approval state!
+    if t.planning then
+      self:_plan_ready(gen, { content = reply_text })
+      if self.gen ~= gen then
+        return
+      end
+      self:_finish(gen, S.COMPLETED, { reason = 'plan_ready', runtime_id = rt_id, runtime_session_id = res.session_id })
+      return
+    end
+
+    -- Outer quality gates (same contract as Native Runtime!):
+    --   Advisor final review -> FinalCheck -> Standalone EvidenceLoop -> Supervisor
+    local note = nil
+    if not note then
+      local stopped
+      note, stopped = self:_review_final(gen, reply_text)
+      if self.gen ~= gen or stopped then
+        return
+      end
+    end
+    if not note then
+      local stopped
+      note, stopped = FinalCheck.final(self, gen, reply_text)
+      if self.gen ~= gen or stopped then
+        return
+      end
+    end
+    if not note then
+      local stopped
+      note, stopped = self:_evaluate_evidence_loop(gen, t, { runtime_id = rt_id, runtime_session_id = res.session_id })
+      if self.gen ~= gen or stopped then
+        return
+      end
+    end
+    if not note and not t.suppress_supervisor then
+      local stopped
+      note, stopped = Supervisor.after_turn(self, gen, reply_text)
+      if self.gen ~= gen or stopped then
+        return
+      end
+    end
+    if not note then
+      self:_finish(gen, S.COMPLETED, { reason = 'model_done', runtime_id = rt_id, runtime_session_id = res.session_id })
+      return
+    end
+
+    -- Continue external runtime turn with gate feedback
+    table.insert(self.session.messages, { role = 'user', content = note, injected = true })
+    turn_prompt = note
+  end
+end
+
+--- Shared Evidence Loop evaluation gate for BOTH Native and External runtimes
+--- (P1-1: NEVER lets `STOP` or `NEED_USER` fall through to `COMPLETED`!).
+---@param gen integer
+---@param t table active task
+---@param finish_extra table?
+---@return string? feedback_note, boolean stopped
+function Controller:_evaluate_evidence_loop(gen, t, finish_extra)
+  local el_cfg = self.config.evidence_loop
+  if not (type(el_cfg) == 'table' and el_cfg.enabled == true and t and not t.graph_node_id and not t.planning) then
+    return nil, false
+  end
+  local EvidenceLoop = require('coagent.agent.evidence_loop')
+  if not t.evidence_loop_state then
+    t.evidence_loop_state = EvidenceLoop.new_state({
+      max_attempts = el_cfg.max_attempts or 3,
+      max_same_failure = el_cfg.max_same_failure or 2,
+      max_no_progress = el_cfg.max_no_progress or 2,
+      max_duration_ms = self.config.limits and self.config.limits.max_duration_ms or nil,
+      allow_replan = false,
     })
   end
-
-  local reply_text = (res.text and res.text ~= '') and res.text or table.concat(streamed_chunks)
-  if assistant_item then
-    assistant_item.text = reply_text ~= '' and reply_text or assistant_item.text
-    assistant_item.streaming = false
-    self:_update(assistant_item)
-  elseif reply_text ~= '' then
-    assistant_item = self:_add({
-      type = 'assistant',
-      text = reply_text,
-      streaming = false,
-      runtime = rt_id,
-    })
+  local req_v = t.require_verification == true
+    or (el_cfg.require_verification_on_edits ~= false and t.edit_seq ~= nil)
+  local ev_res = EvidenceLoop.collect_from_controller(self, t, { state = S.COMPLETED }, {
+    attempt = (t.evidence_loop_state.attempt or 0) + 1,
+    require_verification = req_v,
+  })
+  t.evidence_result = ev_res
+  local berr = self:_check_budgets()
+  local dec = EvidenceLoop.decide_transition(ev_res, t.evidence_loop_state, {
+    budget_exceeded = berr ~= nil,
+    budget_reason = berr,
+  })
+  if dec.action == 'SUCCESS' then
+    return nil, false
   end
-  if reply_text ~= '' then
-    table.insert(self.session.messages, {
-      role = 'assistant',
-      content = reply_text,
-      runtime = rt_id,
-    })
+  if dec.action == 'RETRY' or dec.action == 'REPAIR' then
+    return dec.feedback, false
   end
-
-  local final_state = S.COMPLETED
-  local info = { runtime_id = rt_id, runtime_session_id = res.session_id }
-  if res.status == 'cancelled' then
-    final_state = S.CANCELLED
-    info.reason = 'cancelled'
-    info.message = res.error or 'Cancelled'
-  elseif res.status == 'rate_limited' or res.rate_limited == true then
-    final_state = S.PAUSED
-    info.reason = 'rate_limited'
-    info.message = res.error or (rt_id .. ' rate/quota limit reached (official limit respected)')
-    self:notice('warn', info.message)
-  elseif res.status == 'timeout' then
-    final_state = S.FAILED
-    info.reason = 'timeout'
-    info.message = res.error or (rt_id .. ' timed out')
-  elseif res.status ~= 'completed' then
-    final_state = S.FAILED
-    info.reason = 'runtime_error'
-    info.message = res.error or (rt_id .. ' returned status: ' .. tostring(res.status))
-  end
-
-  self:_finish(gen, final_state, info)
+  -- STOP, NEED_USER, or any non-success terminal action MUST fail closed (never COMPLETED!)
+  local action = tostring(dec.action or 'STOP')
+  local reason_code = action == 'NEED_USER' and 'evidence_loop_need_user'
+    or action == 'STOP' and 'evidence_loop_stopped'
+    or ('evidence_loop_' .. action:lower())
+  local msg = tostring(dec.reason or ('evidence loop ' .. action .. ': verification or goal not satisfied'))
+  self:notice('warn', string.format('Evidence Loop %s: %s', action, msg))
+  local info = vim.tbl_extend('force', {
+    reason = reason_code,
+    message = msg,
+    evidence_action = action,
+    evidence_result = ev_res,
+  }, finish_extra or {})
+  self:_finish(gen, S.FAILED, info)
+  return nil, true
 end
 
 ------------------------------------------------------------------------------
@@ -1800,7 +2219,13 @@ function Controller:submit(text, opts)
   local effective_rt = opts.runtime or self:runtime_id()
   if effective_rt and effective_rt ~= 'native' then
     local Runtime = require('coagent.runtime')
-    local effective_readonly = (opts.readonly == true) or (self.permissions and self.permissions.mode == 'readonly')
+    local rcfg_pre = self:research()
+    local will_be_advisory = rcfg_pre.enabled and rcfg_pre.granularity == 'advisory' and not opts.plan_approved and not opts.allow_write
+    local will_be_planning = (not opts.plan_approved) and (not opts.skip_plan)
+      and (opts.plan == true or self:plan_phase() == 'planning' or self:plan_phase() == 'ready'
+        or (rcfg_pre.enabled and rcfg_pre.granularity == 'planning' and not opts.readonly)
+        or (self.config.plan and self.config.plan.default and not opts.readonly))
+    local effective_readonly = self:effective_readonly(opts) or will_be_advisory or will_be_planning == true
     local ok_pol, pol_err = Runtime.check_policy(effective_rt, self.config, {
       readonly = effective_readonly,
       workspace_root = self.ws and self.ws.root or nil,
@@ -1938,24 +2363,29 @@ function Controller:submit(text, opts)
     for _, e in ipairs(errors) do
       self:notice('warn', e)
     end
-    local content = prefix .. (clean ~= '' and clean or text)
+    local core_content = prefix .. (clean ~= '' and clean or text)
     if note then
-      content = note .. '\n\n' .. content
+      core_content = note .. '\n\n' .. core_content
     end
     if opts.extra then
-      content = content .. '\n\n' .. opts.extra
+      core_content = core_content .. '\n\n' .. opts.extra
     end
     if skill_text then
-      content = string.format('[Use the skill "%s" for this task; it is loaded below.]\n\n', skill.name) .. content .. '\n\n' .. skill_text
+      core_content = string.format('[Use the skill "%s" for this task; it is loaded below.]\n\n', skill.name) .. core_content .. '\n\n' .. skill_text
     end
     if #atts > 0 then
-      content = content .. '\n\n' .. table.concat(atts, '\n\n')
+      core_content = core_content .. '\n\n' .. table.concat(atts, '\n\n')
       self.session.items[#self.session.items].attachments = #atts
     end
-    -- the project ledger digest: once per change, in the task's first
-    -- message (append-only; the system prompt and earlier turns stay cached)
+    -- Keep ledger / research digests structured separately so external runtimes
+    -- strictly enforce `runtime.share_ledger = false` (P0-4) while native runtime
+    -- keeps the exact same prompt layout!
+    local content = core_content
+    local ledger_digest_block = nil
+    local research_digest_block = nil
     local digest, rev = self:_ledger_digest()
     if digest then
+      ledger_digest_block = digest
       content = content .. '\n\n' .. digest
       user_item.ledger = rev
       self:_update(user_item)
@@ -1969,7 +2399,8 @@ function Controller:submit(text, opts)
       if rdigest and rdigest ~= '' then
         local rrev = vim.fn.sha256(rdigest):sub(1, 12)
         if RL.injected_rev(self.session.messages) ~= rrev then
-          content = content .. '\n\n<research_ledger rev="' .. rrev .. '">\n' .. rdigest .. '\n</research_ledger>'
+          research_digest_block = '<research_ledger rev="' .. rrev .. '">\n' .. rdigest .. '\n</research_ledger>'
+          content = content .. '\n\n' .. research_digest_block
         end
       end
     end
@@ -2051,6 +2482,9 @@ function Controller:submit(text, opts)
             text = text,
             clean = clean,
             content = content,
+            core_content = core_content,
+            ledger_digest = ledger_digest_block,
+            research_digest = research_digest_block,
             own = own,
             images = images,
             user_item = user_item.id,
@@ -2140,12 +2574,20 @@ function Controller:submit(text, opts)
     end
     -- Dispatch to external Execution Runtime AFTER Prompt Director / Task Director
     -- so Directors & Task Graph work identically with ZERO GitHub Copilot calls!
+    -- Pass `core_content` (plan prefix, skills, @/# attachments, opts.extra) and
+    -- separate `structured_context` (ledger / research digests) so `build_context_packet`
+    -- strictly enforces `runtime.share_ledger = false` (P0-4) right before transmission!
     if effective_rt and effective_rt ~= 'native' then
       local ext_opts = vim.tbl_extend('force', {}, opts, {
+        raw_user_text = text,
         task_spec = director_spec or opts.task_spec,
-        extra = director_guidance and ((opts.extra and (opts.extra .. '\n\n') or '') .. director_guidance) or opts.extra,
+        extra = director_guidance,
+        structured_context = {
+          ledger_digest = ledger_digest_block,
+          research_digest = research_digest_block,
+        },
       })
-      self:_run_external_runtime(gen, effective_rt, clean ~= '' and clean or text, ext_opts)
+      self:_run_external_runtime(gen, effective_rt, core_content, ext_opts)
       return
     end
     -- Explicit per-task Execution Profile override (e.g. counterfactual branch eval)
@@ -2310,7 +2752,7 @@ function Controller:submit(text, opts)
     suppress_supervisor = opts.suppress_supervisor or nil,
     graph_node_id = opts.graph_node_id or nil,
     graph_instance_id = opts.graph_instance_id or nil,
-    runtime_id = effective_rt ~= 'native' and effective_rt or nil,
+    runtime_id = effective_rt or 'native',
     node_budget = opts.node_budget or nil,
     require_verification = opts.require_verification or nil,
     multi_perspective_review = opts.multi_perspective_review or nil,
@@ -2572,6 +3014,20 @@ function Controller:_execute_director_pending(pending, opts)
   local guidance = spec and TaskSpec.format_for_execution(spec, { edited = spec.edited }) or nil
   local user_item = pending.user_item and self.session:get_item(pending.user_item) or nil
   return self:_start(function(gen)
+    local rt_id = self:runtime_id()
+    if rt_id and rt_id ~= 'native' then
+      self:_run_external_runtime(gen, rt_id, pending.core_content or content, {
+        raw_user_text = pending.text,
+        task_spec = spec,
+        extra = guidance,
+        structured_context = {
+          ledger_digest = pending.ledger_digest,
+          research_digest = pending.research_digest,
+        },
+        readonly = po.readonly or nil,
+      })
+      return
+    end
     local msg = {
       role = 'user',
       content = content,
@@ -2809,6 +3265,9 @@ function Controller:stop(reason)
     self.research_loop:stop('stopped by user')
   end
   if self.graph_engine and self.graph_engine:active() and reason ~= 'dispose' then
+    if self.graph_engine._cancel_active_batches then
+      self.graph_engine:_cancel_active_batches()
+    end
     local gr = self.graph_engine:run()
     if gr then
       gr.user_stopped = true
@@ -2867,6 +3326,8 @@ function Controller:stop(reason)
   end
   local pending = self.pending_approval
   self.pending_approval = nil
+  local queued_approvals = self._approval_queue or {}
+  self._approval_queue = {}
   if self.resume_future then
     local f = self.resume_future
     self.resume_future = nil
@@ -2895,7 +3356,14 @@ function Controller:stop(reason)
   end
   self.session:repair('CANCELLED: the user stopped the task before this tool call completed. Do not assume it ran.')
   if pending then
+    pending.settled = true
     pending.future.resolve({ action = 'cancel' })
+  end
+  for _, qp in ipairs(queued_approvals) do
+    if qp and not qp.settled then
+      qp.settled = true
+      qp.future.resolve({ action = 'cancel' })
+    end
   end
   if reason ~= 'dispose' then
     self:_finish_now(S.CANCELLED, { reason = 'user', message = 'Stopped by user' })
@@ -2910,12 +3378,24 @@ end
 ---@return boolean
 function Controller:approve(item_id, decision)
   local p = self.pending_approval
-  if not p or (item_id and p.item.id ~= item_id) then
-    return false
+  if p and (not item_id or p.item.id == item_id) then
+    self.pending_approval = nil
+    p.settled = true
+    p.future.resolve(decision)
+    self:_pump_approval_queue()
+    return true
   end
-  self.pending_approval = nil
-  p.future.resolve(decision)
-  return true
+  if item_id and self._approval_queue then
+    for i, q in ipairs(self._approval_queue) do
+      if q.item and q.item.id == item_id then
+        table.remove(self._approval_queue, i)
+        q.settled = true
+        q.future.resolve(decision)
+        return true
+      end
+    end
+  end
+  return false
 end
 
 ---@return table? pending {item, prepared}
@@ -3719,8 +4199,10 @@ end
 
 --- Monthly budget check: the exceeded budget, or a one-time notice (per
 --- instance and month) at `budget_warn_at`.
+---@param opts {post_run:boolean?}?
 ---@return string? message, string? kind 'monthly_credits'|'monthly_tokens'
-function Controller:_check_monthly()
+function Controller:_check_monthly(opts)
+  opts = opts or {}
   local l = self.config.limits
   local m = self:monthly()
   local warn_at = tonumber(l.budget_warn_at) or 0.8
@@ -3737,7 +4219,13 @@ function Controller:_check_monthly()
   for _, c in ipairs(checks) do
     local kind, max, used, fmt = c[1], c[2], c[3], c[4]
     if max and used then
-      if used >= max then
+      local exceeded
+      if opts.post_run then
+        exceeded = used > max
+      else
+        exceeded = used >= max
+      end
+      if exceeded then
         return string.format('Reached the %s budget: %s of %s since %s.', BUDGET_LABEL[kind], fmt(used), fmt(max), m.period.since), kind
       end
       local key = m.period.key .. ':' .. kind .. ':' .. max
@@ -4170,33 +4658,10 @@ function Controller:_loop(gen)
       if not note then
         -- Standalone Evidence-driven Loop (opt-in; skipped inside Graph nodes where
         -- Graph Engine owns node-level retries to prevent nested/duplicate loops)
-        local el_cfg = self.config.evidence_loop
-        if type(el_cfg) == 'table' and el_cfg.enabled == true and not self.task.graph_node_id and not self.task.planning then
-          local EvidenceLoop = require('coagent.agent.evidence_loop')
-          if not self.task.evidence_loop_state then
-            self.task.evidence_loop_state = EvidenceLoop.new_state({
-              max_attempts = el_cfg.max_attempts or 3,
-              max_same_failure = el_cfg.max_same_failure or 2,
-              max_no_progress = el_cfg.max_no_progress or 2,
-              max_duration_ms = self.config.limits and self.config.limits.max_duration_ms or nil,
-              allow_replan = false,
-            })
-          end
-          local req_v = self.task.require_verification == true
-            or (el_cfg.require_verification_on_edits ~= false and self.task.edit_seq ~= nil)
-          local ev_res = EvidenceLoop.collect_from_controller(self, self.task, { state = S.COMPLETED }, {
-            attempt = (self.task.evidence_loop_state.attempt or 0) + 1,
-            require_verification = req_v,
-          })
-          self.task.evidence_result = ev_res
-          local berr = self:_check_budgets()
-          local dec = EvidenceLoop.decide_transition(ev_res, self.task.evidence_loop_state, {
-            budget_exceeded = berr ~= nil,
-            budget_reason = berr,
-          })
-          if dec.action == 'RETRY' or dec.action == 'REPAIR' then
-            note = dec.feedback
-          end
+        local stopped
+        note, stopped = self:_evaluate_evidence_loop(gen, self.task)
+        if self.gen ~= gen or stopped then
+          return
         end
       end
       if not note and not self.task.suppress_supervisor then
@@ -6464,7 +6929,7 @@ function Controller:_finish_now(state, info)
   require('coagent.agent.keepalive').stop(self)
   self.permissions:set_task_readonly(false)
   self.session:repair()
-  self.pending_approval = nil
+  self:_clear_all_approvals('task finished')
   local t = self.task or { started = util.now(), steps = 0, tool_calls = 0, checks = {} }
   t.finished = true -- /strong and strong planning end with the task
   local changes = {}
@@ -6478,6 +6943,7 @@ function Controller:_finish_now(state, info)
     state = state,
     reason = info.reason,
     message = info.message,
+    evidence_action = info.evidence_action,
     steps = t.steps + (t.prior_steps or 0),
     tool_calls = t.tool_calls + (t.prior_tool_calls or 0),
     checkpoints = t.checkpoints, -- monitoring checkpoint requests (not in steps)

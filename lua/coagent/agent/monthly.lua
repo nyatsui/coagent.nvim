@@ -243,14 +243,36 @@ end
 --- Usage of one model response, ready for `M.add`.
 --- Uses the unified `Usage.estimate` / `Pricing` engine (`usage.rates` > official
 --- Copilot pricing table) with per-request long-context tier evaluation.
+--- For non-native runtimes (`codex`, `antigravity`, etc.), NEVER applies Copilot's
+--- pricing table: records `credits = nil`, `runtime_id`, `billing_unit`, and
+--- `cost_status = 'external_runtime'`.
 ---@param role string
 ---@param model string
 ---@param res table? backend response
 ---@param rates table?
----@return {model:string, credits:number?, tokens:number, total_tokens:number, cost_status:string?, pricing_source:string?, partial:boolean?, missing_usage:boolean?}
-function M.entry(role, model, res, rates)
+---@param runtime_id string?
+---@return {model:string, credits:number?, tokens:number, total_tokens:number, cost_status:string?, pricing_source:string?, partial:boolean?, missing_usage:boolean?, runtime_id:string?, billing_unit:string?}
+function M.entry(role, model, res, rates, runtime_id)
+  local rt_id = runtime_id or (type(res) == 'table' and res.runtime_id) or 'native'
   local acc = Usage.new()
-  Usage.add(acc, role, model, res, nil, { rates = rates })
+  Usage.add(acc, role, model, res, nil, { rates = rates, runtime_id = rt_id })
+  if rt_id ~= 'native' then
+    local ok_rt, Runtime = pcall(require, 'coagent.runtime')
+    local bu = (type(res) == 'table' and res.billing_unit)
+      or (ok_rt and Runtime.BILLING_UNITS and Runtime.BILLING_UNITS[rt_id])
+      or 'unknown'
+    return {
+      model = tostring((type(res) == 'table' and res.model) or model or rt_id),
+      credits = nil,
+      tokens = Usage.budget_tokens(acc, 'billed_equivalent'),
+      total_tokens = acc.tokens,
+      cost_status = 'external_runtime',
+      pricing_source = 'external:' .. tostring(rt_id),
+      missing_usage = ((acc.missing_usage_requests or 0) > 0) or nil,
+      runtime_id = rt_id,
+      billing_unit = bu,
+    }
+  end
   local name = next(acc.models)
   local m = acc.models[name] or {}
   local credits, _, _, detail = Usage.estimate(acc, rates)
@@ -264,13 +286,15 @@ function M.entry(role, model, res, rates)
     pricing_source = detail and detail.pricing_source or nil,
     partial = (credits ~= nil and st ~= 'monetary_estimated') or nil,
     missing_usage = ((acc.missing_usage_requests or 0) > 0) or nil,
+    runtime_id = 'native',
+    billing_unit = 'copilot_credits',
   }
 end
 
 --- Add one response to the month file.
 ---@param dir string?
 ---@param period Coagent.MonthPeriod
----@param e {model:string, credits:number?, tokens:number, total_tokens:number, pricing_source:string?, partial:boolean?, missing_usage:boolean?}
+---@param e {model:string, credits:number?, tokens:number, total_tokens:number, pricing_source:string?, partial:boolean?, missing_usage:boolean?, runtime_id:string?, billing_unit:string?}
 ---@param project string? workspace root
 ---@return boolean ok, string? err
 function M.add(dir, period, e, project)
@@ -281,7 +305,25 @@ function M.add(dir, period, e, project)
     if e.missing_usage then
       d.missing_usage_requests = (d.missing_usage_requests or 0) + 1
     end
-    if e.credits ~= nil then
+    local rt_id = e.runtime_id or 'native'
+    if rt_id ~= 'native' then
+      d.by_runtime = d.by_runtime or {}
+      local r = d.by_runtime[rt_id] or {
+        runtime = rt_id,
+        billing_unit = e.billing_unit or 'unknown',
+        requests = 0,
+        tokens = 0,
+        total_tokens = 0,
+      }
+      d.by_runtime[rt_id] = r
+      r.requests = r.requests + 1
+      r.tokens = r.tokens + (e.tokens or 0)
+      r.total_tokens = r.total_tokens + (e.total_tokens or 0)
+      if e.missing_usage then
+        r.missing_usage_requests = (r.missing_usage_requests or 0) + 1
+      end
+      d.unpriced_requests = (d.unpriced_requests or 0) + 1
+    elseif e.credits ~= nil then
       d.priced_requests = (d.priced_requests or 0) + 1
       if e.pricing_source == 'builtin_table' or e.pricing_source == 'mixed' then
         d.builtin_priced_requests = (d.builtin_priced_requests or 0) + 1

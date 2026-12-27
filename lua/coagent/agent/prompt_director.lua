@@ -445,8 +445,10 @@ function M.build_context(ctrl, text, opts)
     end
   end
 
+  local allow_ledger = (not ctrl.can_share_ledger) or ctrl:can_share_ledger()
+
   -- 5. Compact Ledger summary + top Capability Catalog search hits (UNTRUSTED DATA)
-  if ctrl.ledger and ctrl.ledger:exists() and harness_allows(ctrl, 'ledger') then
+  if allow_ledger and ctrl.ledger and ctrl.ledger:exists() and harness_allows(ctrl, 'ledger') then
     local ledger_budget = math.min(3500, math.floor((max_bytes - used) * 0.5))
     if ledger_budget >= 400 then
       local lctx = FinalCheck.ledger_goal_context(ctrl, ledger_budget, text)
@@ -465,7 +467,7 @@ function M.build_context(ctrl, text, opts)
   end
 
   -- 6. Research Mode Evidence Ledger & duplicate-experiment check (UNTRUSTED DATA)
-  if rcfg.enabled and rcfg.evidence_ledger then
+  if allow_ledger and rcfg.enabled and rcfg.evidence_ledger then
     local res_budget = math.min(2600, max_bytes - used - 200)
     if res_budget >= 300 then
       local rbrief = Research.context_brief(ctrl, text, res_budget)

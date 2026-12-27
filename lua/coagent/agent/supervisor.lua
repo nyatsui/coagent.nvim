@@ -483,12 +483,12 @@ function M.after_turn(ctrl, gen, answer)
     return nil
   end
   local roles = ctrl:roles()
-  local why = M.problem(roles)
+  local why = M.problem(roles, ctrl)
   if why then
     warn_once(ctrl, why)
     return nil
   end
-  local model = M.model_for(roles)
+  local model = M.model_for(roles, ctrl)
   local opts = roles.supervisor_opts or {}
   local max_rounds = math.max(0, tonumber(opts.max_rounds) or 5)
   local rounds = t.supervisor_rounds or 0

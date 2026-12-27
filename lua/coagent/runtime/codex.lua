@@ -214,6 +214,10 @@ function M.start(task, context, callbacks)
   local usage_data = nil
   local server_version = nil
   local model_used = task.model or cfg.model
+  local effort_req = task.effort or cfg.effort
+  if effort_req == '' or effort_req == 'off' then
+    effort_req = nil
+  end
   local stderr_buf = {}
 
   local timer = nil
@@ -284,15 +288,30 @@ function M.start(task, context, callbacks)
   end
 
   local function start_turn()
-    send_req('turn/start', {
+    local turn_params = {
       threadId = thread_id,
       input = { { type = 'text', text = tostring(task.prompt or '') } },
-    }, function(res, err)
+    }
+    if model_used and model_used ~= '' then
+      turn_params.model = model_used
+    end
+    if effort_req then
+      turn_params.effort = effort_req
+    end
+    send_req('turn/start', turn_params, function(res, err)
       if err then
         return finish('failed', 'turn/start failed: ' .. tostring(err.message or vim.inspect(err)))
       end
-      if type(res) == 'table' and type(res.turn) == 'table' then
-        turn_id = res.turn.id
+      if type(res) == 'table' then
+        if type(res.turn) == 'table' then
+          turn_id = res.turn.id
+          if type(res.turn.model) == 'string' and res.turn.model ~= '' then
+            model_used = res.turn.model
+          end
+        end
+        if type(res.model) == 'string' and res.model ~= '' then
+          model_used = res.model
+        end
       end
     end)
   end
@@ -300,19 +319,36 @@ function M.start(task, context, callbacks)
   local function open_thread()
     local sandbox_mode = task.readonly and 'read-only' or (cfg.sandbox or 'workspace-write')
     if thread_id and thread_id ~= '' then
-      send_req('thread/resume', {
+      local resume_params = {
         threadId = thread_id,
         cwd = cwd,
         sandbox = sandbox_mode,
-      }, function(res, err)
+      }
+      if model_used and model_used ~= '' then
+        resume_params.model = model_used
+      end
+      if effort_req then
+        resume_params.config = { model_reasoning_effort = effort_req }
+      end
+      send_req('thread/resume', resume_params, function(res, err)
         if err then
           -- Fallback: start a fresh thread if old thread ID expired
           thread_id = nil
           open_thread()
           return
         end
-        if type(res) == 'table' and type(res.thread) == 'table' and res.thread.id then
-          thread_id = res.thread.id
+        if type(res) == 'table' then
+          if type(res.thread) == 'table' then
+            if res.thread.id then
+              thread_id = res.thread.id
+            end
+            if type(res.thread.model) == 'string' and res.thread.model ~= '' then
+              model_used = res.thread.model
+            end
+          end
+          if type(res.model) == 'string' and res.model ~= '' then
+            model_used = res.model
+          end
         end
         start_turn()
       end)
@@ -326,13 +362,23 @@ function M.start(task, context, callbacks)
     if model_used and model_used ~= '' then
       params.model = model_used
     end
+    if effort_req then
+      params.config = { model_reasoning_effort = effort_req }
+    end
     send_req('thread/start', params, function(res, err)
       if err then
         return finish('failed', 'thread/start failed: ' .. tostring(err.message or vim.inspect(err)))
       end
-      if type(res) == 'table' and type(res.thread) == 'table' then
-        thread_id = res.thread.id
-        model_used = res.thread.model or model_used
+      if type(res) == 'table' then
+        if type(res.thread) == 'table' then
+          thread_id = res.thread.id
+          if type(res.thread.model) == 'string' and res.thread.model ~= '' then
+            model_used = res.thread.model
+          end
+        end
+        if type(res.model) == 'string' and res.model ~= '' then
+          model_used = res.model
+        end
       end
       start_turn()
     end)
@@ -456,11 +502,19 @@ function M.start(task, context, callbacks)
       }
       if callbacks.on_usage then callbacks.on_usage(usage_data) end
     elseif method == 'turn/started' then
-      if type(params.turn) == 'table' and params.turn.id then
-        turn_id = params.turn.id
+      if type(params.turn) == 'table' then
+        if params.turn.id then
+          turn_id = params.turn.id
+        end
+        if type(params.turn.model) == 'string' and params.turn.model ~= '' then
+          model_used = params.turn.model
+        end
       end
     elseif method == 'turn/completed' then
       local turn = type(params.turn) == 'table' and params.turn or {}
+      if type(turn.model) == 'string' and turn.model ~= '' then
+        model_used = turn.model
+      end
       local st = tostring(turn.status or 'completed')
       local err_msg = type(turn.error) == 'table' and (turn.error.message or vim.inspect(turn.error)) or (type(turn.error) == 'string' and turn.error or nil)
       if st == 'interrupted' then

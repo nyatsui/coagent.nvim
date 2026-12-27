@@ -190,7 +190,22 @@ local function start_acp(transport, task, context, callbacks, cfg, version, t0)
   local text_chunks, approvals_log = {}, {}
   local approval_timers, responded_approvals = {}, {}
   local usage_data = nil
-  local model_used = task.model or cfg.model
+  local requested_model = task.model or cfg.model
+  if requested_model == '' then
+    requested_model = nil
+  end
+  -- Round-6 P1-3: NEVER record an unconfirmed requested model as the actual
+  -- model used! Only set `model_used` when confirmed by the ACP server.
+  local model_used = nil
+  local server_current_model = nil
+  local model_fallback = false
+  local effort_fallback = false
+  local notices = {}
+  local last_stop_reason = nil
+  local effort_req = task.effort or cfg.effort
+  if effort_req == '' or effort_req == 'off' then
+    effort_req = nil
+  end
   local stderr_buf = {}
   local timer = nil
 
@@ -222,6 +237,11 @@ local function start_acp(transport, task, context, callbacks, cfg, version, t0)
     local res = require('coagent.runtime').normalize_result({
       version = version,
       model = model_used,
+      requested_model = requested_model,
+      model_fallback = model_fallback,
+      effort_fallback = effort_fallback,
+      notices = notices,
+      stop_reason = last_stop_reason,
       session_id = session_id,
       status = status,
       text = table.concat(text_chunks, ''),
@@ -254,11 +274,16 @@ local function start_acp(transport, task, context, callbacks, cfg, version, t0)
         return finish('failed', 'ACP session/prompt failed: ' .. tostring(err.message or vim.inspect(err)))
       end
       local stop_reason = type(res) == 'table' and tostring(res.stopReason or 'end_turn') or 'end_turn'
+      last_stop_reason = stop_reason
       if stop_reason == 'cancelled' then
         cancelled = true
         finish('cancelled', nil)
-      else
+      elseif stop_reason == 'end_turn' or stop_reason == '' then
         finish('completed', nil)
+      else
+        -- Round-6 P1-3: Non-normal ACP stopReason (`max_tokens`, `refusal`,
+        -- `max_turn_requests`, etc.) MUST NOT be treated as normal completion!
+        finish('failed', 'ACP session/prompt stopped abnormally: stopReason=' .. stop_reason)
       end
     end)
   end
@@ -349,6 +374,11 @@ local function start_acp(transport, task, context, callbacks, cfg, version, t0)
           total_tokens = tonumber(upd.totalTokens or upd.total_tokens),
         }
         if callbacks.on_usage then callbacks.on_usage(usage_data) end
+      elseif utype == 'current_model_update' or type(upd.modelId) == 'string' then
+        local mid = upd.modelId or upd.model
+        if type(mid) == 'string' and mid ~= '' then
+          model_used = mid
+        end
       elseif callbacks.on_item then
         callbacks.on_item(tostring(utype or 'session/update'), upd)
       end
@@ -366,13 +396,73 @@ local function start_acp(transport, task, context, callbacks, cfg, version, t0)
     if type(res) == 'table' and type(res.agentInfo) == 'table' and res.agentInfo.version then
       version = res.agentInfo.version
     end
+    local function configure_session_and_prompt(session_res)
+      if type(session_res) == 'table' and type(session_res.models) == 'table' and type(session_res.models.currentModelId) == 'string' and session_res.models.currentModelId ~= '' then
+        server_current_model = session_res.models.currentModelId
+        if not requested_model then
+          model_used = server_current_model
+        end
+      end
+      local function apply_effort_then_prompt()
+        if not effort_req then
+          return send_prompt()
+        end
+        local effort_config_id = 'reasoning_effort'
+        if type(session_res) == 'table' and type(session_res.configOptions) == 'table' then
+          for _, opt in ipairs(session_res.configOptions) do
+            if type(opt) == 'table' and type(opt.id) == 'string' then
+              local low = opt.id:lower()
+              if low:find('effort', 1, true) or low:find('reasoning', 1, true) or low:find('thinking', 1, true) then
+                effort_config_id = opt.id
+                break
+              end
+            end
+          end
+        end
+        send_req('session/set_config_option', {
+          sessionId = session_id,
+          configId = effort_config_id,
+          value = tostring(effort_req),
+        }, function(_, eerr)
+          if eerr then
+            effort_fallback = true
+            local emsg = type(eerr) == 'table' and (eerr.message or vim.inspect(eerr)) or tostring(eerr)
+            table.insert(notices, string.format('Antigravity ACP effort `%s` rejected (%s); continuing with server default', tostring(effort_req), tostring(emsg)))
+          end
+          send_prompt()
+        end)
+      end
+      if requested_model then
+        send_req('session/set_model', {
+          sessionId = session_id,
+          modelId = requested_model,
+        }, function(mres, merr)
+          if not merr then
+            if type(mres) == 'table' and type(mres.modelId or mres.model) == 'string' and (mres.modelId or mres.model) ~= '' then
+              model_used = mres.modelId or mres.model
+            else
+              model_used = requested_model
+            end
+          else
+            model_fallback = true
+            -- Strictly record ONLY the server-confirmed model (or nil if unknown), NEVER the rejected model!
+            model_used = server_current_model
+            local mmsg = type(merr) == 'table' and (merr.message or vim.inspect(merr)) or tostring(merr)
+            table.insert(notices, string.format('Antigravity ACP model `%s` rejected (%s); fell back to %s', tostring(requested_model), tostring(mmsg), tostring(server_current_model or 'server default (unknown)')))
+          end
+          apply_effort_then_prompt()
+        end)
+      else
+        apply_effort_then_prompt()
+      end
+    end
     local function create_new_session()
       send_req('session/new', { cwd = cwd, mcpServers = {} }, function(sres, serr)
         if serr then
           return finish('failed', 'ACP session/new failed: ' .. tostring(serr.message or vim.inspect(serr)))
         end
         session_id = type(sres) == 'table' and sres.sessionId or nil
-        send_prompt()
+        configure_session_and_prompt(sres)
       end)
     end
     if session_id and session_id ~= '' then
@@ -388,7 +478,7 @@ local function start_acp(transport, task, context, callbacks, cfg, version, t0)
         if type(lres) == 'table' and lres.sessionId then
           session_id = lres.sessionId
         end
-        send_prompt()
+        configure_session_and_prompt(lres)
       end)
     else
       create_new_session()

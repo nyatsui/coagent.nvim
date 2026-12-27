@@ -283,6 +283,11 @@ end
 ---@param query string?
 ---@return string?
 function M.ledger_goal_context(ctrl, max_bytes, query)
+  -- Respect global external-runtime sharing policy across ALL orchestration callers
+  -- (Task Director, Prompt Director, Critic/Gate, Supervisor — P0-1)!
+  if ctrl and ctrl.can_share_ledger and not ctrl:can_share_ledger() then
+    return nil
+  end
   local ledger = ctrl and ctrl.ledger
   if not (ledger and ledger.exists and ledger:exists()) then
     return nil
@@ -315,9 +320,11 @@ function M.ledger_goal_context(ctrl, max_bytes, query)
       table.insert(parts, '## Relevant methods\n' .. rel_m)
     end
   end
-  local ok_exp, exp = pcall(ledger.experiments_summary, ledger, 5)
-  if ok_exp and type(exp) == 'string' and exp ~= '' then
-    table.insert(parts, '## Recent experiments\n' .. util.clip(exp, 1000))
+  if not (ctrl and ctrl.can_share_experiments) or ctrl:can_share_experiments() then
+    local ok_exp, exp = pcall(ledger.experiments_summary, ledger, 5)
+    if ok_exp and type(exp) == 'string' and exp ~= '' then
+      table.insert(parts, '## Recent experiments\n' .. util.clip(exp, 1000))
+    end
   end
   local Research = require('coagent.agent.research')
   local rcfg = Research.resolve(ctrl.config, ctrl.session)

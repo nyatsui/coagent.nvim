@@ -90,7 +90,8 @@ function M.register(adapter)
   if type(adapter.available) ~= 'function' or type(adapter.start) ~= 'function' then
     return false, 'runtime adapter "' .. adapter.id .. '" must implement available() and start()'
   end
-  adapter.capabilities = M.normalize_capabilities(adapter.capabilities)
+  local raw_caps = type(adapter.capabilities) == 'function' and adapter.capabilities() or adapter.capabilities
+  adapter.capabilities = M.normalize_capabilities(raw_caps)
   registry[adapter.id] = adapter
   return true
 end
@@ -234,7 +235,7 @@ function M.probe(id, config)
     }
   end
   local ok, info = rt.available(config or {})
-  local caps = rt.capabilities
+  local caps = type(rt.capabilities) == 'function' and rt.capabilities(config or {}) or rt.capabilities
   if type(info) == 'table' and type(info.capabilities) == 'table' then
     caps = info.capabilities
   end
@@ -372,32 +373,51 @@ function M.build_context_packet(ctrl, prompt, opts)
     push('verification_requirements', 'Objective Verification Criteria', table.concat(vlines, '\n'))
   end
 
-  -- 2. Selective Ledger & Research Ledger digest (NEVER full ledger dump!)
-  if cfg.share_ledger and ctrl and ctrl.ledger and ctrl.ledger:enabled() and ctrl.ledger:exists() then
-    local ok_ri, RepoIntel = pcall(require, 'coagent.agent.repo_intel')
-    if ok_ri and RepoIntel.digest_capabilities then
-      local cap_d = RepoIntel.digest_capabilities(ctrl.ledger)
-      if cap_d and cap_d ~= '' then
-        push('capabilities', 'Existing Capabilities (reuse before reimplementing)', cap_d)
-        table.insert(shared_sources, 'ledger:capabilities')
-      end
+  -- Strict non-weakening global sharing policy (P0-1):
+  -- If global `runtime.share_ledger = false` (or `share_experiments = false`),
+  -- NO caller `opts` can override it to `true`!
+  local allow_ledger = (cfg.share_ledger ~= false) and (opts.share_ledger ~= false)
+  local allow_experiments = (cfg.share_experiments ~= false) and (opts.share_experiments ~= false)
+  local sctx = type(opts.structured_context) == 'table' and opts.structured_context or nil
+
+  -- 2. Selective Ledger & Research Ledger digest (STRICTLY gated on `allow_ledger`!)
+  if allow_ledger then
+    if sctx and type(sctx.ledger_digest) == 'string' and vim.trim(sctx.ledger_digest) ~= '' then
+      push('project_ledger', 'Project Ledger Digest', sctx.ledger_digest)
+      table.insert(shared_sources, 'ledger:project_digest')
     end
-    local ok_rl, RL = pcall(require, 'coagent.agent.research_ledger')
-    if ok_rl and RL.digest then
-      local rd = RL.digest(ctrl.ledger, {
-        query = prompt,
-        max_bytes = math.min(2600, math.floor(max_bytes * 0.35)),
-        exp_log = ctrl.experiments,
-      })
-      if rd and rd ~= '' then
-        push('research_ledger_digest', 'Relevant Research Ledger Digest (past findings, refuted hypotheses, caveats)', rd)
-        table.insert(shared_sources, 'ledger:research_digest')
+    if sctx and type(sctx.research_digest) == 'string' and vim.trim(sctx.research_digest) ~= '' then
+      push('research_ledger', 'Research Ledger Digest', sctx.research_digest)
+      table.insert(shared_sources, 'ledger:research_context')
+    end
+    if ctrl and ctrl.ledger and ctrl.ledger:enabled() and ctrl.ledger:exists() then
+      local ok_ri, RepoIntel = pcall(require, 'coagent.agent.repo_intel')
+      if ok_ri and RepoIntel.digest_capabilities then
+        local cap_d = RepoIntel.digest_capabilities(ctrl.ledger)
+        if cap_d and cap_d ~= '' then
+          push('capabilities', 'Existing Capabilities (reuse before reimplementing)', cap_d)
+          table.insert(shared_sources, 'ledger:capabilities')
+        end
+      end
+      if not (sctx and type(sctx.research_digest) == 'string' and vim.trim(sctx.research_digest) ~= '') then
+        local ok_rl, RL = pcall(require, 'coagent.agent.research_ledger')
+        if ok_rl and RL.digest then
+          local rd = RL.digest(ctrl.ledger, {
+            query = prompt,
+            max_bytes = math.min(2600, math.floor(max_bytes * 0.35)),
+            exp_log = ctrl.experiments,
+          })
+          if rd and rd ~= '' then
+            push('research_ledger_digest', 'Relevant Research Ledger Digest (past findings, refuted hypotheses, caveats)', rd)
+            table.insert(shared_sources, 'ledger:research_digest')
+          end
+        end
       end
     end
   end
 
-  -- 3. Compact recent active experiments table (not archived dumps)
-  if cfg.share_experiments and ctrl and ctrl.experiments and ctrl.experiments:enabled() then
+  -- 3. Compact recent active experiments table (STRICTLY gated on `allow_experiments`!)
+  if allow_experiments and ctrl and ctrl.experiments and ctrl.experiments:enabled() then
     local recent = ctrl.experiments:list()
     if #recent > 0 then
       local tail = #recent > 5 and vim.list_slice(recent, #recent - 4, #recent) or recent
@@ -422,10 +442,33 @@ function M.build_context_packet(ctrl, prompt, opts)
   if opts.readonly then
     table.insert(constraints, 1, '- STRICT READ-ONLY TASK: Do NOT modify, create, or delete files or run mutating commands.')
   end
+  if type(opts.extra) == 'string' and vim.trim(opts.extra) ~= '' then
+    push('extra_context', 'Additional Task Guidance', opts.extra)
+  end
   push('orchestration_constraints', 'Coagent Orchestration Constraints', table.concat(constraints, '\n'))
 
   local raw_prompt = tostring(prompt or '')
   local safe_prompt = util.redact(raw_prompt)
+  local prompt_truncated = false
+  local wrapper_overhead = #parts > 0 and (#table.concat(parts, '\n\n') + #'\n\n<user_task>\n\n</user_task>') or 0
+  if opts.strict_max_bytes ~= false and (wrapper_overhead + #safe_prompt) > max_bytes then
+    -- Preserve user task priority: drop auxiliary context blocks from the end first if needed,
+    -- then bound `safe_prompt` so the TOTAL context packet strictly respects `max_bytes`.
+    while #parts > 0 and (wrapper_overhead + math.min(#safe_prompt, math.floor(max_bytes * 0.6))) > max_bytes do
+      table.remove(parts)
+      table.remove(sections)
+      wrapper_overhead = #parts > 0 and (#table.concat(parts, '\n\n') + #'\n\n<user_task>\n\n</user_task>') or 0
+    end
+    local room = math.max(128, max_bytes - wrapper_overhead)
+    if #safe_prompt > room then
+      local marker = '\n... [prompt truncated to respect runtime.max_context_bytes] ...\n'
+      local avail = math.max(32, room - #marker)
+      local head = math.floor(avail * 0.7)
+      local tail = avail - head
+      safe_prompt = safe_prompt:sub(1, head) .. marker .. (tail > 0 and safe_prompt:sub(-tail) or '')
+      prompt_truncated = true
+    end
+  end
   local assembled = #parts > 0
       and (table.concat(parts, '\n\n') .. '\n\n<user_task>\n' .. safe_prompt .. '\n</user_task>')
     or safe_prompt
@@ -436,6 +479,7 @@ function M.build_context_packet(ctrl, prompt, opts)
     sections = sections,
     shared_sources = shared_sources,
     redacted = (safe_prompt ~= raw_prompt),
+    prompt_truncated = prompt_truncated,
   }
 end
 
@@ -476,6 +520,11 @@ function M.normalize_result(raw, rt_id, meta)
     runtime = rt_id,
     version = raw.version or meta.version,
     model = raw.model or meta.model,
+    requested_model = raw.requested_model,
+    model_fallback = raw.model_fallback == true,
+    effort_fallback = raw.effort_fallback == true,
+    notices = type(raw.notices) == 'table' and raw.notices or {},
+    stop_reason = raw.stop_reason,
     session_id = raw.session_id or meta.session_id,
     billing_unit = raw.billing_unit or M.BILLING_UNITS[rt_id] or 'unknown',
     status = status,
@@ -506,12 +555,19 @@ function M.snapshot_workspace_files(ws)
   local paths = ok_l and Ledger.list_files(ws.root) or {}
   for _, rel in ipairs(paths) do
     local info = ws:check(rel)
-    if info and info.inside and not info.protected and not info.symlink_escape and info.exists and not info.is_dir then
-      local st = vim.uv.fs_stat(info.real or info.abs)
-      if st and (st.size or 0) <= 512 * 1024 then
-        local body = util.read_file(info.real or info.abs)
-        if body ~= nil then
-          snap[rel] = util.sha256(body)
+    if info and info.inside and not info.symlink_escape and info.exists and not info.is_dir then
+      local target = info.real or info.abs
+      local st = vim.uv.fs_stat(target)
+      if st then
+        if not info.protected and (st.size or 0) <= 512 * 1024 then
+          local body = util.read_file(target)
+          if body ~= nil then
+            snap[rel] = util.sha256(body)
+          end
+        else
+          -- Large (>512KB) or protected files: track size + mtime metadata without reading contents
+          local mt = st.mtime or {}
+          snap[rel] = string.format('meta:%d:%d.%d', st.size or 0, mt.sec or 0, mt.nsec or 0)
         end
       end
     end
@@ -573,6 +629,7 @@ function M.ask_backend(rt_id, config, workspace_root, opts)
   opts = opts or {}
   local active_handle = nil
   local active_fut = nil
+  local confirm_cancel = nil
   local cancelled_flag = false
   local orig_ws_root = workspace_root
   return {
@@ -584,6 +641,11 @@ function M.ask_backend(rt_id, config, workspace_root, opts)
     end,
     cancel = function()
       cancelled_flag = true
+      if confirm_cancel then
+        local cc = confirm_cancel
+        confirm_cancel = nil
+        pcall(cc)
+      end
       if active_handle and type(active_handle.cancel) == 'function' then
         pcall(active_handle.cancel)
         active_handle = nil
@@ -649,7 +711,14 @@ function M.ask_backend(rt_id, config, workspace_root, opts)
           readonly_guarantee = has_ro_sandbox and 'runtime_sandbox' or 'best_effort_isolated_cwd',
           strictly_enforced = has_ro_sandbox,
           preview = util.clip(prompt, 1200),
-        })
+        }, function(fn)
+          confirm_cancel = fn
+          if cancelled_flag and type(fn) == 'function' then
+            confirm_cancel = nil
+            pcall(fn)
+          end
+        end)
+        confirm_cancel = nil
         if not approved then
           return {
             cancelled = true,
@@ -657,6 +726,30 @@ function M.ask_backend(rt_id, config, workspace_root, opts)
             readonly_guarantee = has_ro_sandbox and 'runtime_sandbox' or 'best_effort_isolated_cwd',
             strictly_enforced = has_ro_sandbox,
           }, tostring(deny_reason or 'external context transfer denied by user')
+        end
+        -- Round-3 P0-1 / P0-3: Re-check runtime policy and privacy settings AFTER approval wait!
+        local live_cfg = M.resolve_config(config)
+        local ok_pol2, perr2 = M.check_policy(rt_id, config, {
+          workspace_root = orig_ws_root,
+          readonly = strict_ro,
+        })
+        if not ok_pol2 then
+          return {
+            cancelled = true,
+            content = '',
+            readonly_guarantee = has_ro_sandbox and 'runtime_sandbox' or 'best_effort_isolated_cwd',
+            strictly_enforced = has_ro_sandbox,
+          }, tostring(perr2 or 'orchestration runtime blocked by policy after approval')
+        end
+        if (cfg.share_ledger ~= false and live_cfg.share_ledger == false)
+          or (cfg.share_experiments ~= false and live_cfg.share_experiments == false)
+        then
+          return {
+            cancelled = true,
+            content = '',
+            readonly_guarantee = has_ro_sandbox and 'runtime_sandbox' or 'best_effort_isolated_cwd',
+            strictly_enforced = has_ro_sandbox,
+          }, 'sharing policy tightened during approval wait; refusing to send pre-built prompt'
         end
       end
 
@@ -796,7 +889,10 @@ function M.ask_backend(rt_id, config, workspace_root, opts)
       end
       return {
         content = res.text or '',
-        model = res.model or req.model or rt_id,
+        model = res.model or (res.model_fallback and 'unknown') or req.model or rt_id,
+        model_fallback = res.model_fallback == true,
+        effort_fallback = res.effort_fallback == true,
+        notices = res.notices,
         usage = usage,
         runtime_id = rt_id,
         readonly_guarantee = readonly_guarantee,
