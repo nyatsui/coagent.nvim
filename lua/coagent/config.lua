@@ -1539,11 +1539,20 @@ end
 --- Build a fresh copy of L0 (defaults) + L1 (setup opts) + L2 (settings_file)
 --- without mutating `M.options` or applying any L3 Project Configuration Overlay.
 --- Fails cleanly (returns `nil, nil, err`) if `settings_file` exists but is
---- unreadable or corrupted, so L2 restrictions are never silently dropped.
+--- unreadable/corrupted OR if derived invariants (Workspace globs, Permission
+--- mode) are invalid, so L2 restrictions are never silently dropped.
 ---@param opts table?
 ---@return table? base_options, table? overrides, string? err
 function M.build_base(opts)
-  return build_base_options(opts or M.user_opts or {}, true, true)
+  local base, overrides, rerr = build_base_options(opts or M.user_opts or {}, true, true)
+  if not base then
+    return nil, nil, rerr
+  end
+  local ok_der, derr = validate_derived_config(base)
+  if not ok_der then
+    return nil, nil, derr
+  end
+  return base, overrides, nil
 end
 
 ---@param opts table?

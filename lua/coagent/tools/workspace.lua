@@ -54,7 +54,10 @@ function Workspace.new(root, opts)
   opts = opts or {}
   local real = vim.uv.fs_realpath(root) or vim.fs.normalize(root)
   local self = setmetatable({ root = real, protected = {}, writable = {}, remote_roots = {} }, Workspace)
-  self:set_globs(opts)
+  local ok_g, gerr = self:set_globs(opts)
+  if not ok_g then
+    error('invalid workspace glob configuration: ' .. tostring(gerr), 2)
+  end
   if opts.remote_roots then
     self:set_remote_roots(opts.remote_roots)
   end

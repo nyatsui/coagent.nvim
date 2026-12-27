@@ -1696,4 +1696,60 @@ describe('Project Configuration Overlay', function()
     assert.are.equal(disk_before, util.read_file(settings_file))
     assert.are.same({}, tmp_files())
   end)
+
+  it('R6-01. Workspace.new() raises an explicit error on invalid glob configuration and never returns an unprotected Workspace', function()
+    local Workspace = require('coagent.tools.workspace')
+    local ok1, err1 = pcall(Workspace.new, ws_root, { protected_globs = { '.env', 123 } })
+    assert.is_false(ok1)
+    assert.is_truthy(tostring(err1):match('auto%.protected_globs'))
+
+    local ok2, err2 = pcall(Workspace.new, ws_root, { writable_globs = 'not-a-list' })
+    assert.is_false(ok2)
+    assert.is_truthy(tostring(err2):match('auto%.writable_globs'))
+
+    -- Valid globs continue to construct cleanly and enforce protection
+    local ok3, ws_ok = pcall(Workspace.new, ws_root, { protected_globs = { '.env', 'secret*.json' } })
+    assert.is_true(ok3)
+    assert.is_truthy(ws_ok:check('.env').protected)
+    assert.is_truthy(ws_ok:check('secret_cfg.json').protected)
+  end)
+
+  it('R6-02. Unifies derived config validation in config.build_base() so Overlay load/unload fail cleanly on invalid L2 globs or mode', function()
+    local config = require('coagent.config')
+    local c = setup_agent({
+      auto = { protected_globs = { '.env', 'keep_secret.txt' } },
+      limits = { max_steps = 50 },
+    })
+    write_json(ws_root, 'configs/ok.json', { limits = { max_steps = 30 } })
+    assert.is_true(agent.config_cmd('load configs/ok.json'))
+    assert.are.equal(30, c.config.limits.max_steps)
+
+    -- External edit puts invalid protected_globs into L2 settings_file
+    util.write_file(settings_file, '{"auto":{"protected_globs":[".env", 123]}}\n')
+
+    -- config.build_base(), Overlay.load(), and Overlay.unload() MUST all fail cleanly
+    -- without dropping active protections or mutating live config
+    local b, _, berr = config.build_base()
+    assert.is_nil(b)
+    assert.is_truthy(tostring(berr):match('auto%.protected_globs'))
+
+    write_json(ws_root, 'configs/other.json', { limits = { max_steps = 25 } })
+    assert.is_false(agent.config_cmd('load configs/other.json'))
+    assert.is_false(agent.config_cmd('unload'))
+    assert.is_true(Overlay.is_active())
+    assert.are.equal(30, c.config.limits.max_steps)
+    assert.is_truthy(c.ws:check('keep_secret.txt').protected)
+
+    -- Invalid mode in L2 settings_file is also rejected cleanly
+    util.write_file(settings_file, '{"mode":"invalid_mode"}\n')
+    assert.is_false(agent.config_cmd('unload'))
+    assert.is_true(Overlay.is_active())
+
+    -- Repair L2 -> unload succeeds and restores clean base
+    util.write_file(settings_file, '{}\n')
+    assert.is_true(agent.config_cmd('unload'))
+    assert.is_false(Overlay.is_active())
+    assert.are.equal(50, c.config.limits.max_steps)
+    assert.is_truthy(c.ws:check('keep_secret.txt').protected)
+  end)
 end)

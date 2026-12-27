@@ -1110,8 +1110,11 @@ function M.read_file(raw_path, workspace_root, opts)
         protected_globs = base and base.auto and base.auto.protected_globs
       end
     end
-    local ws = Workspace.new(real_root, { protected_globs = protected_globs })
-    local chk = ws:check(rel)
+    local ok_ws_new, ws_or_err = pcall(Workspace.new, real_root, { protected_globs = protected_globs })
+    if not ok_ws_new then
+      return nil, nil, 'cannot verify workspace protection rules: ' .. tostring(ws_or_err)
+    end
+    local chk = ws_or_err:check(rel)
     if chk and (not chk.inside or chk.protected) then
       return nil, nil, 'refusing to load protected/inaccessible file as configuration overlay: ' .. rel
     end
@@ -1463,7 +1466,11 @@ function M.complete_paths(workspace_root, lead)
     local base = ok_cfg and cfg.build_base and cfg.build_base() or nil
     local pglobs = (base and base.auto and base.auto.protected_globs)
       or (ok_cfg and cfg.options and cfg.options.auto and cfg.options.auto.protected_globs)
-    ws = Workspace.new(real_root, { protected_globs = pglobs })
+    local ok_new, ws_or_err = pcall(Workspace.new, real_root, { protected_globs = pglobs })
+    if not ok_new then
+      return {}
+    end
+    ws = ws_or_err
   end
   local out = {}
   local skip = { ['.git'] = true, ['.coagent'] = true, node_modules = true, ['.venv'] = true, venv = true, __pycache__ = true, dist = true, build = true }
