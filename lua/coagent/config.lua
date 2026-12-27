@@ -91,10 +91,15 @@ local defaults = {
     -- or Runtime Routing; works 100% on GitHub Copilot native runtime when unset).
     -- Precedence: explicit task/node override > session role runtime > config role runtime
     --             > Runtime Routing > session runtime > config.runtime.default > 'native'.
+    -- Deprecated / native-only: Lead/Worker preset runs strictly on the native harness;
+    -- setting a non-native `lead_runtime` fails closed rather than silently falling back.
     lead_runtime = nil,
     builder_runtime = nil,
     critic_runtime = nil,
+    gate_runtime = nil,
     supervisor_runtime = nil,
+    prompt_director_runtime = nil,
+    task_director_runtime = nil,
     gate_model = nil, -- nil = strong_model, else the lead's
     critic_model = nil, -- nil = strong_model, else the lead's, else the author's own (fresh context); best another family
     gate = { max_brief_bytes = 24000, answer_min_chars = 400 }, -- shorter answers without changes are not checked
@@ -1616,6 +1621,7 @@ function M.reload(opts)
   end
   local candidate = base
   local unloaded_ov, unload_err = nil, nil
+  local keep_ov_meta = false
   if ok_ov and Overlay.is_active and Overlay.is_active() then
     local ov = Overlay.get()
     local ok_val, verr = Overlay.validate(ov.data, base, {
@@ -1625,6 +1631,7 @@ function M.reload(opts)
     if ok_val then
       candidate = vim.deepcopy(base)
       Overlay.apply(candidate, ov.data)
+      keep_ov_meta = true
     else
       unloaded_ov, unload_err = ov, verr
     end
@@ -1636,6 +1643,8 @@ function M.reload(opts)
       string.format('[coagent] Configuration overlay (%s) unloaded after reload: %s', tostring(unloaded_ov.display_path), tostring(unload_err)),
       vim.log.levels.WARN
     )
+  elseif keep_ov_meta and Overlay.update_base_runtime_meta then
+    Overlay.update_base_runtime_meta(base)
   end
   if live and live ~= candidate then
     require('coagent.agent.settings').sync(live, candidate)

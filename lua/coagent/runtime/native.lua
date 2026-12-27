@@ -78,4 +78,79 @@ end
 
 M.resume = M.start
 
+--- List selectable models from the native backend (`CopilotChat` / Mock)
+--- asynchronously without blocking the UI or running any LLM inference.
+---@param config table?
+---@param opts {backend:table?, timeout_ms:integer?}?
+---@param cb fun(res:{ok:boolean, status:string, models:table[], reason:string?})
+function M.list_models(config, opts, cb)
+  opts = opts or {}
+  local backend = opts.backend
+  if not backend and type(config) == 'table' and type(config.backend) == 'table' then
+    backend = config.backend
+  end
+  if not backend or type(backend.models) ~= 'function' then
+    local ok_av, info = M.available(config)
+    local status = (not ok_av) and 'not_installed' or 'unsupported'
+    vim.schedule(function()
+      cb({
+        ok = false,
+        status = status,
+        models = {},
+        reason = (info and info.reason) or 'native backend does not expose models()',
+      })
+    end)
+    return
+  end
+  if backend.unavailable_native then
+    vim.schedule(function()
+      cb({
+        ok = false,
+        status = 'not_installed',
+        models = {},
+        reason = 'GitHub CopilotChat is unavailable',
+      })
+    end)
+    return
+  end
+  require('plenary.async').run(function()
+    local ok, raw = pcall(backend.models, backend)
+    vim.schedule(function()
+      if not ok then
+        local msg = tostring(raw or 'failed to list native models')
+        local low = msg:lower()
+        local status = (low:find('auth', 1, true) or low:find('token', 1, true) or low:find('login', 1, true) or low:find('401', 1, true))
+            and 'not_authenticated'
+          or 'error'
+        cb({ ok = false, status = status, models = {}, reason = msg })
+        return
+      end
+      if type(raw) ~= 'table' then
+        cb({ ok = false, status = 'error', models = {}, reason = 'backend.models() returned non-table' })
+        return
+      end
+      local out = {}
+      for _, m in ipairs(raw) do
+        if type(m) == 'table' and type(m.id) == 'string' and m.id ~= '' then
+          if (m.tools or m.id == 'auto') and m.picker ~= false then
+            table.insert(out, {
+              runtime = M.id,
+              runtime_label = 'Copilot',
+              id = m.id,
+              name = m.name or m.id,
+              source = 'runtime_catalog',
+              availability = 'reported',
+              tools = m.tools,
+              picker = m.picker,
+              multiplier = m.multiplier,
+              reasoning_efforts = m.reasoning_efforts,
+            })
+          end
+        end
+      end
+      cb({ ok = true, status = 'ok', models = out })
+    end)
+  end)
+end
+
 return M

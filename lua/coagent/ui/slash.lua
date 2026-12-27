@@ -15,7 +15,7 @@ local function notice(level, text)
   app().controller():notice(level, text)
 end
 
-local ROLES = { 'builder', 'explorer', 'advisor', 'lead', 'strong', 'gate', 'critic', 'supervisor', 'director', 'task_director' }
+local ROLES = { 'builder', 'critic', 'gate', 'supervisor', 'director', 'task_director', 'lead', 'worker_strong', 'explorer', 'advisor', 'strong', 'refresh' }
 
 ---@class Coagent.SlashCommand
 ---@field name string
@@ -232,15 +232,15 @@ M.COMMANDS = {
   },
   {
     name = 'model',
-    args = '[role]',
-    desc = 'Pick the model (of a role: builder | explorer | advisor | lead | strong | gate | critic | supervisor | director | task_director)',
+    args = '[role|refresh]',
+    desc = 'Pick runtime & model (role: builder | critic | gate | supervisor | director | task_director | lead | strong | explorer | advisor | refresh)',
     complete = ROLES,
     run = function(arg)
       if arg ~= '' and not vim.tbl_contains(ROLES, arg) then
         notice('error', '/model: unknown role "' .. arg .. '" (' .. table.concat(ROLES, ' | ') .. ')')
         return false
       end
-      app().select_model(arg ~= '' and arg or nil)
+      return app().select_model(arg ~= '' and arg or nil)
     end,
   },
   {

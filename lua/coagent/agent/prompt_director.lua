@@ -130,8 +130,18 @@ end
 
 --- Effective model for Prompt Director.
 ---@param roles table
+---@param ctrl Coagent.Controller?
 ---@return string?
-function M.model_for(roles)
+function M.model_for(roles, ctrl)
+  if ctrl and ctrl.role_target then
+    local tgt = ctrl:role_target('prompt_director')
+    if tgt then
+      if tgt.runtime ~= 'native' then
+        return tgt.model or tgt.runtime
+      end
+      return tgt.model
+    end
+  end
   local pd = roles and roles.prompt_director or nil
   return (pd and pd.model)
     or (roles and (roles.strong_model or roles.lead_model or roles.advisor_model or roles.critic_model or roles.builder_model))
@@ -140,9 +150,23 @@ end
 
 --- Reason Prompt Director cannot run, or nil if ready.
 ---@param roles table
+---@param ctrl Coagent.Controller?
 ---@return string?
-function M.problem(roles)
-  local m = M.model_for(roles)
+function M.problem(roles, ctrl)
+  if ctrl and ctrl.role_target then
+    local tgt = ctrl:role_target('prompt_director')
+    if tgt and tgt.runtime ~= 'native' then
+      local ok_pol, perr = require('coagent.runtime').check_role_policy(tgt.runtime, 'prompt_director', ctrl.config, {
+        workspace_root = ctrl.ws and ctrl.ws.root or nil,
+        readonly = ctrl.effective_readonly and ctrl:effective_readonly() or false,
+      })
+      if not ok_pol then
+        return tostring(perr or ('runtime blocked by policy: ' .. tgt.runtime))
+      end
+      return nil
+    end
+  end
+  local m = M.model_for(roles, ctrl)
   if not m or m == '' then
     return 'no model configured for Prompt Director'
   end
@@ -514,7 +538,7 @@ function M.run(ctrl, gen, text, opts)
     return { budget_err = berr, budget_kind = bkind }
   end
 
-  local why = M.problem(roles)
+  local why = M.problem(roles, ctrl)
   if why then
     if on_error == 'stop' then
       return { stop = true, error = why }
@@ -523,7 +547,10 @@ function M.run(ctrl, gen, text, opts)
     return { fallback = true, reason = why }
   end
 
-  local model = M.model_for(roles)
+  local pd_target = ctrl.role_target and ctrl:role_target('prompt_director') or nil
+  local pd_rt = (pd_target and pd_target.runtime) or require('coagent.agent.roles').runtime_for(ctrl.config, ctrl.session, 'prompt_director') or 'native'
+  local model = (pd_target and pd_target.model) or (pd_rt == 'native' and M.model_for(roles, ctrl) or nil)
+  local display_model = model or pd_rt
   local max_tool_calls = math.max(0, tonumber(pd.max_tool_calls) or 5)
   local max_output_tokens = math.max(256, tonumber(pd.max_output_tokens) or 2000)
   local timeout_ms = math.max(3000, tonumber(pd.timeout_ms) or DEFAULT_TIMEOUT_MS)
@@ -536,7 +563,8 @@ function M.run(ctrl, gen, text, opts)
     type = 'director',
     status = 'running',
     streaming = true,
-    model = model,
+    model = display_model,
+    runtime_id = pd_rt,
     mode = mode,
     children = {},
     expanded = false,
@@ -615,7 +643,7 @@ function M.run(ctrl, gen, text, opts)
       headless = true,
       no_network_wait = true,
     }
-    local r = async.ask_timed(ctrl, req, timeout_ms, { role = 'director', record_only_on_res = true })
+    local r = async.ask_timed(ctrl, req, timeout_ms, { role = 'director', runtime_id = pd_rt, record_only_on_res = true })
 
     if ctrl.gen ~= gen or r.cancelled or (r.res and r.res.cancelled) then
       item.streaming = false

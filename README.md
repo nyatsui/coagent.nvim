@@ -511,7 +511,7 @@ input history (`<C-p>`/`<C-n>`) like normal prompts.
 | `/delegate <kind> [instruction]\|list\|open\|cancel\|detach` | Bundle a subtask for another chat you operate (see "Delegating subtasks"; local, no request) |
 | `/receive [id] [paste\|clipboard\|files]` | Import its result: pasted text and/or downloaded files, every change reviewed |
 | `/new [default] [task]` / `/sessions` | New session: it keeps the model, roles, final check, supervision, effort and permission mode of the current one (not the conversation); `/new default` starts from the config. A task after them is sent in the new session right away (`/new fix the parser`), so an instruction written elsewhere can start with `/new` / saved sessions |
-| `/model [role]` | Pick a model (`builder` / `explorer` / `advisor` / `lead` / `strong` / `gate` / `critic` / `supervisor` / `director`) |
+| `/model [role\|refresh]` | Unified runtime-aware model picker (`builder` / `lead` / `critic` / `gate` / `supervisor` / `director` / `task_director` / `worker_strong` / `explorer` / `advisor` / `strong`; `refresh` clears the cached model catalog). Selects a `(runtime, model)` pair per role across all permitted runtimes (Copilot, Codex, Antigravity) without activating `Off` roles |
 | `/mode [mode]` / `/roles [preset]` | Switch approval mode (`supervised` / `readonly` / `auto` / `judge`) / model roles |
 | `/judge [log [n]\|clear]` | Judge mode: list the judge's decisions in this session (command, verdict, risk, reason, outcome) / forget cached verdicts (see "Judge mode"; local, no request) |
 | `/effort <level\|off\|default> [role]` | Change the reasoning effort for this session (see "Reasoning effort") |
@@ -1480,7 +1480,7 @@ terminal = {
 | `:CoagentUsage [billing]` | Copilot usage and remaining quota as reported by Copilot (and the reset date), requests and tokens of the task and session. `billing` opens GitHub's billing page in the browser |
 | `:CoagentMode [supervised\|readonly\|auto\|judge]` | Switch the approval mode |
 | `:CoagentJudge [log [n]\|clear]` | Judge mode decision log / forget cached verdicts (same as `/judge`) |
-| `:CoagentModel` | Pick a model (tool-calling capable only; per role when roles are on). Models with `usage.rates` show their price (`$3/$15 per 1M`) |
+| `:CoagentModel [role\|refresh]` | Unified runtime-aware model picker across permitted runtimes (Copilot, Codex, Antigravity), per role (including pre-configuring `Off` roles). Copilot models with `usage.rates` show their price (`$3/$15 per 1M`); external models show their runtime without Copilot pricing |
 | `:CoagentRoles [preset]` | Model roles: `single` / `advisor` / `explorers` / `full` |
 | `:CoagentSupervision [level]` | Advisor supervision for this session: `light` / `standard` / `strict` / `default` (same as `/supervision`) |
 | `:CoagentFinalCheck [name] [task]` | How a result is checked before a task finishes: `off` / `gate` / `critic` / `default` (same as `/finalcheck`; a range attaches the selection) |
@@ -1980,6 +1980,23 @@ opts = {
 Copilot's model list API also returns the legacy (request-based billing) `billing.multiplier`, which does not
 describe token billing. It is hidden by default; on a plan still billed per request, `ui.show_multiplier = true` shows it as
 `(legacy x1)`.
+
+### Unified Runtime-Aware Model Picker (`:CoagentModel`, `/model`)
+
+`:CoagentModel [role|refresh]` and `/model [role|refresh]` let you assign a `(runtime, model)` pair per role from a single unified picker:
+
+- **Role selection screen** (`:CoagentModel` / `/model` with no argument): shows every role (`Builder`, `Lead`, `Final Check — Critic`, `Final Check — Gate`, `Supervisor`, `Prompt Director`, `Task Director`, plus `Explorer` / `Advisor` / `Strong Model` / `Worker Strong` when configured), its effective `model (Runtime)`, and its `On` / `Off` status (`Final Check — Critic` shows `On` for both `critic` and `critic_loop`). You can pre-configure `Off` roles without turning them on.
+- **Runtime vs. Model**: A **Runtime** (`Copilot`, `Codex`, `Antigravity`) determines the execution harness, authentication, sandbox, and billing unit; a **Model** selects the model ID within that runtime. Entries are keyed by `(runtime, model_id)` and never deduplicated across runtimes — e.g., `GPT-6.1 Sol (Copilot)` and `GPT-6.1 Sol (Codex)` appear as distinct choices, and Copilot pricing / legacy multipliers appear **only** on Copilot entries.
+- **Role capability & policy enforcement**:
+  - Roles that support external runtimes: `builder`, `critic`, `gate`, `supervisor`, `director` (`prompt_director`), and `task_director`. Native-only roles (`lead`, `worker_strong`, `strong`, `explorer`, `advisor`) show only Copilot models.
+  - Runtimes disallowed by `runtime.allowed_runtimes`, `runtime.project_policies`, `runtime.use_for_orchestration = false` (for orchestration roles), `enabled = false`, or `held = true` (`claude_code`) are never queried and never spawn catalog processes. In a **Copilot-only environment** (`allowed_runtimes = { 'native' }`), only Copilot models are displayed (`auto` and pricing preserved).
+- **Catalog acquisition & fallback**:
+  - Models are fetched in parallel via each runtime's official metadata interface (`CopilotChat` `/models`, Codex App Server `model/list`, Antigravity ACP `session/options` / `session/new` — zero LLM inference calls) and cached for 60s. Use `Refresh model catalog` (or `/model refresh`) to re-query.
+  - One runtime timing out or returning `unsupported` (e.g., Antigravity `stream-json`) never blocks other runtimes; configured models for that runtime remain selectable with `[configured / unverified]`.
+- **Layer interaction (L3 Overlay vs. L4 Session Overrides)**:
+  - Picker changes write **only** to L4 session overrides (never modifying `settings_file` or an active L3 Project Configuration Overlay) and persist across session save/restore.
+  - Use `Reset to configuration default` inside a role's picker to revert just that role back to L0–L3 config/overlay defaults, or `/new default` to reset all L4 overrides while keeping an active L3 Overlay.
+  - Config keys for per-role runtimes: `roles.critic_runtime`, `roles.gate_runtime`, `roles.supervisor_runtime`, `roles.prompt_director_runtime`, `roles.task_director_runtime` (all supported in L3 Overlays).
 
 ## Model roles (optional)
 

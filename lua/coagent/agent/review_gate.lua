@@ -53,10 +53,30 @@ function M.valid_mode(v)
   return v == nil or vim.tbl_contains(M.MODES, v)
 end
 
---- Cheap model for the trigger gate (never defaults to critic/supervisor).
+--- Effective execution runtime for the Review Gate (matches the active task's
+--- runtime so external-runtime tasks never send Copilot model IDs to Codex/Antigravity).
 ---@param ctrl Coagent.Controller
 ---@return string
-function M.model_for(ctrl)
+function M.runtime_for(ctrl)
+  return (ctrl and ctrl._active_task_runtime and ctrl:_active_task_runtime())
+    or (ctrl and ctrl.runtime_id and ctrl:runtime_id())
+    or 'native'
+end
+
+--- Cheap model for the trigger gate (never defaults to critic/supervisor, and
+--- strictly resolves a model belonging to the gate's actual execution runtime).
+---@param ctrl Coagent.Controller
+---@param rt_override string?
+---@return string?
+function M.model_for(ctrl, rt_override)
+  local rt = rt_override or M.runtime_for(ctrl)
+  if rt ~= 'native' then
+    if ctrl.task and ctrl.task.runtime_id == rt and type(ctrl.task.model_override) == 'string' and ctrl.task.model_override ~= '' then
+      return ctrl.task.model_override
+    end
+    local bt = ctrl.role_target and ctrl:role_target('builder', { runtime = rt })
+    return (bt and type(bt.model) == 'string' and bt.model ~= '') and bt.model or nil
+  end
   local roles = ctrl:roles()
   local rg = roles.review_gate or {}
   return rg.model or (ctrl.config.judge or {}).model or roles.worker_model or roles.builder_model
@@ -138,7 +158,8 @@ function M.check(ctrl, gen, answer)
     Judge.data_block('reply', id, util.clip(vim.trim(answer or ''), 1500), 1500),
   }, '\n')
 
-  local model = M.model_for(ctrl)
+  local gate_rt = M.runtime_for(ctrl)
+  local model = M.model_for(ctrl, gate_rt)
   local r = async.ask_timed(ctrl, {
     messages = { { role = 'user', content = input } },
     system_prompt = M.PROMPT,
@@ -148,7 +169,7 @@ function M.check(ctrl, gen, answer)
     role = 'review_gate',
     headless = true,
     no_network_wait = true,
-  }, tonumber(rg.timeout_ms) or 10000)
+  }, tonumber(rg.timeout_ms) or 10000, { runtime_id = gate_rt })
 
   if ctrl.gen ~= gen or r.cancelled then
     return nil, true

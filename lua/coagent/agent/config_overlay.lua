@@ -38,6 +38,8 @@ local state = {
   sha256 = nil,
   loaded_at = nil,
   data = nil, -- validated raw JSON table (may contain vim.NIL for explicit nullable unsets)
+  base_runtime_default = nil, -- L0..L2 runtime.default prior to applying overlay
+  base_role_runtimes = nil, -- L0..L2 per-role effective runtimes prior to applying overlay
 }
 
 local function canonical_path(p)
@@ -164,6 +166,63 @@ function M.data()
   return state.data
 end
 
+--- Pre-overlay L0..L2 `runtime.default` (used by `Roles.config_model_owner()`
+--- to avoid attributing base-config models to a runtime introduced by Overlay).
+---@return string?
+function M.base_runtime_default()
+  if not M.is_active() then
+    return nil
+  end
+  return state.base_runtime_default
+end
+
+--- Pre-overlay L0..L2 effective runtime for a specific role (falls back to
+--- `base_runtime_default` or `'native'`). Prevents Overlay changes to either
+--- `runtime.default` or `roles.<role>_runtime` from leaking base-config models
+--- across runtimes (R2-01).
+---@param role string?
+---@return string?
+function M.base_role_runtime(role)
+  if not M.is_active() then
+    return nil
+  end
+  local map = state.base_role_runtimes
+  if type(map) == 'table' then
+    if type(role) == 'string' and type(map[role]) == 'string' and map[role] ~= '' then
+      return map[role]
+    end
+    if type(map._default) == 'string' and map._default ~= '' then
+      return map._default
+    end
+  end
+  return state.base_runtime_default or 'native'
+end
+
+local function build_base_runtime_meta(base_opts)
+  local base_rt_def = (type(base_opts) == 'table' and type(base_opts.runtime) == 'table' and type(base_opts.runtime.default) == 'string' and base_opts.runtime.default ~= '')
+    and base_opts.runtime.default or 'native'
+  local base_roles_tbl = (type(base_opts) == 'table' and type(base_opts.roles) == 'table') and base_opts.roles or {}
+  local base_role_rts = { _default = base_rt_def }
+  for _, rn in ipairs({ 'builder', 'critic', 'gate', 'supervisor', 'prompt_director', 'task_director' }) do
+    local rk = rn .. '_runtime'
+    base_role_rts[rn] = (type(base_roles_tbl[rk]) == 'string' and base_roles_tbl[rk] ~= '') and base_roles_tbl[rk] or base_rt_def
+  end
+  return base_rt_def, base_role_rts
+end
+
+--- Atomically refresh pre-overlay L0..L2 runtime ownership metadata when
+--- `config.reload()` re-applies an active overlay onto newly reloaded base
+--- options (R3-04 / R3-05). Never called when reload validation fails.
+---@param base_opts table?
+function M.update_base_runtime_meta(base_opts)
+  if not state.active then
+    return
+  end
+  local base_rt_def, base_role_rts = build_base_runtime_meta(base_opts)
+  state.base_runtime_default = base_rt_def
+  state.base_role_runtimes = base_role_rts
+end
+
 --- Clear in-memory overlay state without touching config.options (use `M.unload()` to restore).
 function M.reset()
   if state.active then
@@ -177,6 +236,8 @@ function M.reset()
     sha256 = nil,
     loaded_at = nil,
     data = nil,
+    base_runtime_default = nil,
+    base_role_runtimes = nil,
   }
 end
 
@@ -533,9 +594,23 @@ function M.validate(data, base_opts, ctx)
   local roles_spec = {
     preset = function(v, p) return check_enum(v, VALID_PRESETS, p, false) end,
     builder_runtime = function(v, p) return check_runtime_id(v, p, base_opts, ctx, true) end,
-    lead_runtime = function(v, p) return check_runtime_id(v, p, base_opts, ctx, true) end,
+    lead_runtime = function(v, p)
+      if v == nil or v == vim.NIL then
+        return true
+      end
+      if type(v) ~= 'string' then
+        return false, string.format('%s must be "native" or null (Lead/Worker preset runs on native runtime only)', p)
+      end
+      if v ~= 'native' then
+        return false, string.format('%s=%q is unsupported: Lead/Worker preset runs on native runtime only (use roles.builder_runtime or Task Graph node runtimes for external runtimes)', p, v)
+      end
+      return true
+    end,
     critic_runtime = function(v, p) return check_runtime_id(v, p, base_opts, ctx, true) end,
+    gate_runtime = function(v, p) return check_runtime_id(v, p, base_opts, ctx, true) end,
     supervisor_runtime = function(v, p) return check_runtime_id(v, p, base_opts, ctx, true) end,
+    prompt_director_runtime = function(v, p) return check_runtime_id(v, p, base_opts, ctx, true) end,
+    task_director_runtime = function(v, p) return check_runtime_id(v, p, base_opts, ctx, true) end,
     explorer_model = function(v, p) return check_str(v, p, true) end,
     advisor_model = function(v, p) return check_str(v, p, true) end,
     lead_model = function(v, p) return check_str(v, p, true) end,
@@ -1346,6 +1421,7 @@ function M.load(raw_path, opts)
 
   -- Commit atomically in place (preserves `config.options` & subtable references!)
   overlay_gen = overlay_gen + 1
+  local base_rt_def, base_role_rts = build_base_runtime_meta(base_opts)
   state = {
     active = true,
     workspace_root = meta.workspace_root,
@@ -1354,6 +1430,8 @@ function M.load(raw_path, opts)
     sha256 = meta.sha256,
     loaded_at = os.time(),
     data = vim.deepcopy(parsed),
+    base_runtime_default = base_rt_def,
+    base_role_runtimes = base_role_rts,
   }
   require('coagent.agent.settings').sync(config.options, candidate)
   M.sync_controller(opts.ctrl)
@@ -1522,29 +1600,36 @@ function M.format_status(ctrl)
     table.insert(lines, '  Overlay SHA-256: ' .. tostring(ov.sha256))
   end
 
-  local FinalCheck = require('coagent.agent.final_check')
+  local Runtime = require('coagent.runtime')
   local r = ctrl and ctrl.roles and ctrl:roles() or Roles.resolve(opts, sess, opts.model or 'auto')
-  local builder_rt = Roles.runtime_for(opts, sess, 'builder')
-  local critic_rt = Roles.runtime_for(opts, sess, 'critic')
-  local builder_model
-  if builder_rt == 'native' then
-    builder_model = tostring(r.builder_model or '(default)')
-  else
-    local rt_m = opts.runtime and opts.runtime[builder_rt] and opts.runtime[builder_rt].model
-    builder_model = (type(rt_m) == 'string' and rt_m ~= '') and rt_m or '(runtime default)'
-  end
-  local critic_model
-  if critic_rt == 'native' then
-    if r.final_check == 'critic_loop' then
-      critic_model = tostring(FinalCheck.critic_loop_model_for(r, r.lead_model or r.builder_model, 'native'))
-    else
-      critic_model = tostring(FinalCheck.critic_for(r, r.lead_model or r.builder_model, 'native') or '(unset)')
+  local function get_target(role_name)
+    if ctrl and ctrl.role_target then
+      return ctrl:role_target(role_name)
     end
-  else
-    local rt_cm = (type(r.critic_model) == 'string' and r.critic_model ~= '' and r.critic_model)
-      or (opts.runtime and opts.runtime[critic_rt] and opts.runtime[critic_rt].model)
-    critic_model = (type(rt_cm) == 'string' and rt_cm ~= '') and rt_cm or '(runtime default)'
+    return Roles.resolve_role_target(opts, sess, role_name)
   end
+  local function format_role_line(label, role_name)
+    local tgt = get_target(role_name)
+    local rt_disp = Runtime.display_name(tgt and tgt.runtime or 'native')
+    local model_disp
+    if tgt and type(tgt.model) == 'string' and tgt.model ~= '' then
+      model_disp = tgt.model
+    elseif tgt and tgt.runtime and tgt.runtime ~= 'native' then
+      model_disp = '(runtime default)'
+    else
+      model_disp = '(unset)'
+    end
+    local tags = {}
+    if tgt and role_name ~= 'builder' and not tgt.enabled then
+      table.insert(tags, 'Off')
+    end
+    if tgt and tgt.source and tgt.source ~= 'default' and tgt.source ~= 'runtime_default' then
+      table.insert(tags, tgt.source)
+    end
+    local suffix = #tags > 0 and (' [' .. table.concat(tags, ', ') .. ']') or ''
+    return string.format('  %-18s%s (%s)%s', label .. ':', model_disp, rt_disp, suffix)
+  end
+
   local max_rounds = (r.critic_opts and r.critic_opts.max_rounds) or 5
   local res_on = opts.research and opts.research.enabled == true
   if type(sess.research) == 'table' and sess.research.enabled ~= nil then
@@ -1556,10 +1641,16 @@ function M.format_status(ctrl)
 
   table.insert(lines, '')
   table.insert(lines, 'Effective configuration:')
-  table.insert(lines, '  Builder Runtime: ' .. tostring(builder_rt))
-  table.insert(lines, '  Builder Model: ' .. tostring(builder_model))
-  table.insert(lines, '  Critic Runtime: ' .. tostring(critic_rt))
-  table.insert(lines, '  Critic Model: ' .. tostring(critic_model))
+  table.insert(lines, format_role_line('Builder', 'builder'))
+  if r.lead_wanted then
+    table.insert(lines, format_role_line('Lead', 'lead'))
+  end
+  table.insert(lines, format_role_line('Critic', 'critic'))
+  table.insert(lines, format_role_line('Gate', 'gate'))
+  table.insert(lines, format_role_line('Supervisor', 'supervisor'))
+  table.insert(lines, format_role_line('Prompt Director', 'prompt_director'))
+  table.insert(lines, format_role_line('Task Director', 'task_director'))
+  table.insert(lines, '')
   table.insert(lines, '  Final Check: ' .. tostring(r.final_check))
   table.insert(lines, '  Max review rounds: ' .. tostring(max_rounds))
   table.insert(lines, '  Research Mode: ' .. (res_on and 'enabled' or 'disabled'))

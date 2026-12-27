@@ -47,4 +47,10 @@ function M.cancel() end
 
 M.resume = M.start
 
+function M.list_models(_, _, cb)
+  vim.schedule(function()
+    cb({ ok = false, status = 'policy_blocked', models = {}, reason = M.hold_reason })
+  end)
+end
+
 return M

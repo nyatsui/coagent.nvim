@@ -156,15 +156,12 @@ local function critic_runtime_problem(ctrl)
   if not (ctrl and ctrl.config) then
     return nil, 'native'
   end
-  local Roles = require('coagent.agent.roles')
-  local rt_id = Roles.runtime_for(ctrl.config, ctrl.session, 'critic') or 'native'
+  local tgt = ctrl.role_target and ctrl:role_target('critic')
+    or require('coagent.agent.roles').resolve_role_target(ctrl.config, ctrl.session, 'critic')
+  local rt_id = (tgt and tgt.runtime) or 'native'
   if rt_id ~= 'native' then
-    local rcfg = ctrl.config.runtime or {}
-    if rcfg.use_for_orchestration == false then
-      return string.format('external runtime orchestration is disabled (runtime.use_for_orchestration = false) for critic runtime `%s`', rt_id), rt_id
-    end
     local Runtime = require('coagent.runtime')
-    local ok_pol, perr = Runtime.check_policy(rt_id, ctrl.config, {
+    local ok_pol, perr = Runtime.check_role_policy(rt_id, 'critic', ctrl.config, {
       workspace_root = ctrl.ws and ctrl.ws.root or nil,
       readonly = ctrl.effective_readonly and ctrl:effective_readonly() or false,
     })
@@ -184,15 +181,123 @@ end
 ---@param name string
 ---@param ctrl Coagent.Controller?
 ---@return string?
+local function gate_runtime_problem(ctrl)
+  if not (ctrl and ctrl.config) then
+    return nil, 'native'
+  end
+  local tgt = ctrl.role_target and ctrl:role_target('gate')
+    or require('coagent.agent.roles').resolve_role_target(ctrl.config, ctrl.session, 'gate')
+  local rt_id = (tgt and tgt.runtime) or 'native'
+  if rt_id == 'native' then
+    return nil, 'native'
+  end
+  local ok_pol, perr = require('coagent.runtime').check_role_policy(rt_id, 'gate', ctrl.config, {
+    workspace_root = ctrl.ws and ctrl.ws.root or nil,
+    readonly = ctrl.effective_readonly and ctrl:effective_readonly() or false,
+  })
+  if not ok_pol then
+    return tostring(perr or ('gate runtime blocked by policy: ' .. rt_id)), rt_id
+  end
+  return nil, rt_id
+end
+
+--- Unified Critic model + runtime resolution shared by `M.problem()`, one-shot
+--- `critic()`, `critic_loop()`, and `/finalcheck` (R2-02).
+--- Always resolves through `ctrl:role_target('critic')` for BOTH Native and
+--- external runtimes so cross-runtime model ownership checks are enforced
+--- everywhere. Preserves `critic_loop`'s same-model fresh-context fallback when
+--- Builder and Critic are BOTH on `'native'`, while NEVER leaking an external
+--- Builder's model name into a Native Critic.
+---@param ctrl Coagent.Controller?
+---@param roles CopilotAgent.Roles
+---@param mode 'critic'|'critic_loop'
+---@param author string?
+---@return string? model, string critic_rt
+function M.resolve_critic_model(ctrl, roles, mode, author)
+  local Roles = require('coagent.agent.roles')
+  if not (ctrl and ctrl.config) then
+    local m = mode == 'critic_loop'
+      and M.critic_loop_model_for(roles, author or (roles and (roles.lead_model or roles.builder_model)), 'native')
+      or M.critic_for(roles, author or (roles and (roles.lead_model or roles.builder_model)), 'native')
+    return m, 'native'
+  end
+  local ct = ctrl.role_target and ctrl:role_target('critic')
+    or Roles.resolve_role_target(ctrl.config, ctrl.session, 'critic')
+  local critic_rt = (ct and ct.runtime) or 'native'
+  if critic_rt ~= 'native' then
+    return (ct and ct.model) or critic_rt, critic_rt
+  end
+
+  local t = ctrl.task
+  local builder_rt = (t and t.runtime_id)
+    or (ctrl.role_target and ctrl:role_target(roles and roles.lead and 'lead' or 'builder').runtime)
+    or 'native'
+  local eff_author = author or (ctrl.active_model and ctrl:active_model()) or (roles and (roles.lead_model or roles.builder_model))
+
+  -- Explicit Native Critic model (already ownership-checked by resolve_role_target)
+  if ct and ct.explicit_model and type(ct.model) == 'string' and ct.model ~= '' then
+    return ct.model, 'native'
+  end
+
+  -- When Builder is also Native and ran on /strong or Lead, never pick a weaker
+  -- critic than the author (preserve existing Native invariant).
+  if builder_rt == 'native' and roles and eff_author and eff_author ~= '' then
+    if (roles.strong_model and eff_author == roles.strong_model) or (roles.lead and eff_author == roles.lead_model) then
+      return eff_author, 'native'
+    end
+  end
+
+  -- Inherited Native Critic candidate from resolve_role_target (strong / lead / advisor)
+  if ct and type(ct.model) == 'string' and ct.model ~= '' then
+    return ct.model, 'native'
+  end
+
+  -- Fallback for `critic_loop` only: same-model independent history when Builder
+  -- is Native; when Builder is external, fall back to the Native Copilot model
+  -- (NEVER inheriting an external Builder's model name!).
+  if mode == 'critic_loop' then
+    if builder_rt == 'native' and type(eff_author) == 'string' and eff_author ~= '' then
+      return eff_author, 'native'
+    end
+    local nbt = ctrl.role_target and ctrl:role_target('builder', { runtime = 'native' })
+      or Roles.resolve_role_target(ctrl.config, ctrl.session, 'builder', { runtime = 'native' })
+    return (nbt and nbt.model) or (roles and roles.builder_model) or 'auto', 'native'
+  end
+
+  return nil, 'native'
+end
+
 function M.problem(roles, name, ctrl)
-  if name == 'gate' and not (roles.strong_model or roles.lead_model) then
-    return string.format('no stronger model to take over: set roles.strong_model to a model other than the selected one (%s)', roles.builder_model)
+  if name == 'gate' then
+    local grt_err, grt_id = gate_runtime_problem(ctrl)
+    if grt_err then
+      return grt_err
+    end
+    if grt_id == 'native' then
+      local has_gate
+      if ctrl and ctrl.role_target then
+        local gt = ctrl:role_target('gate')
+        has_gate = (gt and type(gt.model) == 'string' and gt.model ~= '')
+      else
+        has_gate = (roles.gate_model or roles.strong_model or roles.lead_model) ~= nil
+      end
+      if not has_gate then
+        return string.format('no stronger model to take over: set roles.strong_model to a model other than the selected one (%s)', roles.builder_model)
+      end
+    end
+    return nil
   elseif name == 'critic' then
     local rt_err, rt_id = critic_runtime_problem(ctrl)
     if rt_err then
       return rt_err
     end
-    if not M.critic_for(roles, roles.lead_model or roles.builder_model, rt_id) then
+    local cm
+    if ctrl then
+      cm = M.resolve_critic_model(ctrl, roles, 'critic')
+    else
+      cm = M.critic_for(roles, roles.lead_model or roles.builder_model, rt_id)
+    end
+    if not cm then
       return string.format('no critic model: set roles.critic_model or roles.strong_model (best a model other than the selected one, %s)', roles.builder_model)
     end
     return nil
@@ -556,12 +661,27 @@ local function gate(ctrl, gen, answer, roles)
   if rcfg.enabled and rcfg.scientific_review ~= false then
     gate_prompt = gate_prompt .. Research.SCIENTIFIC_REVIEW_RUBRIC
   end
+  local Roles = require('coagent.agent.roles')
+  local gate_target = ctrl.role_target and ctrl:role_target('gate')
+    or Roles.resolve_role_target(ctrl.config, ctrl.session, 'gate')
+  local gate_rt = (gate_target and gate_target.runtime) or 'native'
+  local gate_model
+  if gate_rt == 'native' then
+    gate_model = (gate_target and type(gate_target.model) == 'string' and gate_target.model ~= '') and gate_target.model or nil
+    if not gate_model then
+      t.final_check_result = 'gate: skipped (no valid native gate model configured; draft stands unreviewed)'
+      return nil
+    end
+  else
+    gate_model = (gate_target and type(gate_target.model) == 'string' and gate_target.model ~= '') and gate_target.model or gate_rt
+  end
+  local gate_label = tostring(gate_model or gate_rt)
   local reviewer = Advisor.new(ctrl, {
-    who = 'Quality gate', role = 'gate', model = roles.gate_model, prompt = gate_prompt,
+    who = 'Quality gate', role = 'gate', model = gate_model, runtime_id = gate_rt, prompt = gate_prompt,
     opts = vim.tbl_extend('force', opts, { tools = 'none' }),
   })
-  local btext, bmeta = brief(ctrl, answer, opts)
-  local text, item = reviewer:review(gen, 'GATE', btext)
+  local btext, bmeta = brief(ctrl, answer, opts, gate_rt)
+  local text, item = reviewer:review(gen, 'GATE', btext, { runtime_id = gate_rt })
   if ctrl.gen ~= gen then
     return nil, true
   end
@@ -576,10 +696,10 @@ local function gate(ctrl, gen, answer, roles)
     t.final_check_partial = is_partial
     t.final_check_omitted_keys = is_partial and vim.deepcopy(bmeta.truncated_keys) or nil
     if diff_omitted then
-      t.final_check_result = 'gate: accepted (partial review: diff excerpted) by ' .. roles.gate_model
+      t.final_check_result = 'gate: accepted (partial review: diff excerpted) by ' .. gate_label
       t.final_check_reviewed_edit_seq = nil
     else
-      t.final_check_result = 'gate: accepted by ' .. roles.gate_model .. (is_partial and ' (partial brief)' or '')
+      t.final_check_result = 'gate: accepted by ' .. gate_label .. (is_partial and ' (partial brief)' or '')
       t.final_check_reviewed_edit_seq = t.edit_seq
     end
     return nil
@@ -607,11 +727,10 @@ end
 local function critic(ctrl, gen, answer, roles)
   local t = ctrl.task
   local opts = roles.critic_opts
-  local Roles = require('coagent.agent.roles')
-  local critic_rt = Roles.runtime_for(ctrl.config, ctrl.session, 'critic')
   local author = ctrl:active_model()
-  local model = M.critic_for(roles, author, critic_rt)
+  local model, critic_rt = M.resolve_critic_model(ctrl, roles, 'critic', author)
   if not model then
+    t.final_check_result = 'critic: skipped (no valid critic model configured; draft stands unreviewed)'
     return nil
   end
   local ReviewGate = require('coagent.agent.review_gate')
@@ -1133,9 +1252,8 @@ function M.run_critic_loop(ctrl, gen, answer, roles)
   end
 
   local author = ctrl:active_model()
-  local builder_rt = (t and t.runtime_id) or Roles.runtime_for(ctrl.config, ctrl.session, 'builder')
-  local critic_rt = Roles.runtime_for(ctrl.config, ctrl.session, 'critic')
-  local critic_model = M.critic_loop_model_for(roles, author, critic_rt)
+  local builder_rt = (t and t.runtime_id) or Roles.runtime_for(ctrl.config, ctrl.session, roles.lead and 'lead' or 'builder')
+  local critic_model, critic_rt = M.resolve_critic_model(ctrl, roles, 'critic_loop', author)
 
   if not state or state.status == 'accepted' or state.status == 'skipped' then
     -- Fresh state (or re-entering after post-acceptance edits within THIS task!)

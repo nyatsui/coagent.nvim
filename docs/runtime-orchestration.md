@@ -91,5 +91,16 @@
 - **Model, Timeout & Cancellation**: `Controller:resolve_aux_model()` preserves native model fallback chains while avoiding leaking Copilot defaults (`gpt-4.1` / `roles.strong_model`) to external runtimes; `runtime.aux_timeout_ms` (default 120s) enforces bounded execution with subprocess cancellation, and `Controller:stop()` cancels in-flight auxiliary requests even while the main agent loop is idle.
 - **Verification**: Verified offline with Poison Copilot Backend across all 10 commands/subcommands plus policy-block, confirmation deny/approve, parse-error, timeout, and cancellation tests (`tests/runtime_phase_a_spec.lua`), and live-verified against Antigravity `agy 1.6.4` (ACP) for `/review`, `/update-config`, and `/research init` with 0 Copilot calls.
 
+### Unified Runtime-Aware Model Picker (`:CoagentModel`, `/model`)
+- **Runtime Model Catalog Interface (`adapter.list_models`, `Runtime.list_models_for_runtime`, `Runtime.list_models_all`)**:
+  - `native`: reads `backend:models()` (preserving `auto` and Copilot pricing/multipliers).
+  - `codex`: queries official `codex app-server` JSON-RPC `initialize` -> `initialized` -> `model/list` (paginated via `nextCursor`, filtering `hidden == true`, running in an empty scratch `cwd`, zero `thread/start` or `turn/start` inference calls).
+  - `antigravity`: queries official `agy acp` JSON-RPC `initialize` -> `session/options` with `session/new` (`availableModels` / `configOptions`) fallback in an empty scratch `cwd` (zero `session/prompt` inference calls); returns `status = 'unsupported'` cleanly on `stream-json`.
+  - `claude_code`: held (`status = 'policy_blocked'`, never spawns).
+  - Policy gates (`allowed_runtimes`, `project_policies`, `use_for_orchestration`, `enabled`, `held`, `readonly`) run **before** adapter dispatch (0 catalog calls or subprocesses for forbidden runtimes). Failures/timeouts are isolated per runtime with `[configured / unverified]` fallback entries and a 60s cache (`Refresh model catalog` / `/model refresh`).
+- **Unified Role Target Resolution & Execution Propagation**:
+  - Added `roles.gate_runtime`, `roles.prompt_director_runtime`, `roles.task_director_runtime` (alongside `critic_runtime`, `supervisor_runtime`) in `config.lua` and the L3 Overlay allowlist (`config_overlay.lua`), resolved through `Roles.resolve_role_target()` / `Controller:role_target()` with strict `L0 -> L1 -> L2 -> L3 -> L4 -> L5` precedence and zero cross-runtime model leakage.
+  - `Controller:set_role_target()` / `reset_role_target()` update L4 session overrides atomically (never mutating `settings_file`, L3 Overlay, or role `enabled` flags), persist `model_runtime` in `session.lua` and `/new` carry, invalidate stale caches/external sessions on model change, and guard against busy state and stale async picker callbacks.
+  - Propagated `(runtime, model)` selections across Builder (initial + repair turns), Prompt Director (including Builder target preservation after `review` approval), Task Director, one-shot Critic & Critic Loop, Quality Gate (distinct from Builder & Strong takeover), Supervisor, and Task Graph sequential/parallel/worktree/decision nodes, with exact per-runtime usage attribution (`by_runtime`).
 
 

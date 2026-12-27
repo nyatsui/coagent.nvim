@@ -497,22 +497,40 @@ function GraphEngine:_pop_ready_node(run)
   return nil
 end
 
---- Resolve model / role / effort for a node via existing Model Routing while
---- respecting user pins, allowed_models, and treating Task Director fields as
---- advisory recommendations.
+--- Resolve model / role / effort for a node AFTER its final Runtime has been
+--- determined (P1-4). Respects user pins for THAT runtime, `allowed_models`,
+--- and never leaks an external runtime's model into a `'native'` node (R1-06).
 ---@param run table
 ---@param node table
+---@param final_rt string?
+---@param model_hint string?
 ---@return {model:string?, effort:string?, profile:table?, role_hint:string?}
-function GraphEngine:_resolve_node_routing(run, node)
+function GraphEngine:_resolve_node_routing(run, node, final_rt, model_hint)
   local ctrl = self.ctrl
-  local eff_rt = node.runtime or (run.graph and run.graph.default_runtime) or (ctrl.runtime_id and ctrl:runtime_id()) or 'native'
+  local Roles = require('coagent.agent.roles')
+  local eff_rt = final_rt
+    or (ctrl.role_target and ctrl:role_target('builder', { runtime = node.runtime or (run.graph and run.graph.default_runtime) }).runtime)
+    or Roles.runtime_for(ctrl.config, ctrl.session, 'builder', { runtime = node.runtime or (run.graph and run.graph.default_runtime) })
+    or 'native'
+  local explicit_model = model_hint ~= nil and model_hint or (node.runtime == nil or node.runtime == eff_rt) and node.model or nil
+  local bt = ctrl.role_target and ctrl:role_target('builder', {
+    runtime = eff_rt,
+    model = explicit_model,
+  }) or Roles.resolve_role_target(ctrl.config, ctrl.session, 'builder', {
+    runtime = eff_rt,
+    model = explicit_model,
+  })
   if eff_rt ~= 'native' then
-    return { model = node.model, effort = node.effort, role_hint = node.role }
+    return { model = bt and bt.model or nil, effort = node.effort, role_hint = node.role }
   end
   local rt_cfg = ctrl:routing()
   local roles_now = ctrl:roles()
-  local default_model = ctrl:active_model()
-  local user_pinned_model = ctrl.session.model ~= nil and rt_cfg.respect_explicit_model ~= false
+  -- Resolve Native model strictly via `role_target('builder', { runtime = 'native' })`
+  -- so an external default runtime's model NEVER leaks into a Native node (R1-06)!
+  local native_bt = ctrl.role_target and ctrl:role_target('builder', { runtime = 'native' })
+    or Roles.resolve_role_target(ctrl.config, ctrl.session, 'builder', { runtime = 'native' })
+  local default_model = (native_bt and native_bt.model) or ctrl.config.model or (ctrl.backend and ctrl.backend.default_model and ctrl.backend:default_model()) or 'gpt-4.1'
+  local user_pinned_model = (native_bt and native_bt.source == 'session_override' and native_bt.explicit_model) and rt_cfg.respect_explicit_model ~= false
   local user_pinned_preset = ctrl.session.roles ~= nil and ctrl.session.roles.preset ~= nil and rt_cfg.respect_explicit_model ~= false
 
   if user_pinned_model then
@@ -533,7 +551,7 @@ function GraphEngine:_resolve_node_routing(run, node)
     end
   end
 
-  local rec_model = node.model
+  local rec_model = explicit_model
   if rec_model and allowed_set and not allowed_set[rec_model] then
     rec_model = nil
   end
@@ -1331,8 +1349,11 @@ function GraphEngine:_step_next()
         end)
         return
       end
-      local roles = ctrl:roles()
-      local model = TaskDirector.model_for(roles) or ctrl:active_model()
+      local Roles = require('coagent.agent.roles')
+      local td_target = ctrl.role_target and ctrl:role_target('task_director')
+        or Roles.resolve_role_target(ctrl.config, ctrl.session, 'task_director')
+      local td_rt = (td_target and td_target.runtime) or 'native'
+      local model = (td_target and td_target.model) or (td_rt == 'native' and (TaskDirector.model_for(ctrl:roles()) or ctrl:active_model()) or nil)
       local opts_str = table.concat(node.decision_options, ', ')
       local prompt = table.concat({
         'You are a bounded read-only Decision Node classifier for coagent.nvim.',
@@ -1342,7 +1363,7 @@ function GraphEngine:_step_next()
         prev_result and ('Previous Node Result: ' .. vim.json.encode(prev_result)) or '',
         'Respond with ONLY JSON: {"decision": "<one option>", "reason": "concise rationale"}',
       }, '\n\n')
-      local obackend = (ctrl.orchestration_backend and ctrl:orchestration_backend()) or ctrl.backend
+      local obackend = (ctrl.orchestration_backend and ctrl:orchestration_backend(td_rt)) or ctrl.backend
       local resp, err = obackend:ask({
         model = model,
         headless = true,
@@ -1358,11 +1379,13 @@ function GraphEngine:_step_next()
           return
         end
         if resp then
-          local u_opts = { rates = ctrl.config and ctrl.config.usage and ctrl.config.usage.rates }
-          Usage.add(run.usage, 'graph_decision', model, resp, 'graph_decision', u_opts)
-          Usage.add(run.node_usage[node.id], 'graph_decision', model, resp, 'graph_decision', u_opts)
+          local eff_rt = (obackend and obackend.is_runtime_bridge and obackend.runtime_id) or td_rt or 'native'
+          local rec_model = (resp and resp.model) or model or eff_rt
+          local u_opts = { rates = ctrl.config and ctrl.config.usage and ctrl.config.usage.rates, runtime_id = eff_rt }
+          Usage.add(run.usage, 'graph_decision', rec_model, resp, 'graph_decision', u_opts)
+          Usage.add(run.node_usage[node.id], 'graph_decision', rec_model, resp, 'graph_decision', u_opts)
           if ctrl._record_role then
-            ctrl:_record_role('graph_decision', model, resp)
+            ctrl:_record_role('graph_decision', rec_model, resp, { runtime_id = eff_rt })
           end
         end
         local picked, rationale = nil, nil
@@ -1489,15 +1512,30 @@ function GraphEngine:_step_next()
 end
 
 --- Resolve effective Runtime ID, model, effort, and role for an `agent` node
---- through ONE shared gateway (preserving ExecutionRouter.select_runtime for
---- BOTH sequential AND worktree-isolated execution — P1-4).
+--- through ONE shared gateway across sequential, single worktree, and parallel
+--- worktree execution (P1-4):
+---   1. Resolve initial runtime via unified `role_target('builder')`
+---   2. Run `ExecutionRouter.select_runtime()` to finalize Runtime
+---   3. Resolve matching model for the FINAL Runtime (never carrying a model
+---      from the pre-routing runtime across runtimes!)
+---   4. Validate policy for the final Runtime
 ---@param run table
 ---@param node table
 ---@return table plan { node, runtime_id, model, effort, role_hint, profile, policy_blocked?, reason? }
 function GraphEngine:_resolve_node_execution(run, node)
   local ctrl = self.ctrl
-  local resolved = self:_resolve_node_routing(run, node)
-  local node_rt = node.runtime or run.graph.default_runtime or (ctrl.runtime_id and ctrl:runtime_id()) or 'native'
+  local Roles = require('coagent.agent.roles')
+  local Runtime = require('coagent.runtime')
+  -- 1. Initial runtime from unified role target
+  local init_bt = ctrl.role_target and ctrl:role_target('builder', {
+    runtime = node.runtime or (run.graph and run.graph.default_runtime),
+  }) or Roles.resolve_role_target(ctrl.config, ctrl.session, 'builder', {
+    runtime = node.runtime or (run.graph and run.graph.default_runtime),
+  })
+  local initial_rt = (init_bt and init_bt.runtime) or 'native'
+  local final_rt = initial_rt
+
+  -- 2. Execution Routing determines the final Runtime (when node didn't pin one)
   local ok_er, ExecRouter = pcall(require, 'coagent.agent.execution_router')
   if ok_er and ExecRouter.select_runtime and not node.runtime then
     local prev_rt = nil
@@ -1509,7 +1547,7 @@ function GraphEngine:_resolve_node_execution(run, node)
     end
     local rsel = ExecRouter.select_runtime({
       config = ctrl.config,
-      default_runtime = node_rt,
+      default_runtime = initial_rt,
       workspace_root = ctrl.ws and ctrl.ws.root or nil,
       node = node,
       previous_runtime = prev_rt,
@@ -1518,21 +1556,46 @@ function GraphEngine:_resolve_node_execution(run, node)
     if rsel and rsel.policy_blocked then
       return {
         node = node,
-        runtime_id = node_rt,
+        runtime_id = initial_rt,
+        model = nil,
+        effort = node.effort,
+        role_hint = node.role,
+        policy_blocked = true,
+        reason = tostring(rsel.reason),
+      }
+    elseif rsel and rsel.runtime_id then
+      final_rt = rsel.runtime_id
+    end
+  end
+
+  -- 3. Resolve model strictly for `final_rt` (if routing switched away from
+  -- `initial_rt`, do NOT leak `node.model` meant for `initial_rt`!)
+  local model_hint = (node.runtime == final_rt or final_rt == initial_rt) and node.model or nil
+  local resolved = self:_resolve_node_routing(run, node, final_rt, model_hint)
+
+  -- 4. Validate unified role policy for `final_rt`
+  if final_rt ~= 'native' then
+    local ok_pol, perr = Runtime.check_role_policy(final_rt, 'builder', ctrl.config, {
+      workspace_root = ctrl.ws and ctrl.ws.root or nil,
+      readonly = (ctrl.effective_readonly and ctrl:effective_readonly({ readonly = node.readonly == true })) or (node.readonly == true),
+    })
+    if not ok_pol then
+      return {
+        node = node,
+        runtime_id = final_rt,
         model = resolved.model,
         effort = resolved.effort,
         role_hint = resolved.role_hint,
         profile = resolved.profile,
         policy_blocked = true,
-        reason = tostring(rsel.reason),
+        reason = tostring(perr),
       }
-    elseif rsel and rsel.runtime_id then
-      node_rt = rsel.runtime_id
     end
   end
+
   return {
     node = node,
-    runtime_id = node_rt,
+    runtime_id = final_rt,
     model = resolved.model,
     effort = resolved.effort,
     role_hint = resolved.role_hint,

@@ -854,4 +854,249 @@ end
 
 M.resume = M.start
 
+local function classify_agy_error(msg)
+  local low = tostring(msg or ''):lower()
+  if low:find('method not found', 1, true) or low:find('-32601', 1, true) or low:find('unsupported', 1, true) then
+    return 'unsupported'
+  end
+  if low:find('auth', 1, true) or low:find('login', 1, true) or low:find('sign in', 1, true) or low:find('unauthenticated', 1, true) or low:find('401', 1, true) then
+    return 'not_authenticated'
+  end
+  return 'error'
+end
+
+local function extract_acp_models(res)
+  local out = {}
+  local seen = {}
+  local function add(id, name, desc, is_cur)
+    if type(id) ~= 'string' or id == '' or seen[id] then
+      return
+    end
+    seen[id] = true
+    table.insert(out, {
+      runtime = M.id,
+      runtime_label = 'Antigravity',
+      id = id,
+      name = (type(name) == 'string' and name ~= '') and name or id,
+      description = type(desc) == 'string' and desc or nil,
+      is_default = is_cur == true,
+      source = 'runtime_catalog',
+      availability = 'reported',
+    })
+  end
+  if type(res) ~= 'table' then
+    return out
+  end
+  local cur_id = (type(res.models) == 'table' and res.models.currentModelId) or res.currentModelId or nil
+  local avail = (type(res.models) == 'table' and res.models.availableModels)
+    or res.availableModels
+    or (vim.islist(res.models) and res.models)
+    or nil
+  if type(avail) == 'table' then
+    for _, item in ipairs(avail) do
+      if type(item) == 'table' then
+        local id = item.modelId or item.id or item.value
+        add(id, item.name or item.displayName or item.label, item.description, id == cur_id)
+      elseif type(item) == 'string' then
+        add(item, item, nil, item == cur_id)
+      end
+    end
+  end
+  if #out == 0 and type(res.configOptions) == 'table' then
+    for _, opt in ipairs(res.configOptions) do
+      if type(opt) == 'table' then
+        local oid = tostring(opt.id or opt.category or ''):lower()
+        if oid == 'model' or oid:find('model', 1, true) then
+          local cur_val = opt.currentValue
+          local choices = opt.options or opt.values or {}
+          for _, c in ipairs(choices) do
+            if type(c) == 'table' then
+              local id = c.value or c.id or c.modelId
+              add(id, c.name or c.label or c.displayName, c.description, id == cur_val)
+            elseif type(c) == 'string' then
+              add(c, c, nil, c == cur_val)
+            end
+          end
+        end
+      end
+    end
+  end
+  if #out == 0 and type(cur_id) == 'string' and cur_id ~= '' then
+    add(cur_id, cur_id, nil, true)
+  end
+  return out
+end
+
+--- List models reported by the official Antigravity ACP harness (`session/options`
+--- with fallback to `session/new` `availableModels` / `configOptions`).
+--- NEVER invokes `session/prompt` or `--print` inference, and always uses an
+--- isolated empty scratch directory so zero project source code is sent.
+---@param config table?
+---@param opts {timeout_ms:integer?}?
+---@param cb fun(res:{ok:boolean, status:string, models:table[], reason:string?})
+function M.list_models(config, opts, cb)
+  opts = opts or {}
+  local cfg = agy_cfg(config)
+  if cfg.enabled == false then
+    vim.schedule(function()
+      cb({ ok = false, status = 'disabled', models = {}, reason = 'Antigravity runtime is disabled in config' })
+    end)
+    return
+  end
+  local ok_av, info = M.available(config)
+  if not ok_av then
+    vim.schedule(function()
+      cb({ ok = false, status = 'not_installed', models = {}, reason = (info and info.reason) or 'Antigravity CLI not available' })
+    end)
+    return
+  end
+  local transport_kind = (info and info.transport) or 'stream-json'
+  if transport_kind ~= 'acp' then
+    vim.schedule(function()
+      cb({
+        ok = false,
+        status = 'unsupported',
+        models = {},
+        reason = 'Antigravity stream-json CLI does not expose a model catalog (ACP transport required)',
+      })
+    end)
+    return
+  end
+
+  local scratch_cwd = vim.fn.tempname() .. '-agy-models'
+  vim.fn.mkdir(scratch_cwd, 'p')
+  local function cleanup_scratch()
+    pcall(vim.fn.delete, scratch_cwd, 'rf')
+  end
+
+  local transport, terr
+  if type(cfg.transport_factory) == 'function' then
+    transport, terr = cfg.transport_factory({ list_models = true, cwd = scratch_cwd }, { config = config, cwd = scratch_cwd, list_models = true }, 'acp')
+  else
+    local bin = type(cfg.cmd) == 'string' and cfg.cmd ~= '' and cfg.cmd or 'agy'
+    transport, terr = spawn_pipe(bin, { 'acp' }, scratch_cwd)
+  end
+  if not transport then
+    cleanup_scratch()
+    vim.schedule(function()
+      cb({ ok = false, status = 'error', models = {}, reason = terr or 'could not start Antigravity ACP' })
+    end)
+    return
+  end
+
+  local done = false
+  local next_id = 0
+  local pending = {}
+  local models = {}
+  local stderr_buf = {}
+  local timeout_ms = tonumber(opts.timeout_ms) or 5000
+  local timer = nil
+
+  local function finish(ok, status, reason)
+    if done then return end
+    done = true
+    if timer then
+      pcall(timer.stop, timer)
+      pcall(timer.close, timer)
+      timer = nil
+    end
+    pcall(transport.kill)
+    cleanup_scratch()
+    local err_reason = reason
+    if not ok and not err_reason and #stderr_buf > 0 then
+      err_reason = util.clip(util.redact(vim.trim(table.concat(stderr_buf, ''))), 300)
+    end
+    vim.schedule(function()
+      cb({ ok = ok, status = status, models = models, reason = err_reason })
+    end)
+  end
+
+  local uv = vim.uv or vim.loop
+  timer = uv.new_timer()
+  timer:start(timeout_ms, 0, function()
+    vim.schedule(function()
+      finish(false, 'timeout', string.format('Antigravity ACP model catalog timed out after %dms', timeout_ms))
+    end)
+  end)
+
+  local function send_req(method, params, on_resp)
+    next_id = next_id + 1
+    local id = next_id
+    pending[id] = on_resp
+    transport.send({ jsonrpc = '2.0', id = id, method = method, params = params or vim.empty_dict() })
+  end
+
+  transport.on_stderr(function(chunk)
+    table.insert(stderr_buf, chunk)
+  end)
+
+  transport.on_exit(function(code)
+    if not done then
+      local stderr_txt = #stderr_buf > 0 and util.clip(util.redact(vim.trim(table.concat(stderr_buf, ''))), 300) or nil
+      local status = stderr_txt and classify_agy_error(stderr_txt) or 'error'
+      finish(false, status, stderr_txt or ('Antigravity ACP exited with code ' .. tostring(code)))
+    end
+  end)
+
+  transport.on_line(function(line)
+    if done then return end
+    local ok_d, msg = pcall(vim.json.decode, line)
+    if not ok_d or type(msg) ~= 'table' then return end
+    if msg.id ~= nil and msg.method == nil then
+      local handler = pending[msg.id]
+      pending[msg.id] = nil
+      if handler then
+        handler(msg.result, msg.error)
+      end
+    end
+  end)
+
+  local function query_via_session_new()
+    send_req('session/new', { cwd = scratch_cwd, mcpServers = {} }, function(sres, serr)
+      if serr then
+        local emsg = type(serr) == 'table' and (serr.message or vim.inspect(serr)) or tostring(serr)
+        return finish(false, classify_agy_error(emsg), 'ACP session/new failed: ' .. emsg)
+      end
+      models = extract_acp_models(sres)
+      if #models == 0 then
+        return finish(false, 'unsupported', 'Antigravity ACP did not report availableModels or model configOptions')
+      end
+      finish(true, 'ok', nil)
+    end)
+  end
+
+  send_req('initialize', {
+    protocolVersion = 1,
+    clientCapabilities = { fs = { readTextFile = false, writeTextFile = false } },
+    clientInfo = { name = 'coagent.nvim', version = '1.0.0' },
+  }, function(init_res, init_err)
+    if init_err then
+      local emsg = type(init_err) == 'table' and (init_err.message or vim.inspect(init_err)) or tostring(init_err)
+      return finish(false, classify_agy_error(emsg), 'ACP initialize failed: ' .. emsg)
+    end
+    local init_models = extract_acp_models(init_res)
+    if #init_models > 0 then
+      models = init_models
+      return finish(true, 'ok', nil)
+    end
+    -- Try official `session/options` first; if unsupported (-32601), fall back to `session/new`.
+    send_req('session/options', { cwd = scratch_cwd }, function(ores, oerr)
+      if not oerr then
+        local opt_models = extract_acp_models(ores)
+        if #opt_models > 0 then
+          models = opt_models
+          return finish(true, 'ok', nil)
+        end
+      else
+        local emsg = type(oerr) == 'table' and (oerr.message or tostring(oerr.code or vim.inspect(oerr))) or tostring(oerr)
+        local kind = classify_agy_error(emsg)
+        if kind ~= 'unsupported' then
+          return finish(false, kind, 'ACP session/options failed: ' .. emsg)
+        end
+      end
+      query_via_session_new()
+    end)
+  end)
+end
+
 return M

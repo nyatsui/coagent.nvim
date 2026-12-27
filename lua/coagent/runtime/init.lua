@@ -43,6 +43,30 @@ M.BILLING_UNITS = {
   claude_code = 'anthropic_subscription',
 }
 
+M.DISPLAY_NAMES = {
+  native = 'Copilot',
+  codex = 'Codex',
+  antigravity = 'Antigravity',
+  claude_code = 'Claude Code',
+}
+
+---@param rt_id string?
+---@return string
+function M.display_name(rt_id)
+  if type(rt_id) ~= 'string' or rt_id == '' then
+    return 'Copilot'
+  end
+  local known = M.DISPLAY_NAMES[rt_id]
+  if known then
+    return known
+  end
+  local rt = M.get(rt_id)
+  if rt and type(rt.label) == 'string' and rt.label ~= '' then
+    return rt.label
+  end
+  return rt_id
+end
+
 local registry = {}
 local builtins_loaded = false
 
@@ -369,6 +393,58 @@ function M.check_policy(id, config, opts)
     return false, string.format('runtime "%s" cannot guarantee readonly enforcement; refusing forced readonly task (use native runtime or a readonly-capable runtime)', rt.id), info
   end
   return true, nil, info
+end
+
+--- Determine whether a role requires OS/sandbox readonly enforcement under the
+--- current config/opts (`strict_readonly_orchestration` applies to all
+--- orchestration roles; explicit `readonly`/`strict_readonly` applies to all).
+---@param role string?
+---@param config table?
+---@param opts {readonly:boolean?, strict_readonly:boolean?}?
+---@return boolean
+function M.role_requires_readonly(role, config, opts)
+  opts = opts or {}
+  if opts.readonly == true or opts.strict_readonly == true then
+    return true
+  end
+  local Roles = require('coagent.agent.roles')
+  local canon = Roles.canonical_role(role or 'builder')
+  if Roles.ORCHESTRATION_ROLES[canon] then
+    local rcfg = M.resolve_config(config)
+    if rcfg.strict_readonly_orchestration == true then
+      return true
+    end
+  end
+  return false
+end
+
+--- Unified role-aware runtime policy check shared by model catalog listing,
+--- `:CoagentModel` / `Controller:set_role_target`, `problem()` checks, and
+--- execution dispatch (`Controller:orchestration_backend`, `submit`, `GraphEngine`).
+--- Guarantees 100% consistent allow/deny behavior across listing, selection, and
+--- execution — including `strict_readonly_orchestration`, `use_for_orchestration`,
+--- `allowed_runtimes`, `project_policies`, `held`, and `readonly_enforcement`.
+---@param id string
+---@param role string?
+---@param config table?
+---@param opts {workspace_root:string?, readonly:boolean?, strict_readonly:boolean?}?
+---@return boolean ok, string? err, table? probe_info
+function M.check_role_policy(id, role, config, opts)
+  opts = opts or {}
+  local Roles = require('coagent.agent.roles')
+  local canon = Roles.canonical_role(role or 'builder')
+  if id ~= 'native' and not Roles.supports_external_runtime(canon) then
+    return false, string.format('role %q only supports native runtime (external runtime %q is unsupported for this role)', canon, tostring(id))
+  end
+  local rcfg = M.resolve_config(config)
+  if id ~= 'native' and Roles.ORCHESTRATION_ROLES[canon] and rcfg.use_for_orchestration == false then
+    return false, 'external runtime orchestration is disabled (runtime.use_for_orchestration = false)'
+  end
+  local req_ro = M.role_requires_readonly(canon, config, opts)
+  return M.check_policy(id, config, {
+    workspace_root = opts.workspace_root,
+    readonly = req_ro,
+  })
 end
 
 --- Build a bounded, selective, secret-redacted context packet for an external
@@ -996,6 +1072,275 @@ function M.ask_backend(rt_id, config, workspace_root, opts)
       }, nil
     end,
   }
+end
+
+------------------------------------------------------------------------------
+-- Unified Runtime Model Catalog (Section 4)
+------------------------------------------------------------------------------
+
+local model_catalog_cache = {}
+local MODEL_CATALOG_TTL_MS = 60000
+
+--- Clear cached runtime model catalogs (all runtimes or a single runtime ID).
+---@param rt_id string?
+function M.clear_model_cache(rt_id)
+  if rt_id then
+    for k in pairs(model_catalog_cache) do
+      if vim.startswith(k, rt_id .. ':') then
+        model_catalog_cache[k] = nil
+      end
+    end
+  else
+    model_catalog_cache = {}
+  end
+end
+
+---@param entry table
+---@param rt_id string
+---@return table
+function M.normalize_model_entry(entry, rt_id)
+  local rid = (type(entry.runtime) == 'string' and entry.runtime ~= '' and entry.runtime) or rt_id
+  local id = tostring(entry.id or '')
+  local out = {
+    runtime = rid,
+    runtime_label = entry.runtime_label or M.display_name(rid),
+    id = id,
+    name = (type(entry.name) == 'string' and entry.name ~= '') and entry.name or id,
+    description = entry.description,
+    source = entry.source or 'runtime_catalog',
+    availability = entry.availability or 'reported',
+    is_default = entry.is_default == true,
+  }
+  -- Copilot-specific pricing/multiplier metadata ONLY for native runtime!
+  if rid == 'native' then
+    out.multiplier = entry.multiplier
+    out.tools = entry.tools
+    out.picker = entry.picker
+    out.reasoning_efforts = entry.reasoning_efforts
+  end
+  return out
+end
+
+--- List models for a single Runtime ID, strictly enforcing policy checks BEFORE
+--- ever calling `adapter.list_models()` (so forbidden/held/disabled runtimes
+--- make ZERO catalog calls and spawn ZERO processes).
+---@param rt_id string
+---@param config table?
+---@param opts {workspace_root:string?, backend:table?, refresh:boolean?, timeout_ms:integer?, for_orchestration:boolean?, readonly:boolean?, configured_models:string[]?}?
+---@param cb fun(res:{runtime:string, runtime_label:string, ok:boolean, status:string, models:table[], reason:string?, cached:boolean?})
+function M.list_models_for_runtime(rt_id, config, opts, cb)
+  opts = opts or {}
+  local rlabel = M.display_name(rt_id)
+  local rt = M.get(rt_id)
+  if not rt then
+    vim.schedule(function()
+      cb({ runtime = rt_id, runtime_label = rlabel, ok = false, status = 'not_installed', models = {}, reason = 'unknown runtime: ' .. tostring(rt_id) })
+    end)
+    return
+  end
+  if rt.held then
+    vim.schedule(function()
+      cb({ runtime = rt_id, runtime_label = rlabel, ok = false, status = 'policy_blocked', models = {}, reason = rt.hold_reason or 'runtime is held' })
+    end)
+    return
+  end
+
+  -- Policy check BEFORE spawning or querying adapter!
+  -- Uses unified `check_role_policy` so catalog listing, picker selection, and
+  -- execution (including `strict_readonly_orchestration`) always agree 100%.
+  local role_for_pol = opts.role or (opts.for_orchestration == true and 'critic' or 'builder')
+  local ok_pol, perr = M.check_role_policy(rt_id, role_for_pol, config, {
+    workspace_root = opts.workspace_root,
+    readonly = opts.readonly == true,
+    strict_readonly = opts.strict_readonly == true,
+  })
+  if not ok_pol then
+    -- Distinguish disabled / not_installed from policy blocks cleanly
+    local low = tostring(perr or ''):lower()
+    local st = 'policy_blocked'
+    if low:find('disabled in config', 1, true) then
+      st = 'disabled'
+    elseif low:find('not found in path', 1, true) or low:find('not installed', 1, true) or low:find('unavailable', 1, true) then
+      st = 'not_installed'
+    end
+    vim.schedule(function()
+      cb({ runtime = rt_id, runtime_label = rlabel, ok = false, status = st, models = {}, reason = perr })
+    end)
+    return
+  end
+
+  -- Append configured-but-unverified fallback entries if catalog fetch fails/unsupported
+  local function with_configured_unverified(base_res)
+    if base_res.ok and #(base_res.models or {}) > 0 then
+      return base_res
+    end
+    local fallback = {}
+    local seen = {}
+    for _, mid in ipairs(opts.configured_models or {}) do
+      if type(mid) == 'string' and mid ~= '' and not seen[mid] then
+        seen[mid] = true
+        table.insert(fallback, M.normalize_model_entry({
+          runtime = rt_id,
+          id = mid,
+          name = mid,
+          source = 'configured_unverified',
+          availability = 'unverified',
+        }, rt_id))
+      end
+    end
+    base_res.models = fallback
+    return base_res
+  end
+
+  if type(rt.list_models) ~= 'function' then
+    vim.schedule(function()
+      cb(with_configured_unverified({
+        runtime = rt_id,
+        runtime_label = rlabel,
+        ok = false,
+        status = 'unsupported',
+        models = {},
+        reason = 'runtime adapter does not support model catalog listing',
+      }))
+    end)
+    return
+  end
+
+  local rt_sub = type(config) == 'table' and type(config.runtime) == 'table' and config.runtime[rt_id] or nil
+  local cache_key = table.concat({
+    rt_id,
+    tostring(rt_sub and rt_sub.cmd or ''),
+    tostring(rt_sub and rt_sub.transport or ''),
+    tostring(opts.backend and tostring(opts.backend) or ''),
+  }, ':')
+  local now = util.now()
+  local cached = model_catalog_cache[cache_key]
+  if not opts.refresh and cached and (now - cached.ts) < MODEL_CATALOG_TTL_MS then
+    local out = vim.deepcopy(cached.res)
+    out.cached = true
+    vim.schedule(function()
+      cb(with_configured_unverified(out))
+    end)
+    return
+  end
+
+  local settled = false
+  local timeout_ms = tonumber(opts.timeout_ms) or 5000
+  local uv = vim.uv or vim.loop
+  local timer = uv.new_timer()
+  local function deliver(raw)
+    if settled then return end
+    settled = true
+    pcall(timer.stop, timer)
+    pcall(timer.close, timer)
+    local norm_models = {}
+    local seen = {}
+    for _, m in ipairs((type(raw) == 'table' and raw.models) or {}) do
+      if type(m) == 'table' and type(m.id) == 'string' and m.id ~= '' and not seen[m.id] then
+        seen[m.id] = true
+        table.insert(norm_models, M.normalize_model_entry(m, rt_id))
+      end
+    end
+    local result = {
+      runtime = rt_id,
+      runtime_label = rlabel,
+      ok = type(raw) == 'table' and raw.ok == true,
+      status = (type(raw) == 'table' and raw.status) or 'error',
+      models = norm_models,
+      reason = type(raw) == 'table' and raw.reason or nil,
+      cached = false,
+    }
+    if result.ok then
+      model_catalog_cache[cache_key] = { ts = util.now(), res = vim.deepcopy(result) }
+    end
+    cb(with_configured_unverified(result))
+  end
+
+  timer:start(timeout_ms + 500, 0, function()
+    vim.schedule(function()
+      deliver({ ok = false, status = 'timeout', models = {}, reason = rlabel .. ' model catalog timed out' })
+    end)
+  end)
+
+  local ok_call, call_err = pcall(rt.list_models, config, {
+    backend = opts.backend,
+    timeout_ms = timeout_ms,
+    refresh = opts.refresh == true,
+  }, deliver)
+  if not ok_call then
+    vim.schedule(function()
+      deliver({ ok = false, status = 'error', models = {}, reason = tostring(call_err) })
+    end)
+  end
+end
+
+--- Collect model catalogs across all permitted runtimes in parallel.
+--- Failure or timeout of one runtime NEVER blocks or invalidates other runtimes.
+--- Entries are keyed by `(runtime, id)` and are NEVER deduplicated across runtimes.
+---@param config table?
+---@param opts {runtimes:string[]?, workspace_root:string?, backend:table?, refresh:boolean?, timeout_ms:integer?, for_orchestration:boolean?, readonly:boolean?, configured_by_runtime:table<string, string[]>?}?
+---@param cb fun(res:{models:table[], by_runtime:table<string, table>, order:string[]})
+function M.list_models_all(config, opts, cb)
+  opts = opts or {}
+  load_builtins()
+  local targets = {}
+  if type(opts.runtimes) == 'table' then
+    for _, id in ipairs(opts.runtimes) do
+      if M.get(id) then
+        table.insert(targets, id)
+      end
+    end
+  else
+    for _, rt in ipairs(M.list()) do
+      if not rt.held then
+        table.insert(targets, rt.id)
+      end
+    end
+  end
+
+  if #targets == 0 then
+    vim.schedule(function()
+      cb({ models = {}, by_runtime = {}, order = {} })
+    end)
+    return
+  end
+
+  local by_runtime = {}
+  local remaining = #targets
+  local cfg_by_rt = type(opts.configured_by_runtime) == 'table' and opts.configured_by_runtime or {}
+
+  for _, rt_id in ipairs(targets) do
+    M.list_models_for_runtime(rt_id, config, {
+      workspace_root = opts.workspace_root,
+      backend = opts.backend,
+      refresh = opts.refresh,
+      timeout_ms = opts.timeout_ms,
+      role = opts.role,
+      for_orchestration = opts.for_orchestration,
+      readonly = opts.readonly,
+      strict_readonly = opts.strict_readonly,
+      configured_models = cfg_by_rt[rt_id],
+    }, function(res)
+      by_runtime[rt_id] = res
+      remaining = remaining - 1
+      if remaining == 0 then
+        local combined = {}
+        for _, id in ipairs(targets) do
+          local r = by_runtime[id]
+          if r and type(r.models) == 'table' then
+            for _, m in ipairs(r.models) do
+              table.insert(combined, m)
+            end
+          end
+        end
+        cb({
+          models = combined,
+          by_runtime = by_runtime,
+          order = targets,
+        })
+      end
+    end)
+  end
 end
 
 return M

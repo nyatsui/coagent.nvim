@@ -260,8 +260,10 @@ local function ask_director(ctrl, gen, system_prompt, user_prompt, opts)
     return nil, berr, nil, true
   end
   local roles = ctrl:roles()
-  local model = M.model_for(roles) or ctrl:active_model()
-  if not model or model == '' then
+  local td_target = ctrl.role_target and ctrl:role_target('task_director') or nil
+  local td_rt = (td_target and td_target.runtime) or require('coagent.agent.roles').runtime_for(ctrl.config, ctrl.session, 'task_director') or 'native'
+  local model = (td_target and td_target.model) or (td_rt == 'native' and (M.model_for(roles) or ctrl:active_model()) or nil)
+  if td_rt == 'native' and (not model or model == '') then
     return nil, 'no model configured for Task Director', nil, false
   end
   local td = roles and roles.task_director or {}
@@ -270,7 +272,7 @@ local function ask_director(ctrl, gen, system_prompt, user_prompt, opts)
     effort = nil
   end
 
-  local backend = (ctrl.orchestration_backend and ctrl:orchestration_backend()) or ctrl.backend
+  local backend = (ctrl.orchestration_backend and ctrl:orchestration_backend(td_rt)) or ctrl.backend
   local res, err = backend:ask({
     model = model,
     effort = effort,
@@ -281,22 +283,25 @@ local function ask_director(ctrl, gen, system_prompt, user_prompt, opts)
     tools = {},
     timeout_ms = tonumber(td.timeout_ms) or DEFAULT_TIMEOUT_MS,
   })
+  local eff_rt = (backend and backend.is_runtime_bridge and backend.runtime_id) or td_rt or 'native'
+  local used_model = (res and res.model) or model or eff_rt
   if ctrl.gen ~= gen then
-    return nil, 'cancelled', model, false
+    return nil, 'cancelled', used_model, false
   end
   if err or not res then
-    return nil, tostring(err or 'empty response'), model, false
+    return nil, tostring(err or 'empty response'), used_model, false
   end
   if ctrl._record_role then
-    ctrl:_record_role('task_director', model, res)
+    ctrl:_record_role('task_director', used_model, res, { runtime_id = eff_rt })
   end
   if opts.usage_acc then
     local Usage = require('coagent.agent.usage')
-    Usage.add(opts.usage_acc, 'task_director', model, res, 'task_director', {
+    Usage.add(opts.usage_acc, 'task_director', used_model, res, 'task_director', {
       rates = ctrl.config and ctrl.config.usage and ctrl.config.usage.rates,
+      runtime_id = eff_rt,
     })
   end
-  return res.content or '', nil, model, false
+  return res.content or '', nil, used_model, false
 end
 
 local function data_block(name, text, max_bytes)

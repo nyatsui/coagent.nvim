@@ -117,8 +117,22 @@ Check the setup with |:checkhealth| coagent.
 :CoagentRuntime [status|native|codex|antigravity|default|<id> <task>]
                          Inspect, switch, or run a one-off task on an
                               official Execution Runtime (|coagent-runtime|).
-:CoagentModel            Pick a tool-calling capable model (per role when roles are on).
-                         Models with `usage.rates` show their price per 1M tokens.
+:CoagentModel [role|refresh]
+                         Unified runtime-aware model picker across permitted
+                              runtimes (Copilot, Codex, Antigravity) per role
+                              (`builder`, `lead`, `critic`, `gate`,
+                              `supervisor`, `director`, `task_director`,
+                              `worker_strong`, `explorer`, `advisor`,
+                              `strong`). Pre-configuring `Off` roles does not
+                              enable them. Changes are L4 session overrides
+                              only (use `Reset to configuration default` to
+                              revert a role to L0-L3 config/overlay, or
+                              `refresh` to clear the cached catalog). Models
+                              are keyed by `(runtime, id)` without
+                              cross-runtime deduplication; Copilot pricing
+                              (`usage.rates`) is shown only for Copilot
+                              models, and runtimes without a live catalog
+                              fall back to `[configured / unverified]`.
 :CoagentRoles [preset]   Model roles: single (default) | advisor | explorers | full
 :CoagentFinalCheck [name] [task]
                               How a result is checked before a task finishes:

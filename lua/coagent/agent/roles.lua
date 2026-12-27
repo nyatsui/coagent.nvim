@@ -189,45 +189,478 @@ function M.effort(config, session, role)
   return v
 end
 
---- Resolve the effective Runtime ID for a specific role (`builder`, `lead`,
---- `critic`, `supervisor`) with explicit deterministic precedence:
----   1. Explicit call/node override (`opts.runtime`)
----   2. Session role override (`session.roles.<role>_runtime`)
----   3. Config role override (`config.roles.<role>_runtime`)
----   4. Explicit fallback/routed runtime (`opts.routed_runtime`)
----   5. Session runtime (`session.runtime`) -> Config `runtime.default` -> `'native'`
---- Returns `rt_id, explicit_role_override` so callers know whether a role
---- explicitly pinned a runtime (preventing silent fallback if unavailable).
+--- Canonical role identifiers and external-runtime support table.
+--- Only roles with real external-runtime execution paths may select non-native
+--- runtimes (UI never exposes unsupported external-runtime selections).
+M.EXTERNAL_CAPABLE_ROLES = {
+  builder = true,
+  critic = true,
+  gate = true,
+  supervisor = true,
+  prompt_director = true,
+  task_director = true,
+}
+
+M.ORCHESTRATION_ROLES = {
+  critic = true,
+  gate = true,
+  supervisor = true,
+  prompt_director = true,
+  task_director = true,
+}
+
+M.PICKER_ROLES = {
+  'builder',
+  'lead',
+  'worker_strong',
+  'explorer',
+  'advisor',
+  'strong',
+  'critic',
+  'gate',
+  'supervisor',
+  'director',
+  'task_director',
+}
+
+---@param role string?
+---@return string
+function M.canonical_role(role)
+  local r = tostring(role or 'builder'):lower()
+  if r == 'director' then
+    return 'prompt_director'
+  end
+  if r == 'worker' then
+    return 'builder'
+  end
+  return r
+end
+
+---@param role string?
+---@return boolean
+function M.supports_external_runtime(role)
+  return M.EXTERNAL_CAPABLE_ROLES[M.canonical_role(role)] == true
+end
+
+--- Internal single source of truth for resolving a role's Runtime ID, whether it
+--- was explicitly pinned, and its layer source (`task_override`, `session_override`,
+--- `config`, `routed`, `default`).
+--- Shared verbatim by BOTH `M.runtime_for()` AND `M.resolve_role_target()` so UI,
+--- Controller, Directors, FinalCheck, Supervisor, GraphEngine, and `/config status`
+--- NEVER disagree (P1-2).
+---
+--- Non-external-capable roles (`lead`, `worker_strong`, `strong`, `explorer`,
+--- `advisor`) ALWAYS resolve to `'native'`.
+--- External-capable roles (`builder`, `critic`, `gate`, `supervisor`,
+--- `prompt_director`, `task_director`) follow strict L5 -> L4 -> L3/L1 -> L0 order:
+---   1. L5: `opts.runtime` (task/node override)
+---   2. L4 role-specific: `session.roles.<role>_runtime`
+---   3. L4 builder via `/runtime`: `session.runtime` (when `role == 'builder'`)
+---   4. L1..L3 role-specific: `config.roles.<role>_runtime`
+---   5. Routed fallback: `opts.routed_runtime`
+---   6. L4 session-common fallback: `session.runtime` (for non-builder roles without role pin)
+---   7. L1..L3 global default: `config.runtime.default`
+---   8. L0: `'native'`
 ---@param config table?
 ---@param session table?
----@param role 'builder'|'lead'|'critic'|'supervisor'
+---@param canon string
+---@param opts {runtime:string?, routed_runtime:string?}?
+---@return string runtime_id, boolean explicit_override, string source
+local function resolve_role_runtime(config, session, canon, opts)
+  opts = opts or {}
+  if not M.supports_external_runtime(canon) then
+    return 'native', false, 'default'
+  end
+  local key = canon .. '_runtime'
+  local sr = type(session) == 'table' and type(session.roles) == 'table' and session.roles or nil
+  local cr = type(config) == 'table' and type(config.roles) == 'table' and config.roles or nil
+  local rcfg = type(config) == 'table' and type(config.runtime) == 'table' and config.runtime or nil
+  local ses_rt = type(session) == 'table' and type(session.runtime) == 'string' and session.runtime ~= '' and session.runtime or nil
+
+  if type(opts.runtime) == 'string' and opts.runtime ~= '' then
+    return opts.runtime, true, 'task_override'
+  end
+  if sr and type(sr[key]) == 'string' and sr[key] ~= '' then
+    return sr[key], true, 'session_override'
+  end
+  if canon == 'builder' and ses_rt then
+    return ses_rt, true, 'session_override'
+  end
+  if cr and type(cr[key]) == 'string' and cr[key] ~= '' then
+    return cr[key], true, 'config'
+  end
+  if type(opts.routed_runtime) == 'string' and opts.routed_runtime ~= '' then
+    return opts.routed_runtime, false, 'routed'
+  end
+  if ses_rt then
+    return ses_rt, false, 'session_override'
+  end
+  local def = rcfg and type(rcfg.default) == 'string' and rcfg.default ~= '' and rcfg.default or nil
+  if def then
+    return def, false, 'config'
+  end
+  return 'native', false, 'default'
+end
+
+--- Resolve the effective Runtime ID for a specific role.
+--- Delegates directly to `resolve_role_runtime()` (identical to `resolve_role_target`).
+---@param config table?
+---@param session table?
+---@param role string
 ---@param opts {runtime:string?, routed_runtime:string?}?
 ---@return string runtime_id, boolean explicit_override
 function M.runtime_for(config, session, role, opts)
+  local rt_id, explicit = resolve_role_runtime(config, session, M.canonical_role(role), opts)
+  return rt_id, explicit
+end
+
+local function non_empty_str(v)
+  return (type(v) == 'string' and v ~= '') and v or nil
+end
+
+--- Unified helper: determine the owning runtime for a session-level model override.
+--- Shared by `resolve_role_target()`, model catalog fallback (`collect_configured_models_by_runtime`),
+--- and Critic/Supervisor/Director inheritance so cross-runtime ownership checks are
+--- 100% consistent everywhere (P1-5 / R2-06).
+--- Pre-runtime legacy sessions (`session.runtime == nil or 'native'`) own their
+--- models on `'native'`; ambiguous external-runtime sessions without explicit
+--- `*_model_runtime` / `model_runtime` return `'unknown'` and are NEVER leaked.
+---@param session table?
+---@param role string
+---@return string
+function M.session_model_owner(session, role)
+  session = type(session) == 'table' and session or {}
+  local canon = M.canonical_role(role)
+  if not M.supports_external_runtime(canon) then
+    return 'native'
+  end
+  local sr = type(session.roles) == 'table' and session.roles or {}
+  local mrk = non_empty_str(sr[canon .. '_model_runtime'])
+  if mrk then
+    return mrk
+  end
+  local rk = non_empty_str(sr[canon .. '_runtime'])
+  if rk then
+    return rk
+  end
+  if canon == 'builder' then
+    local smr = non_empty_str(session.model_runtime)
+    if smr then
+      return smr
+    end
+  end
+  local ses_rt = non_empty_str(session.runtime)
+  if not ses_rt or ses_rt == 'native' then
+    return 'native'
+  end
+  return 'unknown'
+end
+
+--- Unified helper: determine the owning runtime for a config/overlay-layer role
+--- model (`config.roles.<role>_model`, `prompt_director.model`, `task_director.model`).
+--- When an L3 Overlay is active and did NOT define that role's model, ownership
+--- stays bound to the pre-overlay L0..L2 role runtime (`Overlay.base_role_runtime(canon)`),
+--- even if the Overlay changed `roles.<canon>_runtime` OR `runtime.default` (R2-01)!
+---@param config table?
+---@param role string
+---@return string
+function M.config_model_owner(config, role)
+  config = type(config) == 'table' and config or {}
+  local canon = M.canonical_role(role)
+  if not M.supports_external_runtime(canon) then
+    return 'native'
+  end
+  local cr = type(config.roles) == 'table' and config.roles or {}
+  local rcfg = type(config.runtime) == 'table' and config.runtime or {}
+
+  local ok_ov, Overlay = pcall(require, 'coagent.agent.config_overlay')
+  if ok_ov and Overlay.is_active and Overlay.is_active() then
+    local ov_data = Overlay.data and Overlay.data() or nil
+    if type(ov_data) == 'table' then
+      local ov_roles = type(ov_data.roles) == 'table' and ov_data.roles or nil
+      local ov_set_model = ov_roles and (
+        ov_roles[canon .. '_model'] ~= nil
+        or (canon == 'prompt_director' and type(ov_roles.prompt_director) == 'table' and ov_roles.prompt_director.model ~= nil)
+        or (canon == 'task_director' and type(ov_roles.task_director) == 'table' and ov_roles.task_director.model ~= nil)
+      )
+      if not ov_set_model then
+        local base_rt = Overlay.base_role_runtime and Overlay.base_role_runtime(canon)
+          or (Overlay.base_runtime_default and Overlay.base_runtime_default())
+          or 'native'
+        return non_empty_str(base_rt) or 'native'
+      end
+    end
+  end
+
+  local explicit_cfg_rt = non_empty_str(cr[canon .. '_runtime'])
+  if explicit_cfg_rt then
+    return explicit_cfg_rt
+  end
+  return non_empty_str(rcfg.default) or 'native'
+end
+
+--- Unified Role Runtime + Model Target Resolution (Section 5.3).
+--- Single source of truth shared by UI (`:CoagentModel` / `/model`), Controller,
+--- Directors, FinalCheck (`critic`, `critic_loop`, `gate`), Supervisor,
+--- GraphEngine, and `/config status`.
+--- Strictly prevents leaking a model configured for one runtime (including legacy
+--- sessions without `model_runtime` and base configs shadowed by an L3 Overlay
+--- runtime switch) into a different runtime.
+---@param config table?
+---@param session table?
+---@param role string
+---@param opts {runtime:string?, routed_runtime:string?, model:string?, default_native_model:string?}?
+---@return {role:string, runtime:string, model:string?, explicit_runtime:boolean, explicit_model:boolean, source:string, enabled:boolean, supports_external:boolean}
+function M.resolve_role_target(config, session, role, opts)
   opts = opts or {}
-  if type(opts.runtime) == 'string' and opts.runtime ~= '' then
-    return opts.runtime, true
+  config = type(config) == 'table' and config or {}
+  session = type(session) == 'table' and session or {}
+  local canon = M.canonical_role(role)
+  local supports_ext = M.supports_external_runtime(canon)
+  local sr = type(session.roles) == 'table' and session.roles or {}
+  local cr = type(config.roles) == 'table' and config.roles or {}
+  local rcfg = type(config.runtime) == 'table' and config.runtime or {}
+
+  local non_empty = non_empty_str
+
+  local ov_active = false
+  local ov_data = nil
+  do
+    local ok_ov, Overlay = pcall(require, 'coagent.agent.config_overlay')
+    if ok_ov and Overlay.is_active and Overlay.is_active() then
+      ov_active = true
+      ov_data = Overlay.data and Overlay.data() or nil
+    end
   end
-  local key = tostring(role or 'builder') .. '_runtime'
-  local sr = type(session) == 'table' and type(session.roles) == 'table' and session.roles or nil
-  if sr and type(sr[key]) == 'string' and sr[key] ~= '' then
-    return sr[key], true
+
+  local function ses_model_owner(rname)
+    return M.session_model_owner(session, rname)
   end
-  local cr = type(config) == 'table' and type(config.roles) == 'table' and config.roles or nil
-  if cr and type(cr[key]) == 'string' and cr[key] ~= '' then
-    return cr[key], true
+
+  local function cfg_model_owner(rname)
+    return M.config_model_owner(config, rname)
   end
-  if type(opts.routed_runtime) == 'string' and opts.routed_runtime ~= '' then
-    return opts.routed_runtime, false
+
+  -- Resolve an explicitly configured Native Critic model (verifying owning runtime == 'native')
+  -- for Supervisor / Prompt Director / Task Director inheritance (R2-02).
+  local function owned_native_critic_model()
+    local crit_rt = resolve_role_runtime(config, session, 'critic')
+    if crit_rt ~= 'native' then
+      return nil
+    end
+    local ses_cm = non_empty(sr.critic_model)
+    if ses_cm and ses_model_owner('critic') == 'native' then
+      return ses_cm
+    end
+    if not non_empty(sr.critic_runtime) and non_empty(cr.critic_model) and cfg_model_owner('critic') == 'native' then
+      return cr.critic_model
+    end
+    return nil
   end
-  if type(session) == 'table' and type(session.runtime) == 'string' and session.runtime ~= '' then
-    return session.runtime, false
+
+  local native_ses_model = nil
+  if non_empty(session.model) and ses_model_owner('builder') == 'native' then
+    native_ses_model = session.model
   end
-  local def = type(config) == 'table' and type(config.runtime) == 'table' and config.runtime.default or nil
-  if type(def) == 'string' and def ~= '' then
-    return def, false
+  local default_native = opts.default_native_model
+    or native_ses_model
+    or non_empty(config.model)
+    or 'auto'
+
+  local roles = M.resolve(config, session, default_native)
+  -- Explicit advisor_model only (never `roles.advisor_model`'s builder fallback)
+  local explicit_advisor = non_empty(sr.advisor_model) or non_empty(cr.advisor_model)
+  if explicit_advisor == default_native then
+    explicit_advisor = nil
   end
-  return 'native', false
+
+  -- 1. Resolve Runtime + source via the SINGLE shared resolver
+  local rt_id, explicit_rt, rt_source = resolve_role_runtime(config, session, canon, opts)
+
+  local function rt_default_model(rid)
+    if rid == 'native' then
+      return non_empty(config.model) or non_empty(opts.default_native_model) or 'auto'
+    end
+    local sub = type(rcfg[rid]) == 'table' and rcfg[rid] or nil
+    if sub and non_empty(sub.model) then
+      return sub.model
+    end
+    return nil
+  end
+
+  -- 2. Resolve Model + source
+  local model = nil
+  local explicit_model = false
+  local model_source = rt_source
+
+  if non_empty(opts.model) then
+    model, explicit_model, model_source = opts.model, true, 'task_override'
+  elseif canon == 'builder' then
+    local ses_bm = non_empty(sr.builder_model)
+    local owner = ses_model_owner('builder')
+    if ses_bm and owner == rt_id then
+      model, explicit_model, model_source = ses_bm, true, 'session_override'
+    elseif non_empty(session.model) and owner == rt_id then
+      model, explicit_model, model_source = session.model, true, 'session_override'
+    end
+    if not model then
+      local rtm = rt_default_model(rt_id)
+      if rtm then
+        model = rtm
+        model_source = (rt_id ~= 'native' and type(rcfg[rt_id]) == 'table' and non_empty(rcfg[rt_id].model)) and 'config'
+          or (rt_id == 'native' and non_empty(config.model) and 'config')
+          or 'default'
+      else
+        model_source = 'runtime_default'
+      end
+    end
+  elseif canon == 'critic' then
+    local ses_m = non_empty(sr.critic_model)
+    if ses_m and ses_model_owner('critic') == rt_id then
+      model, explicit_model, model_source = ses_m, true, 'session_override'
+    elseif not non_empty(sr.critic_runtime) and non_empty(cr.critic_model) and cfg_model_owner('critic') == rt_id then
+      model, explicit_model, model_source = cr.critic_model, true, 'config'
+    elseif rt_id == 'native' then
+      model = non_empty(roles.strong_model) or non_empty(roles.lead_model) or explicit_advisor or nil
+      model_source = model and 'config' or 'default'
+    else
+      model = rt_default_model(rt_id)
+      model_source = model and 'config' or 'runtime_default'
+    end
+  elseif canon == 'gate' then
+    local ses_m = non_empty(sr.gate_model)
+    if ses_m and ses_model_owner('gate') == rt_id then
+      model, explicit_model, model_source = ses_m, true, 'session_override'
+    elseif not non_empty(sr.gate_runtime) and non_empty(cr.gate_model) and cfg_model_owner('gate') == rt_id then
+      model, explicit_model, model_source = cr.gate_model, true, 'config'
+    elseif rt_id == 'native' then
+      model = non_empty(roles.strong_model) or non_empty(roles.lead_model) or nil
+      model_source = model and 'config' or 'default'
+    else
+      model = rt_default_model(rt_id)
+      model_source = model and 'config' or 'runtime_default'
+    end
+  elseif canon == 'supervisor' then
+    local ses_m = non_empty(sr.supervisor_model)
+    if ses_m and ses_model_owner('supervisor') == rt_id then
+      model, explicit_model, model_source = ses_m, true, 'session_override'
+    elseif not non_empty(sr.supervisor_runtime) and non_empty(cr.supervisor_model) and cfg_model_owner('supervisor') == rt_id then
+      model, explicit_model, model_source = cr.supervisor_model, true, 'config'
+    elseif rt_id == 'native' then
+      local crit_m = owned_native_critic_model()
+      model = crit_m or non_empty(roles.strong_model) or non_empty(roles.lead_model) or explicit_advisor or nil
+      model_source = model and 'config' or 'default'
+    else
+      model = rt_default_model(rt_id)
+      model_source = model and 'config' or 'runtime_default'
+    end
+  elseif canon == 'prompt_director' then
+    local ses_pd = type(sr.prompt_director) == 'table' and sr.prompt_director or nil
+    local cfg_pd = type(cr.prompt_director) == 'table' and cr.prompt_director or nil
+    local ses_m = non_empty(sr.prompt_director_model) or (ses_pd and non_empty(ses_pd.model))
+    if ses_m and ses_model_owner('prompt_director') == rt_id then
+      model, explicit_model, model_source = ses_m, true, 'session_override'
+    elseif not non_empty(sr.prompt_director_runtime) and cfg_pd and non_empty(cfg_pd.model) and cfg_model_owner('prompt_director') == rt_id then
+      model, explicit_model, model_source = cfg_pd.model, true, 'config'
+    elseif rt_id == 'native' then
+      local crit_m = owned_native_critic_model()
+      model = non_empty(roles.strong_model) or non_empty(roles.lead_model) or explicit_advisor or crit_m or default_native
+      model_source = 'config'
+    else
+      model = rt_default_model(rt_id)
+      model_source = model and 'config' or 'runtime_default'
+    end
+  elseif canon == 'task_director' then
+    local ses_td = type(sr.task_director) == 'table' and sr.task_director or nil
+    local cfg_td = type(cr.task_director) == 'table' and cr.task_director or nil
+    local ses_m = non_empty(sr.task_director_model) or (ses_td and non_empty(ses_td.model))
+    if ses_m and ses_model_owner('task_director') == rt_id then
+      model, explicit_model, model_source = ses_m, true, 'session_override'
+    elseif not non_empty(sr.task_director_runtime) and cfg_td and non_empty(cfg_td.model) and cfg_model_owner('task_director') == rt_id then
+      model, explicit_model, model_source = cfg_td.model, true, 'config'
+    elseif rt_id == 'native' then
+      local crit_m = owned_native_critic_model()
+      model = non_empty(roles.strong_model) or non_empty(roles.lead_model) or explicit_advisor or crit_m or default_native
+      model_source = 'config'
+    else
+      model = rt_default_model(rt_id)
+      model_source = model and 'config' or 'runtime_default'
+    end
+  else
+    -- Native-only roles: lead, worker_strong, strong, explorer, advisor
+    local k = canon .. '_model'
+    if non_empty(sr[k]) then
+      model, explicit_model, model_source = sr[k], true, 'session_override'
+    elseif non_empty(cr[k]) then
+      model, explicit_model, model_source = cr[k], true, 'config'
+    else
+      model = ({
+        lead = roles.lead_model,
+        worker_strong = roles.worker_strong_model,
+        strong = roles.strong_model,
+        explorer = roles.explorer_model,
+        advisor = roles.advisor_model,
+      })[canon]
+      model_source = model and 'config' or 'default'
+    end
+  end
+
+  -- Distinguish L3 config_overlay from L0..L2 config when an overlay is active
+  if ov_active and type(ov_data) == 'table' and (model_source == 'config' or rt_source == 'config' or model_source == 'runtime_default') then
+    local ov_roles = type(ov_data.roles) == 'table' and ov_data.roles or nil
+    local ov_rt = type(ov_data.runtime) == 'table' and ov_data.runtime or nil
+    local touched_rt = ov_roles and ov_roles[canon .. '_runtime'] ~= nil
+      or (ov_rt and ov_rt.default ~= nil and not explicit_rt)
+    local touched_m = ov_roles and (ov_roles[canon .. '_model'] ~= nil
+        or (canon == 'prompt_director' and type(ov_roles.prompt_director) == 'table' and ov_roles.prompt_director.model ~= nil)
+        or (canon == 'task_director' and type(ov_roles.task_director) == 'table' and ov_roles.task_director.model ~= nil))
+      or (canon == 'builder' and (ov_data.model ~= nil or (ov_rt and type(ov_rt[rt_id]) == 'table' and ov_rt[rt_id].model ~= nil)))
+    if (touched_m or touched_rt) and (model_source == 'config' or model_source == 'runtime_default') then
+      model_source = 'config_overlay'
+    end
+  end
+
+  -- 3. Role enabled status (read-only indicator; setting model NEVER toggles enabled)
+  local enabled = false
+  if canon == 'builder' then
+    enabled = true
+  elseif canon == 'lead' or canon == 'worker_strong' then
+    enabled = roles.lead_wanted == true
+  elseif canon == 'explorer' then
+    enabled = roles.explorer == true
+  elseif canon == 'advisor' then
+    enabled = roles.advisor == true
+  elseif canon == 'strong' then
+    enabled = roles.final_check == 'gate' or roles.escalate == true
+  elseif canon == 'critic' then
+    enabled = roles.final_check == 'critic' or roles.final_check == 'critic_loop'
+  elseif canon == 'gate' then
+    enabled = roles.final_check == 'gate'
+  elseif canon == 'supervisor' then
+    enabled = roles.supervisor == true
+  elseif canon == 'prompt_director' then
+    enabled = roles.prompt_director and roles.prompt_director.enabled == true or false
+  elseif canon == 'task_director' then
+    local gcfg = type(config.graph) == 'table' and config.graph or {}
+    local sgcfg = type(session.graph_cfg) == 'table' and session.graph_cfg or {}
+    local graph_on = (sgcfg.enabled ~= nil and sgcfg.enabled == true) or (sgcfg.enabled == nil and gcfg.enabled == true)
+    enabled = (roles.task_director and roles.task_director.enabled == true) or graph_on
+  end
+
+  local final_source = explicit_model and model_source
+    or (explicit_rt and rt_source)
+    or model_source
+
+  return {
+    role = canon,
+    runtime = rt_id,
+    model = model,
+    explicit_runtime = explicit_rt,
+    explicit_model = explicit_model,
+    source = final_source,
+    enabled = enabled,
+    supports_external = supports_ext,
+  }
 end
 --- Effective roles for a controller (session overrides config).
 ---@param config table
@@ -413,7 +846,10 @@ function M.resolve(config, session, builder_model)
     lead_runtime = (type(r.lead_runtime) == 'string' and r.lead_runtime ~= '') and r.lead_runtime or nil,
     builder_runtime = (type(r.builder_runtime) == 'string' and r.builder_runtime ~= '') and r.builder_runtime or nil,
     critic_runtime = (type(r.critic_runtime) == 'string' and r.critic_runtime ~= '') and r.critic_runtime or nil,
+    gate_runtime = (type(r.gate_runtime) == 'string' and r.gate_runtime ~= '') and r.gate_runtime or nil,
     supervisor_runtime = (type(r.supervisor_runtime) == 'string' and r.supervisor_runtime ~= '') and r.supervisor_runtime or nil,
+    prompt_director_runtime = (type(r.prompt_director_runtime) == 'string' and r.prompt_director_runtime ~= '') and r.prompt_director_runtime or nil,
+    task_director_runtime = (type(r.task_director_runtime) == 'string' and r.task_director_runtime ~= '') and r.task_director_runtime or nil,
     gate_model = r.gate_model or strong or lead_model,
     critic_model = r.critic_model,
     gate_opts = vim.tbl_extend('force', { max_brief_bytes = 24000, answer_min_chars = 400 }, r.gate or {}),

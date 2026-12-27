@@ -1092,8 +1092,8 @@ describe('Project Configuration Overlay', function()
       assert.is_true(ok_e)
       local st = Overlay.format_status(c)
       assert.is_truthy(st:find(res_e.overlay.sha256, 1, true))
-      assert.is_truthy(st:find('Builder Model: (runtime default)', 1, true))
-      assert.is_nil(st:find('Builder Model: gpt-4.1', 1, true))
+      assert.is_truthy(st:find('(runtime default) (Antigravity)', 1, true))
+      assert.is_nil(st:find('gpt-4.1', 1, true))
     end)
     Runtime.get('antigravity').available = orig_agy_av
     Runtime.get('codex').available = orig_cdx_av

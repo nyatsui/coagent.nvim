@@ -142,6 +142,7 @@ function M.ask_timed(ctrl, req, timeout_ms, opts)
       res, err = nil, res
     end
     if not opts.skip_record and ctrl and ctrl._record_role and (not opts.record_only_on_res or res) then
+      local eff_rt = (backend.is_runtime_bridge and backend.runtime_id) or 'native'
       local rec_model = (res and res.model) or call_req.model or backend.runtime_id
       local rec_res = res
       if backend.is_runtime_bridge and backend.runtime_id then
@@ -153,7 +154,7 @@ function M.ask_timed(ctrl, req, timeout_ms, opts)
           rec_res = { runtime_id = backend.runtime_id }
         end
       end
-      pcall(ctrl._record_role, ctrl, opts.role or call_req.role, rec_model, rec_res)
+      pcall(ctrl._record_role, ctrl, opts.role or call_req.role, rec_model, rec_res, { runtime_id = eff_rt })
     end
     local is_timeout = (res and res.timeout == true)
       or (type(err) == 'string' and (err:lower():find('timed out', 1, true) ~= nil or err:lower():find('timeout', 1, true) ~= nil))

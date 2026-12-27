@@ -1242,14 +1242,12 @@ function M._finalcheck_text(c)
     local fix = (r.lead or not r.strong_model) and (author .. ' repairs the draft itself') or (r.strong_model .. ' takes over')
     return string.format('Final check: gate. %s checks the draft of %s (1 request, about 3-8k input tokens); when it fails, %s.', r.gate_model, author, fix) .. adv
   elseif r.final_check == 'critic' then
-    local critic_rt = Roles.runtime_for(c.config, c.session, 'critic')
-    local critic = FinalCheck.critic_for(r, author, critic_rt)
+    local critic, critic_rt = FinalCheck.resolve_critic_model(c, r, 'critic', author)
     local rt_tag = (critic_rt and critic_rt ~= 'native') and (' (' .. critic_rt .. ')') or ''
     local own = (critic_rt == 'native' and critic == author) and ' (its own model, in a fresh context without its history)' or ''
     return string.format('Final check: critic. %s%s reviews the draft of %s%s (read-only, 1-5 requests of about 3-8k input tokens); the author revises once.', tostring(critic), rt_tag, author, own) .. adv
   elseif r.final_check == 'critic_loop' then
-    local critic_rt = Roles.runtime_for(c.config, c.session, 'critic')
-    local critic = FinalCheck.critic_loop_model_for(r, author, critic_rt)
+    local critic, critic_rt = FinalCheck.resolve_critic_model(c, r, 'critic_loop', author)
     local co = r.critic_opts or {}
     return string.format(
       'Final check: critic_loop. %s (%s) iteratively reviews up to %d rounds (independent_verification=%s, final_full_review=%s).',
@@ -1866,7 +1864,7 @@ function M.finalcheck(arg, opts)
     local target = name ~= 'default' and name or nil
     local ok, err = c:set_final_check(target)
     if not ok then
-      if target == 'critic' and not FinalCheck.critic_for(c:roles(), c:roles().lead_model or c:roles().builder_model, Roles.runtime_for(c.config, c.session, 'critic')) then
+      if target == 'critic' and not FinalCheck.resolve_critic_model(c, c:roles(), 'critic') then
         c:notice('info', 'Critic has no model yet — pick a critic model (or select the current model for a fresh-context review).')
         M.select_model('critic', {
           allow_current_shortcut = true,
@@ -1930,7 +1928,7 @@ function M.finalcheck(arg, opts)
       end
       return ok
     end
-    if name == 'critic' and not FinalCheck.critic_for(c:roles(), c:roles().lead_model or c:roles().builder_model, Roles.runtime_for(c.config, c.session, 'critic')) then
+    if name == 'critic' and not FinalCheck.resolve_critic_model(c, c:roles(), 'critic') then
       c:notice('info', 'Critic has no model yet — pick a critic model (or select the current model for a fresh-context review).')
       M.select_model('critic', {
         allow_current_shortcut = true,
@@ -3362,6 +3360,7 @@ function M._carry(c)
   local hfeat = c.session.harness_features
   return {
     model = c.session.model,
+    model_runtime = c.session.model_runtime,
     roles = roles and next(roles) and vim.deepcopy(roles) or nil,
     mode = c.permissions.mode,
     mode_explicit = c.session.mode_explicit == true,
@@ -3387,8 +3386,15 @@ local ROLE_LABELS = { preset = 'roles', final_check = 'final check', supervisor 
 function M._apply_carry(n, keep)
   local kept = {}
   local cfg = n.config
+  if keep.runtime and keep.runtime ~= ((cfg.runtime or {}).default or 'native') then
+    n.session.runtime = keep.runtime
+    n.events:emit('runtime', keep.runtime)
+    table.insert(kept, 'runtime ' .. keep.runtime)
+  end
   if keep.model and keep.model ~= cfg.model then
-    n:set_model(keep.model)
+    n.session.model = keep.model
+    n.session.model_runtime = keep.model_runtime or keep.runtime or ((cfg.runtime or {}).default or 'native')
+    n.events:emit('model', keep.model)
     table.insert(kept, 'model ' .. keep.model)
   end
   if keep.roles then
@@ -3813,140 +3819,388 @@ function M.judge(arg)
   return false
 end
 
---- Pick a model. With a roles preset other than 'single' you first choose
---- which role (builder / explorer / advisor) to configure.
----@param role 'builder'|'explorer'|'advisor'|'lead'|'worker_strong'|'strong'|'gate'|'critic'|'supervisor'|'director'|nil
----@param opts {allow_current_shortcut:boolean?, on_select:fun(model_id:string)?}?
+local ROLE_PICKER_TITLES = {
+  builder = 'Builder',
+  lead = 'Lead',
+  worker_strong = 'Strong Worker',
+  explorer = 'Explorer',
+  advisor = 'Advisor',
+  strong = 'Strong Model',
+  critic = 'Final Check — Critic',
+  gate = 'Final Check — Gate',
+  supervisor = 'Supervisor',
+  director = 'Prompt Director',
+  prompt_director = 'Prompt Director',
+  task_director = 'Task Director',
+}
+
+local function collect_configured_models_by_runtime(c, role)
+  local Roles = require('coagent.agent.roles')
+  local out = {}
+  local function add(rt_id, mid)
+    if type(rt_id) ~= 'string' or rt_id == '' or rt_id == 'unknown' or type(mid) ~= 'string' or mid == '' or mid == rt_id then
+      return
+    end
+    out[rt_id] = out[rt_id] or {}
+    if not vim.tbl_contains(out[rt_id], mid) then
+      table.insert(out[rt_id], mid)
+    end
+  end
+  local tgt = c:role_target(role)
+  if tgt and tgt.model then
+    add(tgt.runtime, tgt.model)
+  end
+  local rcfg = c.config and c.config.runtime or {}
+  for _, rid in ipairs({ 'codex', 'antigravity' }) do
+    if type(rcfg[rid]) == 'table' and type(rcfg[rid].model) == 'string' and rcfg[rid].model ~= '' then
+      add(rid, rcfg[rid].model)
+    end
+  end
+  -- Attach role-configured models ONLY to their verified owning runtime via
+  -- `Roles.session_model_owner()` / `Roles.config_model_owner()`, never attaching
+  -- unknown-owner legacy models or models owned by a different runtime (R2-06).
+  local cr = c.config and c.config.roles or {}
+  local sr = c.session and c.session.roles or {}
+  local canon = Roles.canonical_role(role)
+  local ses_owner = Roles.session_model_owner(c.session, canon)
+  local cfg_owner = Roles.config_model_owner(c.config, canon)
+  if canon == 'builder' then
+    add(ses_owner, sr.builder_model or (c.session and c.session.model))
+  elseif canon == 'critic' or canon == 'supervisor' or canon == 'gate' then
+    add(ses_owner, sr[canon .. '_model'])
+    add(cfg_owner, cr[canon .. '_model'])
+  elseif canon == 'prompt_director' then
+    add(ses_owner, sr.prompt_director_model or (type(sr.prompt_director) == 'table' and sr.prompt_director.model))
+    add(cfg_owner, type(cr.prompt_director) == 'table' and cr.prompt_director.model)
+  elseif canon == 'task_director' then
+    add(ses_owner, sr.task_director_model or (type(sr.task_director) == 'table' and sr.task_director.model))
+    add(cfg_owner, type(cr.task_director) == 'table' and cr.task_director.model)
+  end
+  return out
+end
+
+--- Unified Runtime-Aware Model Picker (`:CoagentModel [role]`, `/model [role]`).
+--- - Without `role`: displays the role selection screen showing effective
+---   `model (Runtime)` and `On`/`Off` status for every role (including disabled
+---   roles so they can be pre-configured without activating them).
+--- - With `role`: fetches model catalogs in parallel across all permitted
+---   runtimes for that role, preserving `(runtime, id)` identity, Copilot
+---   pricing/multipliers (Copilot-only), `Reset to configuration default`, and
+---   `Refresh model catalog`.
+---@param role string?
+---@param opts {allow_current_shortcut:boolean?, on_select:fun(model_id:string, runtime_id:string?)?, refresh:boolean?, timeout_ms:integer?}?
 function M.select_model(role, opts)
   opts = opts or {}
   local c = M.controller()
-  local roles = c:roles()
-  local function current_of(r)
-    return ({ builder = roles.builder_model, explorer = roles.explorer_model, advisor = roles.advisor_model, lead = roles.lead_model, worker_strong = roles.worker_strong_model, strong = roles.strong_model, gate = roles.gate_model, critic = roles.critic_model, supervisor = roles.supervisor_model, director = roles.prompt_director and roles.prompt_director.model or nil, task_director = roles.task_director and roles.task_director.model or nil })[r]
+  if not c then
+    return false
   end
-  local td_active = (roles.task_director and roles.task_director.enabled) or (require('coagent.agent.task_director').graph_config(c).enabled == true)
-  if not role and (roles.preset ~= 'single' or roles.final_check ~= 'off' or roles.supervisor or (roles.prompt_director and roles.prompt_director.enabled) or td_active) then
-    local choices = { 'builder' }
-    if roles.lead_wanted then
-      table.insert(choices, 1, 'lead')
-      table.insert(choices, 'worker_strong') -- the stronger worker for failed / hard assignments
+  local Roles = require('coagent.agent.roles')
+  local Runtime = require('coagent.runtime')
+  local Overlay = require('coagent.agent.config_overlay')
+
+  if type(role) == 'string' then
+    role = vim.trim(role)
+    if role == '' then
+      role = nil
+    elseif role:lower() == 'refresh' then
+      Runtime.clear_model_cache()
+      c:notice('info', 'Runtime model catalog cache cleared.')
+      return true
     end
-    if roles.explorer then
+  end
+
+  if role and not vim.tbl_contains(Roles.PICKER_ROLES, role) and role ~= 'prompt_director' and role ~= 'worker' then
+    c:notice('error', '/model: unknown role "' .. tostring(role) .. '" (' .. table.concat(Roles.PICKER_ROLES, ' | ') .. ')')
+    return false
+  end
+
+  local ok_idle, ierr = Overlay.check_idle(c)
+  if not ok_idle then
+    notify(tostring(ierr), vim.log.levels.WARN)
+    c:notice('warn', '/model: ' .. tostring(ierr))
+    return false
+  end
+
+  -- Snapshot session/workspace/overlay identity to reject stale async selections (T18)
+  local snap = {
+    ctrl = c,
+    session_id = c.session and c.session.id or nil,
+    ws_root = c.ws and c.ws.root or nil,
+    ov_gen = Overlay.generation(),
+  }
+  local function is_stale_context()
+    if state.controller ~= snap.ctrl then
+      return true, 'active session changed while model picker was open; selection ignored'
+    end
+    if (c.session and c.session.id) ~= snap.session_id then
+      return true, 'session changed while model picker was open; selection ignored'
+    end
+    if (c.ws and c.ws.root) ~= snap.ws_root then
+      return true, 'workspace changed while model picker was open; selection ignored'
+    end
+    if Overlay.generation() ~= snap.ov_gen then
+      return true, 'configuration overlay changed while model picker was open; selection ignored'
+    end
+    local ok_now, err_now = Overlay.check_idle(c)
+    if not ok_now then
+      return true, tostring(err_now)
+    end
+    return false, nil
+  end
+
+  local roles = c:roles()
+  if not role then
+    local choices = {
+      'builder',
+      'lead',
+      'critic',
+      'gate',
+      'supervisor',
+      'director',
+      'task_director',
+    }
+    if roles.lead_wanted then
+      table.insert(choices, 'worker_strong')
+    end
+    if roles.explorer or (c.config.roles and c.config.roles.explorer_model) or (c.session.roles and c.session.roles.explorer_model) then
       table.insert(choices, 'explorer')
     end
-    if roles.advisor then
+    if roles.advisor or (c.config.roles and c.config.roles.advisor_model) or (c.session.roles and c.session.roles.advisor_model) then
       table.insert(choices, 'advisor')
     end
-    if roles.final_check == 'gate' then
-      vim.list_extend(choices, { 'strong', 'gate' })
-    elseif roles.final_check == 'critic' then
-      table.insert(choices, 'critic')
+    if roles.final_check == 'gate' or roles.escalate or roles.strong_model then
+      table.insert(choices, 'strong')
     end
-    if roles.supervisor then
-      table.insert(choices, 'supervisor')
-    end
-    if roles.prompt_director and roles.prompt_director.enabled then
-      table.insert(choices, 'director')
-    end
-    if td_active then
-      table.insert(choices, 'task_director')
-    end
+
     vim.ui.select(choices, {
       prompt = 'Model for which role?',
       format_item = function(r)
-        local name = (r == 'builder' and roles.lead_wanted) and 'worker' or (r == 'worker_strong' and 'strong worker' or r)
-        return string.format('%-14s %s', name, current_of(r) or '(not set)')
+        local tgt = c:role_target(r)
+        local title = (r == 'builder' and roles.lead_wanted) and 'Worker' or (ROLE_PICKER_TITLES[r] or r)
+        local rt_label = Runtime.display_name(tgt.runtime)
+        local model_disp
+        if tgt.model and tgt.model ~= '' then
+          model_disp = string.format('%s (%s)', tgt.model, rt_label)
+        elseif tgt.runtime ~= 'native' then
+          model_disp = string.format('Default (%s)', rt_label)
+        else
+          model_disp = 'Default'
+        end
+        local status_str = tgt.enabled and 'On' or 'Off'
+        return string.format('%-22s %-38s %s', title, model_disp, status_str)
       end,
-    }, function(r)
-      if r then
-        M.select_model(r, opts)
-      end
-    end)
-    return
-  end
-  role = role or 'builder'
-  require('plenary.async').run(function()
-    local ok, models = pcall(c.backend.models, c.backend)
-    vim.schedule(function()
-      local usable = {}
-      if ok and type(models) == 'table' then
-        -- 'auto' (CopilotChat's auto model selector) has no capability flags;
-        -- it is the main option on restricted plans such as Copilot Free.
-        usable = vim.tbl_filter(function(m)
-          return (m.tools or m.id == 'auto') and m.picker ~= false
-        end, models)
-      elseif not opts.allow_current_shortcut then
-        notify('cannot list models: ' .. tostring(models), vim.log.levels.ERROR)
+    }, function(picked)
+      if not picked then
         return
       end
-      if opts.allow_current_shortcut and roles.builder_model and roles.builder_model ~= '' then
-        local filtered = {}
-        local builder_item
-        for _, m in ipairs(usable) do
-          if m.id == roles.builder_model then
-            builder_item = m
-          else
-            table.insert(filtered, m)
+      local stale, serr = is_stale_context()
+      if stale then
+        notify(serr, vim.log.levels.WARN)
+        return
+      end
+      M.select_model(picked, opts)
+    end)
+    return true
+  end
+
+  local canon = Roles.canonical_role(role)
+  local supports_ext = Roles.supports_external_runtime(canon)
+  local for_orch = Roles.ORCHESTRATION_ROLES[canon] == true
+  local target_runtimes = nil
+  if not supports_ext then
+    target_runtimes = { 'native' }
+  end
+  local configured_by_rt = collect_configured_models_by_runtime(c, canon)
+
+  Runtime.list_models_all(c.config, {
+    runtimes = target_runtimes,
+    workspace_root = c.ws and c.ws.root or nil,
+    backend = c.backend,
+    refresh = opts.refresh == true,
+    timeout_ms = opts.timeout_ms,
+    role = canon,
+    for_orchestration = for_orch,
+    readonly = c:effective_readonly(),
+    configured_by_runtime = configured_by_rt,
+  }, function(cat)
+    local stale_pre, serr_pre = is_stale_context()
+    if stale_pre then
+      notify(serr_pre, vim.log.levels.WARN)
+      return
+    end
+
+    -- Report non-policy catalog errors (timeout, auth, unsupported, error) without blocking other runtimes
+    local warn_lines = {}
+    for _, rid in ipairs(cat.order or {}) do
+      local rinfo = cat.by_runtime[rid]
+      if rinfo and not rinfo.ok and rinfo.status ~= 'policy_blocked' and rinfo.status ~= 'disabled' then
+        -- Avoid noisy warnings for external CLIs that aren't installed unless explicitly configured
+        local explicitly_used = (configured_by_rt[rid] and #configured_by_rt[rid] > 0) or (c:role_target(canon).runtime == rid)
+        if rinfo.status ~= 'not_installed' or explicitly_used or rid == 'native' then
+          table.insert(warn_lines, string.format('%s [%s]: %s', rinfo.runtime_label or rid, tostring(rinfo.status), tostring(rinfo.reason or 'unavailable')))
+        end
+      end
+    end
+    if #warn_lines > 0 then
+      c:notice('warn', 'Model catalog notices:\n  ' .. table.concat(warn_lines, '\n  '))
+    end
+
+    local items = {}
+    local builder_tgt = c:role_target('builder')
+    local shortcut_rt, shortcut_id
+    if opts.allow_current_shortcut and builder_tgt and builder_tgt.model and builder_tgt.model ~= '' then
+      shortcut_rt = builder_tgt.runtime
+      shortcut_id = builder_tgt.model
+      table.insert(items, {
+        kind = 'model',
+        runtime = shortcut_rt,
+        runtime_label = Runtime.display_name(shortcut_rt),
+        id = shortcut_id,
+        name = string.format('Use current model (%s, fresh context)', shortcut_id),
+        source = 'shortcut',
+        availability = 'reported',
+      })
+    end
+
+    for _, rid in ipairs(cat.order or {}) do
+      local rinfo = cat.by_runtime[rid]
+      if rinfo and type(rinfo.models) == 'table' then
+        for _, m in ipairs(rinfo.models) do
+          if not (shortcut_id and m.runtime == shortcut_rt and m.id == shortcut_id) then
+            table.insert(items, vim.tbl_extend('force', {}, m, { kind = 'model' }))
           end
         end
-        local cur_entry = vim.tbl_extend('force', builder_item or {}, {
-          id = roles.builder_model,
-          name = string.format('Use current model (%s, fresh context)', builder_item and builder_item.name or roles.builder_model),
-        })
-        table.insert(filtered, 1, cur_entry)
-        usable = filtered
       end
-      if #usable == 0 then
-        notify('no selectable models available', vim.log.levels.WARN)
+    end
+
+    table.insert(items, { kind = 'reset', id = '__reset__', name = 'Reset to configuration default' })
+    table.insert(items, { kind = 'refresh', id = '__refresh__', name = 'Refresh model catalog' })
+
+    local has_model = false
+    for _, it in ipairs(items) do
+      if it.kind == 'model' then
+        has_model = true
+        break
+      end
+    end
+    if not has_model and #warn_lines == 0 then
+      notify('no selectable models available', vim.log.levels.WARN)
+      return
+    end
+
+    local current_tgt = c:role_target(canon)
+    local fmt = c.backend and (c.backend.format_multiplier or require('coagent.backend.copilotchat').format_multiplier) or nil
+    local label_opts = {
+      multiplier = (config.options.ui and config.options.ui.show_multiplier) and fmt or nil,
+      rates = config.options.usage and config.options.usage.rates or nil,
+    }
+    local role_title = ROLE_PICKER_TITLES[canon] or ROLE_PICKER_TITLES[role] or role
+
+    vim.ui.select(items, {
+      prompt = 'Model for ' .. role_title,
+      format_item = function(item)
+        if item.kind == 'reset' or item.kind == 'refresh' then
+          return '  ' .. item.name
+        end
+        return M._model_label(item, current_tgt, label_opts)
+      end,
+    }, function(picked)
+      if not picked then
         return
       end
-      local current = current_of(role)
-      local fmt = c.backend.format_multiplier or require('coagent.backend.copilotchat').format_multiplier
-      local label_opts = { multiplier = config.options.ui.show_multiplier and fmt or nil, rates = config.options.usage.rates }
-      vim.ui.select(usable, {
-        prompt = role == 'builder' and 'Model (tool calling capable)' or ('Model for the ' .. role),
-        format_item = function(m)
-          return M._model_label(m, current, label_opts)
-        end,
-      }, function(m)
-        if not m then
+      local stale_post, serr_post = is_stale_context()
+      if stale_post then
+        notify(serr_post, vim.log.levels.WARN)
+        return
+      end
+      if picked.kind == 'refresh' then
+        Runtime.clear_model_cache()
+        M.select_model(role, vim.tbl_extend('force', opts, { refresh = true }))
+        return
+      end
+      if picked.kind == 'reset' then
+        local ok_r, rerr = c:reset_role_target(canon)
+        if not ok_r then
+          notify(tostring(rerr), vim.log.levels.WARN)
+          c:notice('error', '/model: ' .. tostring(rerr))
           return
         end
-        if role == 'builder' then
-          c:set_model(m.id)
-        elseif role == 'director' then
-          c:set_roles(roles.preset, { prompt_director_model = m.id })
-        elseif role == 'task_director' then
-          c:set_roles(roles.preset, { task_director_model = m.id })
-        else
-          c:set_roles(roles.preset, { [role .. '_model'] = m.id })
+        local eff = c:role_target(canon)
+        c:notice('info', string.format('%s reset to configuration default: %s (%s).', role_title, tostring(eff.model or 'Default'), Runtime.display_name(eff.runtime)))
+        if state.view then
+          state.view:refresh_bar()
         end
-        if opts.on_select then
-          opts.on_select(m.id)
-        end
-      end)
+        return
+      end
+
+      local ok_set, set_err = c:set_role_target(canon, picked.runtime, picked.id)
+      if not ok_set then
+        notify(tostring(set_err), vim.log.levels.ERROR)
+        c:notice('error', '/model: ' .. tostring(set_err))
+        return
+      end
+      local eff = c:role_target(canon)
+      local unv = picked.availability == 'unverified' and ' [unverified]' or ''
+      local off_note = (not eff.enabled and canon ~= 'builder') and ' (role is currently Off; not auto-enabled)' or ''
+      c:notice('info', string.format('%s: %s (%s)%s — session override%s.', role_title, tostring(picked.id), Runtime.display_name(picked.runtime), unv, off_note))
+      if state.view then
+        state.view:refresh_bar()
+      end
+      if opts.on_select then
+        opts.on_select(picked.id, picked.runtime)
+      end
     end)
   end)
+  return true
 end
 
---- One line of the model picker: current marker, name, id, and optionally the
---- price from `usage.rates` and the legacy premium-request multiplier.
+--- One line of the model picker: current marker, runtime tag, name, id, and
+--- (for Copilot / native models ONLY) optional price from `usage.rates` and
+--- legacy premium-request multiplier.
 ---@param m table
----@param current string?
+---@param current string|{runtime:string?, model:string?}?
 ---@param opts {multiplier:(fun(n:number?):string?)?, rates:table?}?
 ---@return string
 function M._model_label(m, current, opts)
   opts = opts or {}
-  local label = (m.id == current and '* ' or '  ') .. m.name .. ' [' .. m.id .. ']'
-  local Usage = require('coagent.agent.usage')
-  local rate = opts.rates and opts.rates[m.id]
-  local price = Usage.price_label(rate)
-  if price then
-    label = label .. '  ' .. price
+  local has_explicit_rt = type(m.runtime) == 'string' and m.runtime ~= ''
+  local rt_id = has_explicit_rt and m.runtime or 'native'
+  local rt_label = m.runtime_label or require('coagent.runtime').display_name(rt_id)
+  local cur_id, cur_rt
+  if type(current) == 'table' then
+    cur_id = current.model
+    cur_rt = current.runtime or 'native'
+  else
+    cur_id = current
+    cur_rt = 'native'
   end
-  local mult = opts.multiplier and opts.multiplier(m.multiplier)
-  if mult then
-    label = label .. '  (legacy ' .. mult .. ')'
+  local is_cur = (cur_id ~= nil and m.id == cur_id and rt_id == cur_rt)
+  local disp_name = tostring(m.name or m.id)
+  local show_rt = has_explicit_rt or opts.show_runtime == true
+  local rt_tag = ''
+  if show_rt and not vim.endswith(disp_name, '(' .. rt_label .. ')') then
+    rt_tag = ' (' .. rt_label .. ')'
+  end
+  local label = (is_cur and '* ' or '  ') .. disp_name .. rt_tag
+  if m.name ~= m.id and m.source ~= 'shortcut' then
+    label = label .. ' [' .. tostring(m.id) .. ']'
+  end
+  if m.availability == 'unverified' then
+    label = label .. '  [configured / unverified]'
+  end
+  -- Copilot pricing & multiplier apply ONLY to native (GitHub Copilot) models!
+  if rt_id == 'native' then
+    local Usage = require('coagent.agent.usage')
+    local rate = opts.rates and opts.rates[m.id]
+    local price = Usage.price_label(rate)
+    if price then
+      label = label .. '  ' .. price
+    end
+    local mult = opts.multiplier and opts.multiplier(m.multiplier)
+    if mult then
+      label = label .. '  (legacy ' .. mult .. ')'
+    end
   end
   return label
 end

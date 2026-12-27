@@ -285,6 +285,7 @@ function Session:serialize(opts)
     created_at = self.created_at,
     updated_at = self.updated_at,
     model = self.model,
+    model_runtime = self.model_runtime,
     mode = self.mode,
     mode_explicit = self.mode_explicit or nil,
     harness_profile = self.harness_profile,
@@ -359,6 +360,25 @@ function M.deserialize(data)
   })
   s.created_at = data.created_at or s.created_at
   s.updated_at = data.updated_at or s.updated_at
+  s.runtime = type(data.runtime) == 'string' and data.runtime or nil
+  -- Legacy session model-runtime migration (P1-5):
+  -- Pre-runtime sessions (data.runtime == nil or 'native') stored Native Copilot
+  -- models without `model_runtime`; pin their owning runtime to 'native' so an
+  -- external Overlay/default can never leak a Copilot model into Codex/Antigravity.
+  -- If an external `data.runtime` exists without `model_runtime`, mark ownership
+  -- 'unknown' rather than guessing (never silently attributing unowned models).
+  if type(data.model_runtime) == 'string' and data.model_runtime ~= '' then
+    s.model_runtime = data.model_runtime
+  elseif type(s.model) == 'string' and s.model ~= '' then
+    local brt = type(data.roles) == 'table' and type(data.roles.builder_runtime) == 'string' and data.roles.builder_runtime ~= '' and data.roles.builder_runtime or nil
+    if brt then
+      s.model_runtime = brt
+    elseif not s.runtime or s.runtime == 'native' then
+      s.model_runtime = 'native'
+    else
+      s.model_runtime = 'unknown'
+    end
+  end
   s.messages = data.messages or {}
   s.items = data.items or {}
   s.status = data.status or 'IDLE'
@@ -368,10 +388,29 @@ function M.deserialize(data)
   s.compact_summary = data.compact_summary
   s.context_ops = data.context_ops
   s.roles = data.roles
+  if type(s.roles) == 'table' then
+    local inferred_legacy_owner = (not s.runtime or s.runtime == 'native') and 'native' or 'unknown'
+    for _, role_name in ipairs({ 'builder', 'critic', 'gate', 'supervisor', 'prompt_director', 'task_director' }) do
+      local mk = role_name .. '_model'
+      local rk = role_name .. '_runtime'
+      local mrk = role_name .. '_model_runtime'
+      local has_model = (type(s.roles[mk]) == 'string' and s.roles[mk] ~= '')
+        or (role_name == 'prompt_director' and type(s.roles.prompt_director) == 'table' and type(s.roles.prompt_director.model) == 'string' and s.roles.prompt_director.model ~= '')
+        or (role_name == 'task_director' and type(s.roles.task_director) == 'table' and type(s.roles.task_director.model) == 'string' and s.roles.task_director.model ~= '')
+      if has_model and not (type(s.roles[mrk]) == 'string' and s.roles[mrk] ~= '') then
+        if type(s.roles[rk]) == 'string' and s.roles[rk] ~= '' then
+          s.roles[mrk] = s.roles[rk]
+        elseif role_name == 'builder' and type(s.model_runtime) == 'string' and s.model_runtime ~= '' then
+          s.roles[mrk] = s.model_runtime
+        else
+          s.roles[mrk] = inferred_legacy_owner
+        end
+      end
+    end
+  end
   s.research = type(data.research) == 'table' and data.research or nil
   s.plotscope_enabled = type(data.plotscope_enabled) == 'boolean' and data.plotscope_enabled or nil
   s.routing = type(data.routing) == 'table' and data.routing or nil
-  s.runtime = type(data.runtime) == 'string' and data.runtime or nil
   s.runtime_sessions = type(data.runtime_sessions) == 'table' and data.runtime_sessions or nil
   s.role_stats = data.role_stats
   s.usage_totals = type(data.usage_totals) == 'table' and require('coagent.agent.usage').migrate(data.usage_totals) or data.usage_totals

@@ -309,19 +309,30 @@ end
 
 ---@return string
 function Controller:model()
-  local rt = self:runtime_id()
-  if rt ~= 'native' then
-    return self.session.model or self.config.model or rt
+  local bt = self:role_target('builder')
+  if bt and bt.model and bt.model ~= '' then
+    return bt.model
   end
-  return self.session.model or self.config.model or (self.backend and self.backend.default_model and self.backend:default_model()) or 'gpt-4.1'
+  if bt and bt.runtime and bt.runtime ~= 'native' then
+    return bt.runtime
+  end
+  return self.config.model or (self.backend and self.backend.default_model and self.backend:default_model()) or 'gpt-4.1'
 end
 
 --- Effective model roles (preset 'single' unless the user opted in).
 --- When the running task has an active Execution Profile, overlays it for
 --- this task ONLY without mutating `session.roles` or `session.model`.
+--- Passes the Native builder model (via `role_target('builder', { runtime = 'native' })`)
+--- so Native-only roles (`worker`, `worker_strong`, `explorer`, `advisor`, `lead`)
+--- NEVER inherit an external Builder runtime's model (R2-03).
 ---@return CopilotAgent.Roles
 function Controller:roles()
-  local base = Roles.resolve(self.config, self.session, self:model())
+  local native_bt = self:role_target('builder', { runtime = 'native' })
+  local native_builder = (native_bt and native_bt.model and native_bt.model ~= '') and native_bt.model
+    or self.config.model
+    or (self.backend and self.backend.default_model and self.backend:default_model())
+    or 'gpt-4.1'
+  local base = Roles.resolve(self.config, self.session, native_builder)
   local t = self.task
   if t and not t.finished and t.execution_profile then
     return require('coagent.agent.execution_profile').apply_to_roles(base, t.execution_profile)
@@ -1119,33 +1130,236 @@ function Controller:set_effort(level, role)
 end
 
 function Controller:set_model(model)
+  local rt_id = self:runtime_id()
   self.session.model = model
+  self.session.model_runtime = model and rt_id or nil
+  if model then
+    self.session.roles = self.session.roles or {}
+    self.session.roles.builder_model = model
+    self.session.roles.builder_model_runtime = rt_id
+  elseif type(self.session.roles) == 'table' then
+    self.session.roles.builder_model = nil
+    self.session.roles.builder_model_runtime = nil
+  end
+  self.model_cache = {}
+  if type(self.session.runtime_sessions) == 'table' and rt_id ~= 'native' then
+    self.session.runtime_sessions[rt_id] = nil
+  end
   self.events:emit('model', model)
+  self.events:emit('roles', self:roles())
+end
+
+--- Unified Role Runtime + Model Target resolution (Section 5.3).
+---@param role string
+---@param opts {runtime:string?, routed_runtime:string?, model:string?}?
+---@return {role:string, runtime:string, model:string?, explicit_runtime:boolean, explicit_model:boolean, source:string, enabled:boolean, supports_external:boolean}
+function Controller:role_target(role, opts)
+  opts = opts or {}
+  local default_native = (self.config and self.config.model)
+    or (self.backend and self.backend.default_model and self.backend:default_model())
+    or 'gpt-4.1'
+  return Roles.resolve_role_target(self.config, self.session, role, vim.tbl_extend('force', {
+    default_native_model = default_native,
+  }, opts))
+end
+
+--- Atomically assign a `(runtime_id, model_id)` pair to a role as an L4 session
+--- override. Enforces Busy Guard, runtime policies, `use_for_orchestration`,
+--- and role external-runtime capability; NEVER toggles role `enabled`, NEVER
+--- mutates `settings_file` or active L3 Overlay, and invalidates stale caches
+--- and external runtime session handles.
+---@param role string
+---@param runtime_id string
+---@param model_id string? nil = runtime default
+---@param opts {allow_busy:boolean?}?
+---@return boolean ok, string? err
+function Controller:set_role_target(role, runtime_id, model_id, opts)
+  opts = opts or {}
+  local canon = Roles.canonical_role(role)
+  local Overlay = require('coagent.agent.config_overlay')
+  if not opts.allow_busy then
+    local ok_idle, ierr = Overlay.check_idle(self)
+    if not ok_idle then
+      return false, ierr
+    end
+  end
+  local rt_id = (type(runtime_id) == 'string' and runtime_id ~= '') and runtime_id or 'native'
+  local Runtime = require('coagent.runtime')
+  local ok_pol, perr = Runtime.check_role_policy(rt_id, canon, self.config, {
+    workspace_root = self.ws and self.ws.root or nil,
+    readonly = self:effective_readonly(),
+  })
+  if not ok_pol then
+    return false, perr
+  end
+
+  local prev_target = self:role_target(canon)
+  local clean_model = (type(model_id) == 'string' and model_id ~= '') and model_id or nil
+  self.session.roles = self.session.roles or {}
+
+  if canon == 'builder' then
+    -- Role-specific Builder override ONLY: NEVER mutate `self.session.runtime`
+    -- (the session-common runtime set by `/runtime`) so changing Builder never
+    -- alters Critic / Gate / Supervisor / Director inheritance (P1-1).
+    self.session.roles.builder_runtime = rt_id
+    self.session.roles.builder_model = clean_model
+    self.session.roles.builder_model_runtime = clean_model and rt_id or nil
+    self.session.model = clean_model
+    self.session.model_runtime = clean_model and rt_id or nil
+  elseif canon == 'prompt_director' then
+    self.session.roles.prompt_director_runtime = rt_id
+    self.session.roles.prompt_director_model = clean_model
+    self.session.roles.prompt_director_model_runtime = clean_model and rt_id or nil
+    if type(self.session.roles.prompt_director) == 'table' then
+      self.session.roles.prompt_director.model = nil
+    end
+  elseif canon == 'task_director' then
+    self.session.roles.task_director_runtime = rt_id
+    self.session.roles.task_director_model = clean_model
+    self.session.roles.task_director_model_runtime = clean_model and rt_id or nil
+    if type(self.session.roles.task_director) == 'table' then
+      self.session.roles.task_director.model = nil
+    end
+  elseif Roles.supports_external_runtime(canon) then
+    -- critic, gate, supervisor
+    self.session.roles[canon .. '_runtime'] = rt_id
+    self.session.roles[canon .. '_model'] = clean_model
+    self.session.roles[canon .. '_model_runtime'] = clean_model and rt_id or nil
+  else
+    -- Native-only roles: lead, worker_strong, strong, explorer, advisor
+    self.session.roles[canon .. '_model'] = clean_model
+  end
+
+  self.model_cache = {}
+  if type(self.session.runtime_sessions) == 'table' then
+    if prev_target and prev_target.runtime and prev_target.runtime ~= 'native' then
+      self.session.runtime_sessions[prev_target.runtime] = nil
+    end
+    if rt_id ~= 'native' then
+      self.session.runtime_sessions[rt_id] = nil
+    end
+  end
+
+  if canon == 'builder' then
+    self.events:emit('runtime', self:runtime_id())
+    self.events:emit('model', self:model())
+  end
+  self.events:emit('roles', self:roles())
+  self:save()
+  return true
+end
+
+--- Reset ONLY the selected role's L4 session override back to L0..L3 config/overlay
+--- default. Never touches other roles, role `enabled` flags, or `settings_file`.
+---@param role string
+---@return boolean ok, string? err
+function Controller:reset_role_target(role)
+  local canon = Roles.canonical_role(role)
+  local Overlay = require('coagent.agent.config_overlay')
+  local ok_idle, ierr = Overlay.check_idle(self)
+  if not ok_idle then
+    return false, ierr
+  end
+  local prev_target = self:role_target(canon)
+  local sr = type(self.session.roles) == 'table' and self.session.roles or nil
+
+  if canon == 'builder' then
+    -- Reset ONLY Builder's role-specific overrides; preserve `self.session.runtime`
+    -- (session-common runtime set by `/runtime`) so other roles are unaffected (P1-1).
+    self.session.model = nil
+    self.session.model_runtime = nil
+    if sr then
+      sr.builder_runtime = nil
+      sr.builder_model = nil
+      sr.builder_model_runtime = nil
+    end
+  elseif canon == 'prompt_director' then
+    if sr then
+      sr.prompt_director_runtime = nil
+      sr.prompt_director_model = nil
+      sr.prompt_director_model_runtime = nil
+      if type(sr.prompt_director) == 'table' then
+        sr.prompt_director.model = nil
+      end
+    end
+  elseif canon == 'task_director' then
+    if sr then
+      sr.task_director_runtime = nil
+      sr.task_director_model = nil
+      sr.task_director_model_runtime = nil
+      if type(sr.task_director) == 'table' then
+        sr.task_director.model = nil
+      end
+    end
+  elseif Roles.supports_external_runtime(canon) then
+    if sr then
+      sr[canon .. '_runtime'] = nil
+      sr[canon .. '_model'] = nil
+      sr[canon .. '_model_runtime'] = nil
+    end
+  else
+    if sr then
+      sr[canon .. '_model'] = nil
+    end
+  end
+
+  self.model_cache = {}
+  if type(self.session.runtime_sessions) == 'table' then
+    if prev_target and prev_target.runtime and prev_target.runtime ~= 'native' then
+      self.session.runtime_sessions[prev_target.runtime] = nil
+    end
+    local next_target = self:role_target(canon)
+    if next_target and next_target.runtime and next_target.runtime ~= 'native' then
+      self.session.runtime_sessions[next_target.runtime] = nil
+    end
+  end
+
+  if canon == 'builder' then
+    self.events:emit('runtime', self:runtime_id())
+    self.events:emit('model', self:model())
+  end
+  self.events:emit('roles', self:roles())
+  self:save()
+  return true
 end
 
 --- Effective execution runtime ID for this session ('native' | 'codex' | 'antigravity' | ...).
 ---@return string
 function Controller:runtime_id()
-  local id = self.session and self.session.runtime
-  if type(id) == 'string' and id ~= '' then
-    return id
-  end
-  local rcfg = self.config and self.config.runtime
-  if type(rcfg) == 'table' and type(rcfg.default) == 'string' and rcfg.default ~= '' then
-    return rcfg.default
-  end
-  return 'native'
+  local bt = self:role_target('builder')
+  return (bt and bt.runtime) or 'native'
 end
 
---- Set the session's execution runtime (nil resets to config default).
---- Refuses held or unknown runtimes. Never copies private session state across runtimes.
+--- Set the session-common execution runtime (`/runtime <id|default>`).
+--- Unlike `/model builder` (`set_role_target`), `/runtime` updates `session.runtime`
+--- (the session-wide fallback for roles without a role-specific runtime pin) and
+--- clears any stale role-specific `builder_runtime` so Builder adopts the chosen
+--- runtime cleanly. Never copies private session state or models across runtimes.
 ---@param id string?
 ---@return boolean ok, string? err
 function Controller:set_runtime(id)
   local Runtime = require('coagent.runtime')
+  local prev_rt = self:runtime_id()
   if id == nil or id == '' or id == 'default' then
     self.session.runtime = nil
-    self.events:emit('runtime', self:runtime_id())
+    if type(self.session.roles) == 'table' then
+      self.session.roles.builder_runtime = nil
+    end
+    local next_rt = self:runtime_id()
+    if self.session.model_runtime and self.session.model_runtime ~= next_rt then
+      self.session.model = nil
+      self.session.model_runtime = nil
+      if type(self.session.roles) == 'table' then
+        self.session.roles.builder_model = nil
+        self.session.roles.builder_model_runtime = nil
+      end
+    end
+    self.model_cache = {}
+    if type(self.session.runtime_sessions) == 'table' and prev_rt ~= 'native' then
+      self.session.runtime_sessions[prev_rt] = nil
+    end
+    self.events:emit('runtime', next_rt)
+    self.events:emit('roles', self:roles())
     self:save()
     return true
   end
@@ -1154,7 +1368,7 @@ function Controller:set_runtime(id)
     return false, 'unknown runtime: ' .. tostring(id)
   end
   if rt.held then
-    return false, rt.held_reason or (id .. ' runtime is held and cannot be enabled')
+    return false, rt.hold_reason or (id .. ' runtime is held and cannot be enabled')
   end
   local ok_pol, reason = Runtime.check_policy(id, self.config, {
     workspace_root = self.ws and self.ws.root or nil,
@@ -1163,7 +1377,26 @@ function Controller:set_runtime(id)
     return false, reason
   end
   self.session.runtime = id
+  -- Clear any prior role-specific builder_runtime so `/runtime <id>` takes effect
+  -- for Builder while remaining distinct from role-pinned overrides.
+  if type(self.session.roles) == 'table' then
+    self.session.roles.builder_runtime = nil
+  end
+  -- Never carry a previous runtime's model override into a newly selected runtime!
+  local cur_owner = self.session.model_runtime or (type(self.session.roles) == 'table' and self.session.roles.builder_model_runtime)
+  if cur_owner ~= id then
+    if type(self.session.roles) == 'table' then
+      self.session.roles.builder_model = nil
+      self.session.roles.builder_model_runtime = nil
+    end
+    if cur_owner ~= nil or id ~= 'native' then
+      self.session.model = nil
+      self.session.model_runtime = nil
+    end
+  end
+  self.model_cache = {}
   self.events:emit('runtime', id)
+  self.events:emit('roles', self:roles())
   self:save()
   return true
 end
@@ -1536,12 +1769,15 @@ function Controller:orchestration_backend(rt_override, opts)
     end
     local Runtime = require('coagent.runtime')
     local ws_root = self.ws and self.ws.root or nil
-    local strict_ro = opts.strict_readonly == true
-      or rcfg.strict_readonly_orchestration == true
-      or self:effective_readonly(opts)
-    local ok_pol, perr = Runtime.check_policy(rt_id, self.config, {
+    local orch_role = opts.role or 'critic'
+    local strict_ro = Runtime.role_requires_readonly(orch_role, self.config, {
+      readonly = self:effective_readonly(opts),
+      strict_readonly = opts.strict_readonly == true,
+    })
+    local ok_pol, perr = Runtime.check_role_policy(rt_id, orch_role, self.config, {
       workspace_root = ws_root,
-      readonly = strict_ro,
+      readonly = self:effective_readonly(opts),
+      strict_readonly = opts.strict_readonly == true,
     })
     if not ok_pol then
       return {
@@ -1775,13 +2011,18 @@ function Controller:_run_external_runtime(gen, rt_id, text, opts)
       approval_timeout_ms = opts.approval_timeout_ms,
       role = opts.role or 'builder',
     })
+    local builder_target = self:role_target('builder', { runtime = rt_id, model = opts.model })
+    local resolved_model = builder_target and builder_target.model or (rcfg[rt_id] and rcfg[rt_id].model) or nil
+    if resolved_model == rt_id then
+      resolved_model = nil
+    end
     local rt_task = {
       prompt = prompt_for_turn,
       cwd = cwd,
       readonly = effective_readonly,
       plan = t.planning == true,
       resume_session_id = prev_sid,
-      model = opts.model or (rcfg[rt_id] and rcfg[rt_id].model) or nil,
+      model = resolved_model,
       effort = opts.effort or (rcfg[rt_id] and rcfg[rt_id].effort) or nil,
       timeout_ms = resolved_to.hard_timeout_ms,
       idle_timeout_ms = resolved_to.idle_timeout_ms,
@@ -2244,7 +2485,24 @@ function Controller:submit(text, opts)
     return self:_enqueue(text, opts)
   end
   local roles_pre = self:roles()
-  local effective_rt = Roles.runtime_for(self.config, self.session, roles_pre.lead and 'lead' or 'builder', { runtime = opts.runtime })
+  -- Explicit non-native `roles.lead_runtime` must fail closed instead of silently
+  -- falling back to Native when Lead preset is active without an L5 override (R2-04).
+  if roles_pre.lead and not (type(opts.runtime) == 'string' and opts.runtime ~= '') then
+    local cfg_lead_rt = roles_pre.lead_runtime
+    if type(cfg_lead_rt) == 'string' and cfg_lead_rt ~= '' and cfg_lead_rt ~= 'native' then
+      return false, string.format(
+        'roles.lead_runtime = %q is unsupported: Lead/Worker preset runs on native runtime only (set roles.lead_runtime = nil or "native", switch preset to "single", or use roles.builder_runtime for external runtimes)',
+        cfg_lead_rt
+      )
+    end
+  end
+  -- Use the SINGLE unified `role_target` resolver (P1-2):
+  -- When `preset = 'lead'` without an explicit L5 `opts.runtime`, Lead runs on
+  -- Native (matching the model picker UI). Explicit L5 `/runtime <id> <task>`
+  -- overrides route through `'builder'` on the requested runtime.
+  local task_role = (type(opts.runtime) == 'string' and opts.runtime ~= '') and 'builder' or (roles_pre.lead and 'lead' or 'builder')
+  local task_target = self:role_target(task_role, { runtime = opts.runtime, model = opts.model })
+  local effective_rt = (task_target and task_target.runtime) or 'native'
   if effective_rt and effective_rt ~= 'native' then
     local Runtime = require('coagent.runtime')
     local rcfg_pre = self:research()
@@ -2254,7 +2512,7 @@ function Controller:submit(text, opts)
         or (rcfg_pre.enabled and rcfg_pre.granularity == 'planning' and not opts.readonly)
         or (self.config.plan and self.config.plan.default and not opts.readonly))
     local effective_readonly = self:effective_readonly(opts) or will_be_advisory or will_be_planning == true
-    local ok_pol, pol_err = Runtime.check_policy(effective_rt, self.config, {
+    local ok_pol, pol_err = Runtime.check_role_policy(effective_rt, 'builder', self.config, {
       readonly = effective_readonly,
       workspace_root = self.ws and self.ws.root or nil,
     })
@@ -2521,6 +2779,8 @@ function Controller:submit(text, opts)
               planning = planning ~= nil,
               brief_from = brief_from,
               strong = strong,
+              runtime = opts.runtime,
+              model = opts.model,
               final_check = opts.final_check,
               supervisor = opts.supervisor,
               skill_tools = skill and skill.tools and vim.deepcopy(skill.tools) or nil,
@@ -2606,7 +2866,9 @@ function Controller:submit(text, opts)
     -- separate `structured_context` (ledger / research digests) so `build_context_packet`
     -- strictly enforces `runtime.share_ledger = false` (P0-4) right before transmission!
     if effective_rt and effective_rt ~= 'native' then
+      local builder_target = self:role_target('builder', { runtime = effective_rt, model = opts.model })
       local ext_opts = vim.tbl_extend('force', {}, opts, {
+        model = builder_target and builder_target.model or opts.model,
         raw_user_text = text,
         task_spec = director_spec or opts.task_spec,
         extra = director_guidance,
@@ -2773,7 +3035,7 @@ function Controller:submit(text, opts)
     skill_names = skill and skill.tools and { skill.name } or nil,
     forced_tools = skill and skill.tools and vim.deepcopy(skill.tools) or nil,
     strong = strong,
-    model_override = opts.model,
+    model_override = opts.model or (opts.runtime == 'native' and task_target and task_target.model or nil),
     routed_effort = opts.effort,
     final_check = opts.final_check,
     task_id = opts.task_id or (opts.review_state and opts.review_state.task_id) or (tostring(vim.uv.hrtime()) .. '-' .. tostring(self.gen + 1)),
@@ -3087,6 +3349,39 @@ function Controller:_execute_director_pending(pending, opts)
   if self:busy() then
     return false, 'the agent is busy'
   end
+  local po = pending.opts or {}
+  -- Resolve L5 task-specific runtime/model (preserved across approve/edit/skip
+  -- and session save/restore) and re-evaluate latest runtime policy BEFORE
+  -- clearing pending state or starting execution (P1-3).
+  local has_explicit_rt = type(po.runtime) == 'string' and po.runtime ~= ''
+  local roles_cur = self:roles()
+  if roles_cur.lead and not has_explicit_rt then
+    local cfg_lead_rt = roles_cur.lead_runtime
+    if type(cfg_lead_rt) == 'string' and cfg_lead_rt ~= '' and cfg_lead_rt ~= 'native' then
+      return false, string.format(
+        'roles.lead_runtime = %q is unsupported: Lead/Worker preset runs on native runtime only (set roles.lead_runtime = nil or "native", switch preset to "single", or use roles.builder_runtime for external runtimes)',
+        cfg_lead_rt
+      )
+    end
+  end
+  local exec_role = has_explicit_rt and 'builder' or (roles_cur.lead and 'lead' or 'builder')
+  local bt = self:role_target(exec_role, {
+    runtime = has_explicit_rt and po.runtime or nil,
+    model = po.model,
+  })
+  local rt_id = (bt and bt.runtime) or 'native'
+  if rt_id ~= 'native' then
+    local Runtime = require('coagent.runtime')
+    local req_ro = self:effective_readonly({ readonly = po.readonly }) or (po.planning == true)
+    local ok_pol, perr = Runtime.check_role_policy(rt_id, 'builder', self.config, {
+      workspace_root = self.ws and self.ws.root or nil,
+      readonly = req_ro,
+    })
+    if not ok_pol then
+      return false, perr
+    end
+  end
+
   local item = pending.item and self.session:get_item(pending.item)
   if item then
     item.status = opts.status
@@ -3096,16 +3391,15 @@ function Controller:_execute_director_pending(pending, opts)
     self:_update(item)
   end
   self:_set_director_pending(nil)
-  local po = pending.opts or {}
   self.permissions:set_task_readonly(po.readonly or po.planning or false)
   local content = pending.content or pending.text or ''
   local spec = opts.use_spec and pending.spec or nil
   local guidance = spec and TaskSpec.format_for_execution(spec, { edited = spec.edited }) or nil
   local user_item = pending.user_item and self.session:get_item(pending.user_item) or nil
   return self:_start(function(gen)
-    local rt_id = self:runtime_id()
     if rt_id and rt_id ~= 'native' then
       self:_run_external_runtime(gen, rt_id, pending.core_content or content, {
+        model = (bt and bt.model) or po.model,
         raw_user_text = pending.text,
         task_spec = spec,
         extra = guidance,
@@ -3135,6 +3429,10 @@ function Controller:_execute_director_pending(pending, opts)
     skill_names = po.skill_names and vim.deepcopy(po.skill_names) or nil,
     forced_tools = po.forced_tools and vim.deepcopy(po.forced_tools) or nil,
     strong = po.strong,
+    model_override = po.model or (has_explicit_rt and rt_id == 'native' and bt and bt.model or nil),
+    runtime_id = rt_id or 'native',
+    task_id = tostring(vim.uv.hrtime()) .. '-' .. tostring(self.gen + 1),
+    original_request = vim.trim(tostring(pending.text or '')),
     final_check = po.final_check,
     supervisor = po.supervisor,
     director_spec = spec,

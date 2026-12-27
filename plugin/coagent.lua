@@ -299,9 +299,22 @@ end, {
     return { 'status', 'native', 'codex', 'antigravity', 'default' }
   end,
 })
-cmd('CoagentModel', function()
-  agent().select_model()
-end, {})
+cmd('CoagentModel', function(a)
+  local arg = vim.trim(a.args or '')
+  agent().select_model(arg ~= '' and arg or nil)
+end, {
+  nargs = '?',
+  desc = 'Pick runtime & model: [builder|critic|gate|supervisor|director|task_director|lead|strong|worker_strong|explorer|advisor|refresh]',
+  complete = function(lead)
+    local roles = { 'builder', 'critic', 'gate', 'supervisor', 'director', 'task_director', 'lead', 'strong', 'worker_strong', 'explorer', 'advisor', 'refresh' }
+    if not lead or lead == '' then
+      return roles
+    end
+    return vim.tbl_filter(function(r)
+      return vim.startswith(r, lead)
+    end, roles)
+  end,
+})
 cmd('CoagentChanges', function()
   agent().changes()
 end, {})

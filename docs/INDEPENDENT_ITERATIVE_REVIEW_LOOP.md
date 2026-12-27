@@ -56,7 +56,7 @@ roles = {
   final_check = 'critic_loop', -- 'off' | 'gate' | 'critic' | 'critic_loop'
 
   -- Optional per-role runtime overrides (all default to nil = inherit default/routing)
-  lead_runtime = nil,       -- e.g. 'codex'
+  lead_runtime = nil,       -- deprecated / native-only (non-native values fail closed; Lead/Worker runs on native harness)
   builder_runtime = nil,    -- e.g. 'antigravity'
   critic_runtime = nil,     -- e.g. 'codex'
   supervisor_runtime = nil, -- e.g. 'codex'

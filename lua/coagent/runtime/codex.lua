@@ -602,4 +602,198 @@ end
 
 M.resume = M.start
 
+local function classify_codex_error(msg)
+  local low = tostring(msg or ''):lower()
+  if low:find('method not found', 1, true) or low:find('-32601', 1, true) or low:find('unsupported', 1, true) then
+    return 'unsupported'
+  end
+  if low:find('auth', 1, true) or low:find('login', 1, true) or low:find('sign in', 1, true) or low:find('unauthorized', 1, true) or low:find('401', 1, true) then
+    return 'not_authenticated'
+  end
+  return 'error'
+end
+
+--- List models reported by the official Codex App Server via `model/list` RPC
+--- (with cursor pagination, filtering hidden models, zero LLM inference, and
+--- zero workspace context transmitted).
+---@param config table?
+---@param opts {timeout_ms:integer?, include_hidden:boolean?}?
+---@param cb fun(res:{ok:boolean, status:string, models:table[], reason:string?})
+function M.list_models(config, opts, cb)
+  opts = opts or {}
+  local cfg = codex_cfg(config)
+  if cfg.enabled == false then
+    vim.schedule(function()
+      cb({ ok = false, status = 'disabled', models = {}, reason = 'Codex runtime is disabled in config' })
+    end)
+    return
+  end
+  local ok_av, av_info = M.available(config)
+  if not ok_av then
+    vim.schedule(function()
+      cb({ ok = false, status = 'not_installed', models = {}, reason = (av_info and av_info.reason) or 'Codex CLI not available' })
+    end)
+    return
+  end
+
+  -- Always use an empty temporary directory so zero project source code is exposed.
+  local scratch_cwd = vim.fn.tempname() .. '-codex-models'
+  vim.fn.mkdir(scratch_cwd, 'p')
+  local function cleanup_scratch()
+    pcall(vim.fn.delete, scratch_cwd, 'rf')
+  end
+
+  local transport, terr
+  if type(cfg.transport_factory) == 'function' then
+    transport, terr = cfg.transport_factory({ list_models = true, cwd = scratch_cwd }, { config = config, cwd = scratch_cwd, list_models = true })
+  else
+    transport, terr = spawn_stdio_transport(cfg, scratch_cwd)
+  end
+  if not transport then
+    cleanup_scratch()
+    vim.schedule(function()
+      cb({ ok = false, status = 'error', models = {}, reason = terr or 'could not connect to Codex App Server' })
+    end)
+    return
+  end
+
+  local done = false
+  local next_id = 0
+  local pending = {}
+  local models = {}
+  local seen_ids = {}
+  local stderr_buf = {}
+  local pages = 0
+  local max_pages = 10
+  local timeout_ms = tonumber(opts.timeout_ms) or 5000
+  local timer = nil
+
+  local function finish(ok, status, reason)
+    if done then return end
+    done = true
+    if timer then
+      pcall(timer.stop, timer)
+      pcall(timer.close, timer)
+      timer = nil
+    end
+    pcall(transport.kill)
+    cleanup_scratch()
+    local err_reason = reason
+    if not ok and not err_reason and #stderr_buf > 0 then
+      err_reason = util.clip(util.redact(vim.trim(table.concat(stderr_buf, ''))), 300)
+    end
+    vim.schedule(function()
+      cb({ ok = ok, status = status, models = models, reason = err_reason })
+    end)
+  end
+
+  local uv = vim.uv or vim.loop
+  timer = uv.new_timer()
+  timer:start(timeout_ms, 0, function()
+    vim.schedule(function()
+      finish(false, 'timeout', string.format('Codex model/list timed out after %dms', timeout_ms))
+    end)
+  end)
+
+  local function send_req(method, params, on_resp)
+    next_id = next_id + 1
+    local id = next_id
+    pending[id] = on_resp
+    transport.send({ id = id, method = method, params = params or vim.empty_dict() })
+  end
+
+  local function send_notif(method, params)
+    transport.send({ method = method, params = params or vim.empty_dict() })
+  end
+
+  local function fetch_page(cursor)
+    pages = pages + 1
+    local params = {}
+    if type(cursor) == 'string' and cursor ~= '' then
+      params.cursor = cursor
+    end
+    if opts.include_hidden == true then
+      params.includeHidden = true
+    end
+    send_req('model/list', next(params) ~= nil and params or vim.empty_dict(), function(res, err)
+      if err then
+        local emsg = type(err) == 'table' and (err.message or tostring(err.code or vim.inspect(err))) or tostring(err)
+        return finish(false, classify_codex_error(emsg), 'Codex model/list failed: ' .. emsg)
+      end
+      local list = type(res) == 'table' and (res.data or res.models or (vim.islist(res) and res)) or {}
+      for _, item in ipairs(list) do
+        if type(item) == 'table' then
+          local id = item.id or item.model or item.slug
+          local hidden = item.hidden == true
+          if type(id) == 'string' and id ~= '' and (opts.include_hidden == true or not hidden) and not seen_ids[id] then
+            seen_ids[id] = true
+            table.insert(models, {
+              runtime = M.id,
+              runtime_label = 'Codex',
+              id = id,
+              name = item.displayName or item.name or id,
+              description = item.description,
+              is_default = item.isDefault == true,
+              source = 'runtime_catalog',
+              availability = 'reported',
+            })
+          end
+        elseif type(item) == 'string' and item ~= '' and not seen_ids[item] then
+          seen_ids[item] = true
+          table.insert(models, {
+            runtime = M.id,
+            runtime_label = 'Codex',
+            id = item,
+            name = item,
+            source = 'runtime_catalog',
+            availability = 'reported',
+          })
+        end
+      end
+      local next_cursor = type(res) == 'table' and (res.nextCursor or res.next_cursor) or nil
+      if type(next_cursor) == 'string' and next_cursor ~= '' and pages < max_pages then
+        fetch_page(next_cursor)
+      else
+        finish(true, 'ok', nil)
+      end
+    end)
+  end
+
+  transport.on_stderr(function(chunk)
+    table.insert(stderr_buf, chunk)
+  end)
+
+  transport.on_exit(function(code)
+    if not done then
+      local stderr_txt = #stderr_buf > 0 and util.clip(util.redact(vim.trim(table.concat(stderr_buf, ''))), 300) or nil
+      local status = stderr_txt and classify_codex_error(stderr_txt) or 'error'
+      finish(false, status, stderr_txt or ('Codex App Server exited with code ' .. tostring(code)))
+    end
+  end)
+
+  transport.on_line(function(line)
+    if done then return end
+    local ok_d, msg = pcall(vim.json.decode, line)
+    if not ok_d or type(msg) ~= 'table' then return end
+    if msg.id ~= nil and msg.method == nil then
+      local handler = pending[msg.id]
+      pending[msg.id] = nil
+      if handler then
+        handler(msg.result, msg.error)
+      end
+    end
+  end)
+
+  send_req('initialize', {
+    clientInfo = { name = 'coagent.nvim', version = '1.0.0' },
+  }, function(_, err)
+    if err then
+      local emsg = type(err) == 'table' and (err.message or vim.inspect(err)) or tostring(err)
+      return finish(false, classify_codex_error(emsg), 'Codex initialize failed: ' .. emsg)
+    end
+    send_notif('initialized', {})
+    fetch_page(nil)
+  end)
+end
+
 return M

@@ -486,7 +486,7 @@ vim.keymap.set('x', '<leader>ai', ':CoagentInline<CR>', { desc = 'Coagent inline
 | `/delegate <種類> [指示]\|list\|open\|cancel\|detach` | 手で操作する別のチャット向けにサブタスクのバンドルを作る（「サブタスクを別のチャットに任せる」参照。ローカル、リクエストなし） |
 | `/receive [id] [paste\|clipboard\|files]` | 結果を取り込む: 貼り付けたテキストやダウンロードしたファイル。変更はすべてレビュー付き |
 | `/new [default] [指示]` / `/sessions` | 新規セッション: 今のセッションのモデル・役割分担・final check・supervision・effort・承認モードを引き継ぐ（会話は引き継がない）。`/new default` は設定値から始める。後ろに指示を書くと新しいセッションですぐ実行する（`/new パーサーを直して`）ので、別の場所で書いた指示の先頭に `/new` を付けておける / 保存済みセッション一覧 |
-| `/model [role]` | モデル選択（`builder` / `explorer` / `advisor` / `lead` / `strong` / `gate` / `critic` / `supervisor` / `director`） |
+| `/model [role\|refresh]` | 統合モデル選択（`builder` / `lead` / `critic` / `gate` / `supervisor` / `director` / `task_director` / `worker_strong` / `explorer` / `advisor` / `strong`、`refresh` でモデルカタログキャッシュを再取得）。許可された全 Runtime（Copilot / Codex / Antigravity）から役割ごとに `(runtime, model)` を選択（`Off` の役割を自動有効化せず事前設定可能） |
 | `/mode [mode]` / `/roles [preset]` | 承認モード（`supervised` / `readonly` / `auto` / `judge`）/ 役割分担の切替 |
 | `/judge [log [n]\|clear]` | judge モード: このセッションの判定一覧（コマンド・判定・リスク・理由・結果）/ キャッシュした判定を忘れる（「judge モード」参照。ローカル処理、リクエストなし） |
 | `/effort <level\|off\|default> [role]` | 推論の強さ（reasoning effort）をこのセッションだけ変更（下記「推論の強さ」） |
@@ -1419,7 +1419,7 @@ terminal = {
 | `:CoagentUsage [billing]` | Copilot が返す利用量・残量とリセット日、タスク・セッションのリクエスト数とトークン数。`billing` で GitHub の請求ページをブラウザで開く |
 | `:CoagentMode [supervised\|readonly\|auto\|judge]` | 承認モード切替 |
 | `:CoagentJudge [log [n]\|clear]` | judge モードの判定ログ / キャッシュ消去（`/judge` と同じ） |
-| `:CoagentModel` | モデル選択（tool calling 対応モデルのみ。役割分担中は役割ごと）。`usage.rates` を設定したモデルには単価（`$3/$15 per 1M`）を表示 |
+| `:CoagentModel [role\|refresh]` | 許可された Runtime（Copilot / Codex / Antigravity）横断の統合モデル選択（役割別、`Off` ロールの事前設定可）。Copilot モデルのみ `usage.rates` の単価（`$3/$15 per 1M`）を表示 |
 | `:CoagentRoles [preset]` | モデルの役割分担: `single` / `advisor` / `explorers` / `full` |
 | `:CoagentSupervision [level]` | このセッションの監督レベル: `light` / `standard` / `strict` / `default`（`/supervision` と同じ） |
 | `:CoagentFinalCheck [name] [task]` | タスクを終える前の確認: `off` / `gate` / `critic` / `default`（`/finalcheck` と同じ。範囲指定で選択範囲を添付） |
@@ -1903,6 +1903,23 @@ opts = {
 
 Copilot のモデル一覧 API は旧方式（リクエスト回数による課金）の倍率 `billing.multiplier` も返しますが、現在のトークン課金とは対応しません。
 既定では表示せず、旧方式の契約の場合だけ `ui.show_multiplier = true` で `(legacy x1)` のように表示できます。
+
+### 統合 Runtime 対応モデルピッカー（`:CoagentModel`・`/model`）
+
+`:CoagentModel [role|refresh]` と `/model [role|refresh]` で、複数の実行 Runtime にまたがって役割ごとの `(runtime, model)` を統一画面から設定できます。
+
+- **役割選択画面**（引数なしで `:CoagentModel` / `/model`）: `Builder`、`Lead`、`Final Check — Critic`、`Final Check — Gate`、`Supervisor`、`Prompt Director`、`Task Director`（および設定済みの `Explorer` / `Advisor` / `Strong Model` / `Worker Strong`）について、有効な `model (Runtime)` と `On` / `Off` を一覧表示します（`final_check = 'critic_loop'` でも `Final Check — Critic` は `On` 表示）。`Off` の役割も自動で有効化せずに事前設定できます。
+- **Runtime とモデルの違い**: **Runtime**（`Copilot` / `Codex` / `Antigravity`）は実行ハーネス・認証・サンドボックス・課金単位を決め、**モデル**はその Runtime 内で使うモデル ID を指定します。候補は `(runtime, model_id)` 単位で区別され、異なる Runtime 間で重複統合しません（例: `GPT-6.1 Sol (Copilot)` と `GPT-6.1 Sol (Codex)` は別項目として表示）。Copilot の単価・旧倍率（`legacy xN`）は **Copilot モデルのみ** に表示されます。
+- **役割別の外部 Runtime 対応とポリシー遵守**:
+  - 外部 Runtime に対応している役割は `builder`・`critic`・`gate`・`supervisor`・`director`（`prompt_director`）・`task_director` です。ネイティブ専用ロール（`lead`・`worker_strong`・`strong`・`explorer`・`advisor`）は Copilot モデルのみを表示します。
+  - `runtime.allowed_runtimes`・`runtime.project_policies`・`runtime.use_for_orchestration = false`（オーケストレーション系ロール）・`enabled = false`・`held = true`（`claude_code`）で禁止された Runtime に対してはモデル取得処理やサブプロセス起動を一切行いません。**Copilot のみの環境**では従来どおり Copilot モデル（`auto`・単価表示含む）のみが表示されます。
+- **モデルカタログ取得と未対応時の挙動**:
+  - 各 Runtime の公式メタデータ API（CopilotChat `/models`、Codex App Server `model/list`、Antigravity ACP `session/options` / `session/new` — LLM 推論呼び出しはゼロ）を並列取得し、60 秒間キャッシュします。`Refresh model catalog` または `/model refresh` で再取得できます。
+  - 一部の Runtime がタイムアウト・未対応（Antigravity の `stream-json` など）になっても他 Runtime の選択は妨げられず、設定済みモデルは `[configured / unverified]` として選択可能です。
+- **L3 Overlay と L4 セッション上書きの関係**:
+  - モデルピッカーの変更は **L4 セッション上書きのみ** に反映され、`settings_file` や適用中の L3 Project Configuration Overlay（`/config load`）は書き換えません。セッション保存・復元にも対応します。
+  - 役割のピッカー内の `Reset to configuration default` でその役割だけ L0〜L3 の既定値へ戻せます。`/new default` は有効な L3 Overlay を保ったまま全 L4 上書きをリセットします。
+  - 役割別の Runtime 設定キー: `roles.critic_runtime` / `roles.gate_runtime` / `roles.supervisor_runtime` / `roles.prompt_director_runtime` / `roles.task_director_runtime`（L3 Overlay でも指定可）。
 
 ## モデルの役割分担（任意）
 

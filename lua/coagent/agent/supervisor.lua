@@ -80,15 +80,22 @@ local RISKS = { low = true, medium = true, high = true }
 ---@param ctrl Coagent.Controller?
 ---@return string?
 function M.model_for(roles, ctrl)
-  if roles and roles.supervisor_model and roles.supervisor_model ~= '' then
-    return roles.supervisor_model
-  end
   if ctrl and ctrl.config then
     local Roles = require('coagent.agent.roles')
-    local sup_rt = Roles.runtime_for(ctrl.config, ctrl.session, 'supervisor')
-    if sup_rt and sup_rt ~= 'native' then
-      return sup_rt
+    local tgt = ctrl.role_target and ctrl:role_target('supervisor')
+      or Roles.resolve_role_target(ctrl.config, ctrl.session, 'supervisor')
+    if tgt then
+      if tgt.runtime ~= 'native' then
+        return tgt.model or tgt.runtime
+      end
+      if tgt.model and tgt.model ~= '' then
+        return tgt.model
+      end
+      return nil
     end
+  end
+  if roles and roles.supervisor_model and roles.supervisor_model ~= '' then
+    return roles.supervisor_model
   end
   if ctrl and ctrl.runtime_id then
     local rt = ctrl:runtime_id()
@@ -104,6 +111,19 @@ end
 ---@param ctrl Coagent.Controller?
 ---@return string?
 function M.problem(roles, ctrl)
+  if ctrl and ctrl.config then
+    local tgt = ctrl.role_target and ctrl:role_target('supervisor')
+      or require('coagent.agent.roles').resolve_role_target(ctrl.config, ctrl.session, 'supervisor')
+    if tgt and tgt.runtime ~= 'native' then
+      local ok_pol, perr = require('coagent.runtime').check_role_policy(tgt.runtime, 'supervisor', ctrl.config, {
+        workspace_root = ctrl.ws and ctrl.ws.root or nil,
+        readonly = ctrl.effective_readonly and ctrl:effective_readonly() or false,
+      })
+      if not ok_pol then
+        return tostring(perr or ('supervisor runtime blocked by policy: ' .. tgt.runtime))
+      end
+    end
+  end
   if not M.model_for(roles, ctrl) then
     return string.format('no supervisor model: set roles.supervisor_model, roles.critic_model, or roles.strong_model (a model other than %s)', tostring(roles and roles.builder_model or 'the builder'))
   end
