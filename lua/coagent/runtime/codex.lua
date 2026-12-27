@@ -18,6 +18,7 @@
 ---   - Respects official sandbox policy (`read-only` / `workspace-write`).
 ---   - Uses safe `argv` arrays (never shell string interpolation).
 local util = require('coagent.core.util')
+local Watchdog = require('coagent.runtime.watchdog')
 
 local M = {
   id = 'codex',
@@ -179,8 +180,10 @@ function M.start(task, context, callbacks)
   callbacks = callbacks or {}
   local cfg = codex_cfg(context.config)
   local cwd = task.cwd or context.cwd or context.workspace_root or vim.fn.getcwd()
-  local timeout_ms = tonumber(task.timeout_ms) or tonumber(cfg.timeout_ms) or 300000
-  local t0 = util.now()
+  local Runtime = require('coagent.runtime')
+  local rcfg = Runtime.resolve_config(context.config)
+  local to = Runtime.resolve_timeouts(M.id, context.config, task)
+  local t0 = type(rcfg._watchdog_clock) == 'function' and rcfg._watchdog_clock() or util.now()
 
   local transport, terr
   if type(cfg.transport_factory) == 'function' then
@@ -209,7 +212,6 @@ function M.start(task, context, callbacks)
   local text_chunks = {}
   local changed_files, changed_seen = {}, {}
   local approvals_log = {}
-  local approval_timers = {}
   local responded_approvals = {}
   local usage_data = nil
   local server_version = nil
@@ -219,8 +221,7 @@ function M.start(task, context, callbacks)
     effort_req = nil
   end
   local stderr_buf = {}
-
-  local timer = nil
+  local wd = nil
 
   local function send_req(method, params, on_resp)
     next_id = next_id + 1
@@ -238,27 +239,21 @@ function M.start(task, context, callbacks)
     transport.send({ id = id, result = result })
   end
 
-  local function finish(status, err_msg)
+  local function finish(status, err_msg, timeout_info)
     if done then return end
     done = true
-    if timer and not timer:is_closing() then
-      timer:stop()
-      timer:close()
+    local stats = wd and wd:stats() or nil
+    if wd then
+      wd:stop()
     end
-    for _, at in pairs(approval_timers) do
-      if at and not at:is_closing() then
-        at:stop()
-        at:close()
-      end
-    end
-    approval_timers = {}
     pcall(transport.kill)
     local full_text = table.concat(text_chunks, '')
     local combined_err = err_msg
     if not combined_err and status == 'failed' and #stderr_buf > 0 then
       combined_err = util.clip(util.redact(table.concat(stderr_buf, '')), 500)
     end
-    local result = require('coagent.runtime').normalize_result({
+    local now_ms = type(rcfg._watchdog_clock) == 'function' and rcfg._watchdog_clock() or util.now()
+    local result = Runtime.normalize_result({
       version = server_version,
       model = model_used,
       session_id = thread_id,
@@ -270,22 +265,33 @@ function M.start(task, context, callbacks)
       error = combined_err,
       rate_limited = detect_rate_limit(combined_err),
       cancelled = cancelled,
-      duration_ms = util.now() - t0,
+      timeout_kind = timeout_info and timeout_info.kind or nil,
+      last_activity_ago_ms = (timeout_info and timeout_info.last_activity_ago_ms) or (stats and stats.last_activity_ago_ms) or nil,
+      last_activity_kind = (timeout_info and timeout_info.last_activity_kind) or (stats and stats.last_activity_kind) or nil,
+      duration_ms = (timeout_info and timeout_info.elapsed_ms) or math.max(0, now_ms - t0),
     }, M.id)
     if callbacks.on_done then
       callbacks.on_done(result)
     end
   end
 
-  if timeout_ms > 0 then
-    timer = vim.defer_fn(function()
+  wd = Watchdog.new({
+    runtime_id = M.id,
+    runtime_label = 'Codex',
+    hard_timeout_ms = to.hard_timeout_ms,
+    idle_timeout_ms = to.idle_timeout_ms,
+    tool_idle_timeout_ms = to.tool_idle_timeout_ms,
+    approval_timeout_ms = to.approval_timeout_ms,
+    clock = rcfg._watchdog_clock,
+    timer_factory = rcfg._watchdog_timer_factory,
+    on_timeout = function(info)
       if done then return end
       if thread_id and turn_id then
         pcall(send_req, 'turn/interrupt', { threadId = thread_id, turnId = turn_id }, function() end)
       end
-      finish('timeout', string.format('Codex App Server timed out after %d ms', timeout_ms))
-    end, timeout_ms)
-  end
+      finish('timeout', info.message, info)
+    end,
+  })
 
   local function start_turn()
     local turn_params = {
@@ -395,7 +401,7 @@ function M.start(task, context, callbacks)
   end)
 
   transport.on_line(function(line)
-    if done then return end
+    if done or cancelled then return end
     local ok_d, msg = pcall(vim.json.decode, line)
     if not ok_d or type(msg) ~= 'table' then return end
 
@@ -404,6 +410,7 @@ function M.start(task, context, callbacks)
       local cb = pending[msg.id]
       pending[msg.id] = nil
       if cb then
+        wd:touch('rpc_response')
         cb(msg.result, msg.error)
       end
       return
@@ -431,24 +438,14 @@ function M.start(task, context, callbacks)
             return
           end
           responded_approvals[req_info.id] = true
-          local at = approval_timers[req_info.id]
-          approval_timers[req_info.id] = nil
-          if at and not at:is_closing() then
-            at:stop()
-            at:close()
-          end
+          wd:approval_end(req_info.id)
           -- Official Codex App Server response: `accept` or `decline`
           send_resp(msg.id, { decision = approved and 'accept' or 'decline', reason = reason })
         end
         if type(callbacks.on_approval) == 'function' then
-          local ap_ms = tonumber(cfg.approval_timeout_ms)
-            or tonumber(context.config and context.config.runtime and context.config.runtime.approval_timeout_ms)
-            or 120000
-          if ap_ms > 0 then
-            approval_timers[req_info.id] = vim.defer_fn(function()
-              reply_once(false, 'approval timed out (auto-declined safely)')
-            end, ap_ms)
-          end
+          wd:approval_start(req_info.id, to.approval_timeout_ms, function()
+            reply_once(false, 'approval_timeout: approval timed out (auto-declined safely)')
+          end)
           callbacks.on_approval(req_info, reply_once)
         else
           -- Safe default: NEVER auto-approve when no approval handler is attached!
@@ -463,14 +460,33 @@ function M.start(task, context, callbacks)
     -- 3. Server notifications (streaming deltas, items, usage, completion)
     local method = msg.method
     local params = type(msg.params) == 'table' and msg.params or {}
+    local function is_tool_item_type(t)
+      return t == 'commandExecution' or t == 'fileChange' or t == 'mcpToolCall' or t == 'toolCall' or t == 'webSearch'
+    end
     if method == 'item/agentMessage/delta' then
       local delta = tostring(params.delta or params.text or '')
       if delta ~= '' then
+        wd:touch('text_delta')
         table.insert(text_chunks, delta)
         if callbacks.on_delta then callbacks.on_delta(delta) end
       end
+    elseif method == 'item/reasoning/summaryTextDelta' or method == 'item/reasoning/textDelta' then
+      local delta = tostring(params.delta or params.text or '')
+      if delta ~= '' then
+        wd:touch('reasoning_delta')
+      end
     elseif method == 'item/started' or method == 'item/completed' then
       local it = type(params.item) == 'table' and params.item or params
+      if is_tool_item_type(it.type) then
+        local tid = tostring(it.id or it.callId or it.type)
+        if method == 'item/started' then
+          wd:tool_start(tid, it.type)
+        else
+          wd:tool_end(tid)
+        end
+      else
+        wd:touch(method)
+      end
       if it.type == 'agentMessage' and method == 'item/completed' and type(it.text) == 'string' and #text_chunks == 0 then
         table.insert(text_chunks, it.text)
         if callbacks.on_delta then callbacks.on_delta(it.text) end
@@ -488,20 +504,33 @@ function M.start(task, context, callbacks)
         callbacks.on_item(method, it)
       end
     elseif method == 'item/commandExecution/outputDelta' then
+      local out_d = tostring(params.delta or params.output or params.text or '')
+      if out_d ~= '' then
+        wd:touch('tool_output')
+      end
       if callbacks.on_item then
         callbacks.on_item(method, params)
       end
     elseif method == 'thread/tokenUsage/updated' then
       local tok = type(params.tokenUsage) == 'table' and params.tokenUsage or (type(params.usage) == 'table' and params.usage or params)
       local last = type(tok.last) == 'table' and tok.last or tok
-      usage_data = {
-        input_tokens = tonumber(last.inputTokens or last.input_tokens),
-        output_tokens = tonumber(last.outputTokens or last.output_tokens),
-        cached_tokens = tonumber(last.cachedInputTokens or last.cached_tokens),
-        total_tokens = tonumber(last.totalTokens or last.total_tokens),
-      }
-      if callbacks.on_usage then callbacks.on_usage(usage_data) end
+      local inp = tonumber(last.inputTokens or last.input_tokens)
+      local out = tonumber(last.outputTokens or last.output_tokens)
+      local tot = tonumber(last.totalTokens or last.total_tokens)
+      if (inp and inp > 0) or (out and out > 0) or (tot and tot > 0) then
+        wd:touch('usage')
+        usage_data = {
+          input_tokens = inp,
+          output_tokens = out,
+          cached_tokens = tonumber(last.cachedInputTokens or last.cached_tokens),
+          reasoning_tokens = tonumber(last.reasoningOutputTokens or last.reasoning_tokens),
+          total_tokens = tot,
+          cache_accounting = 'inclusive',
+        }
+        if callbacks.on_usage then callbacks.on_usage(usage_data) end
+      end
     elseif method == 'turn/started' then
+      wd:touch('turn_started')
       if type(params.turn) == 'table' then
         if params.turn.id then
           turn_id = params.turn.id
@@ -511,6 +540,7 @@ function M.start(task, context, callbacks)
         end
       end
     elseif method == 'turn/completed' then
+      wd:touch('turn_completed')
       local turn = type(params.turn) == 'table' and params.turn or {}
       if type(turn.model) == 'string' and turn.model ~= '' then
         model_used = turn.model
@@ -551,6 +581,7 @@ function M.start(task, context, callbacks)
     cancel = function()
       if done then return end
       cancelled = true
+      if wd then wd:cancel() end
       if thread_id and turn_id then
         pcall(send_req, 'turn/interrupt', { threadId = thread_id, turnId = turn_id }, function() end)
       end

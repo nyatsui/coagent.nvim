@@ -641,22 +641,42 @@ local function critic(ctrl, gen, answer, roles)
   local reviewer = Advisor.new(ctrl, {
     who = 'Critic', role = 'critic', model = model, runtime_id = critic_rt, prompt = critic_prompt, step_limit = M.CRITIC_STEP_LIMIT, opts = opts,
   })
-  local text = reviewer:review(gen, 'CRITIC', btext)
+  local rev_opts = {
+    runtime_id = critic_rt,
+    timeout_ms = (critic_rt == 'native') and (tonumber(opts.timeout_ms) or nil) or tonumber(opts.timeout_ms),
+    idle_timeout_ms = (opts.idle_timeout_ms ~= nil) and tonumber(opts.idle_timeout_ms) or nil,
+  }
+  local text, _, critic_err = reviewer:review(gen, 'CRITIC', btext, rev_opts)
   if ctrl.gen ~= gen then
     return nil, true
   end
   local skeptic_text = nil
+  local skeptic_err = nil
   if rcfg.enabled and (rcfg.multi_perspective_review or t.multi_perspective_review) then
     local skeptic = Advisor.new(ctrl, {
       who = 'Skeptic', role = 'critic', model = model, runtime_id = critic_rt, prompt = Research.SKEPTIC_PROMPT, step_limit = M.CRITIC_STEP_LIMIT, opts = opts,
     })
-    skeptic_text = skeptic:review(gen, 'CRITIC', btext)
+    skeptic_text, _, skeptic_err = skeptic:review(gen, 'CRITIC', btext, rev_opts)
     if ctrl.gen ~= gen then
       return nil, true
     end
   end
+  local is_critic_timeout = (critic_err == 'timeout' or critic_err == 'idle_timeout' or critic_err == 'hard_timeout')
+    or (skeptic_err == 'timeout' or skeptic_err == 'idle_timeout' or skeptic_err == 'hard_timeout')
   if not text and not skeptic_text then
-    t.final_check_result = 'critic: it did not answer, the draft stands unreviewed'
+    if is_critic_timeout then
+      local tk = critic_err or skeptic_err or 'timeout'
+      t.final_check_result = string.format('critic: %s (review timed out, NOT accepted)', tostring(tk))
+      ctrl:notice('warn', string.format('Critic review did not complete (%s); draft is NOT accepted as reviewed.', tostring(tk)))
+    else
+      t.final_check_result = 'critic: it did not answer, the draft stands unreviewed'
+    end
+    return nil
+  end
+  if is_critic_timeout and (not text or not skeptic_text) then
+    local tk = critic_err or skeptic_err or 'timeout'
+    t.final_check_result = string.format('critic: %s (review incomplete, NOT accepted)', tostring(tk))
+    ctrl:notice('warn', string.format('Critic review incomplete (%s); draft is NOT accepted as reviewed.', tostring(tk)))
     return nil
   end
   local primary_ok = (not text) or Advisor.is_lgtm(text)
@@ -1342,7 +1362,10 @@ function M.run_critic_loop(ctrl, gen, answer, roles)
     local review_opts = {
       runtime_id = critic_rt,
       strict_readonly = (ctrl.config and ctrl.config.runtime and ctrl.config.runtime.strict_readonly_orchestration == true),
-      timeout_ms = tonumber(opts.timeout_ms) or 120000,
+      -- On native runtime preserve the 120s default; on external runtimes leave nil when
+      -- user did not override so Runtime.resolve_timeouts uses runtime.<rt>.timeout_ms (900s).
+      timeout_ms = (critic_rt == 'native') and (tonumber(opts.timeout_ms) or 120000) or tonumber(opts.timeout_ms),
+      idle_timeout_ms = (opts.idle_timeout_ms ~= nil) and tonumber(opts.idle_timeout_ms) or nil,
       allow_repeat = true,
       fail_closed = true,
     }
@@ -1691,9 +1714,13 @@ function M.run_critic_loop(ctrl, gen, answer, roles)
       verifier:cleanup()
       t._critic_verifier = nil
     end
+    local is_timeout_kind = (verdict_kind == 'timeout' or verdict_kind == 'idle_timeout' or verdict_kind == 'hard_timeout')
+    if is_timeout_kind then
+      state.timeout_kind = verdict_kind
+    end
     local reason_code = dec.action == 'NEED_USER' and 'critic_loop_need_user'
       or (verdict_kind == 'denied' and 'critic_loop_denied')
-      or (verdict_kind == 'timeout' and 'critic_loop_timeout')
+      or (is_timeout_kind and 'critic_loop_timeout')
       or (verdict_kind == 'policy_blocked' and 'critic_loop_blocked')
       or (verdict_kind == 'readonly_violation' and 'critic_readonly_violation')
       or ((verdict_kind == 'error' or verdict_kind == 'malformed') and 'critic_loop_error')
@@ -1703,6 +1730,7 @@ function M.run_critic_loop(ctrl, gen, answer, roles)
     ctrl:notice('warn', string.format('Independent Review Loop %s: %s', tostring(state.status), tostring(dec.reason)))
     ctrl:_finish(gen, State.FAILED, {
       reason = reason_code,
+      timeout_kind = is_timeout_kind and verdict_kind or nil,
       message = string.format('Independent Review Loop did not accept (%s): %s', tostring(state.status), tostring(dec.reason)),
       review_state = ReviewLedger.serialize(state),
     })

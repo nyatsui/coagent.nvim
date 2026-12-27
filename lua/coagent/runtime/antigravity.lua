@@ -14,6 +14,7 @@
 ---     the official harness, NEVER passes `--dangerously-skip-permissions` by default.
 ---   - Safe `argv` spawning only (no shell interpolation).
 local util = require('coagent.core.util')
+local Watchdog = require('coagent.runtime.watchdog')
 
 local M = {
   id = 'antigravity',
@@ -181,14 +182,16 @@ end
 --- Run via official ACP JSON-RPC 2.0 (`agy acp`).
 local function start_acp(transport, task, context, callbacks, cfg, version, t0)
   local cwd = task.cwd or context.cwd or context.workspace_root or vim.fn.getcwd()
-  local timeout_ms = tonumber(task.timeout_ms) or tonumber(cfg.timeout_ms) or 300000
+  local Runtime = require('coagent.runtime')
+  local rcfg = Runtime.resolve_config(context.config)
+  local to = Runtime.resolve_timeouts(M.id, context.config, task)
   local next_id = 0
   local pending = {}
   local session_id = task.resume_session_id
   local loading_session = false
   local done, cancelled = false, false
   local text_chunks, approvals_log = {}, {}
-  local approval_timers, responded_approvals = {}, {}
+  local responded_approvals = {}
   local usage_data = nil
   local requested_model = task.model or cfg.model
   if requested_model == '' then
@@ -207,7 +210,7 @@ local function start_acp(transport, task, context, callbacks, cfg, version, t0)
     effort_req = nil
   end
   local stderr_buf = {}
-  local timer = nil
+  local wd = nil
 
   local function send_req(method, params, cb)
     next_id = next_id + 1
@@ -220,21 +223,19 @@ local function start_acp(transport, task, context, callbacks, cfg, version, t0)
     transport.send({ jsonrpc = '2.0', id = id, result = result })
   end
 
-  local function finish(status, err_msg)
+  local function finish(status, err_msg, timeout_info)
     if done then return end
     done = true
-    if timer and not timer:is_closing() then timer:stop(); timer:close() end
-    for _, at in pairs(approval_timers) do
-      if at and not at:is_closing() then at:stop(); at:close() end
-    end
-    approval_timers = {}
+    local stats = wd and wd:stats() or nil
+    if wd then wd:stop() end
     pcall(transport.kill)
     local stderr_txt = #stderr_buf > 0 and util.clip(util.redact(vim.trim(table.concat(stderr_buf, ''))), 500) or nil
     local combined_err = err_msg
     if status ~= 'completed' and stderr_txt and stderr_txt ~= '' then
       combined_err = combined_err and (combined_err .. ': ' .. stderr_txt) or stderr_txt
     end
-    local res = require('coagent.runtime').normalize_result({
+    local now_ms = type(rcfg._watchdog_clock) == 'function' and rcfg._watchdog_clock() or util.now()
+    local res = Runtime.normalize_result({
       version = version,
       model = model_used,
       requested_model = requested_model,
@@ -250,20 +251,31 @@ local function start_acp(transport, task, context, callbacks, cfg, version, t0)
       error = combined_err,
       rate_limited = detect_rate_limit(combined_err),
       cancelled = cancelled,
-      duration_ms = util.now() - t0,
+      timeout_kind = timeout_info and timeout_info.kind or nil,
+      last_activity_ago_ms = (timeout_info and timeout_info.last_activity_ago_ms) or (stats and stats.last_activity_ago_ms) or nil,
+      last_activity_kind = (timeout_info and timeout_info.last_activity_kind) or (stats and stats.last_activity_kind) or nil,
+      duration_ms = (timeout_info and timeout_info.elapsed_ms) or math.max(0, now_ms - t0),
     }, M.id)
     if callbacks.on_done then callbacks.on_done(res) end
   end
 
-  if timeout_ms > 0 then
-    timer = vim.defer_fn(function()
+  wd = Watchdog.new({
+    runtime_id = M.id,
+    runtime_label = 'Antigravity',
+    hard_timeout_ms = to.hard_timeout_ms,
+    idle_timeout_ms = to.idle_timeout_ms,
+    tool_idle_timeout_ms = to.tool_idle_timeout_ms,
+    approval_timeout_ms = to.approval_timeout_ms,
+    clock = rcfg._watchdog_clock,
+    timer_factory = rcfg._watchdog_timer_factory,
+    on_timeout = function(info)
       if done then return end
       if session_id then
         pcall(transport.send, { jsonrpc = '2.0', method = 'session/cancel', params = { sessionId = session_id } })
       end
-      finish('timeout', string.format('Antigravity ACP timed out after %d ms', timeout_ms))
-    end, timeout_ms)
-  end
+      finish('timeout', info.message, info)
+    end,
+  })
 
   local function extract_acp_usage(raw)
     if type(raw) ~= 'table' then return nil end
@@ -326,14 +338,17 @@ local function start_acp(transport, task, context, callbacks, cfg, version, t0)
   end)
 
   transport.on_line(function(line)
-    if done then return end
+    if done or cancelled then return end
     local ok_d, msg = pcall(vim.json.decode, line)
     if not ok_d or type(msg) ~= 'table' then return end
 
     if msg.id ~= nil and msg.method == nil then
       local cb = pending[msg.id]
       pending[msg.id] = nil
-      if cb then cb(msg.result, msg.error) end
+      if cb then
+        wd:touch('rpc_response')
+        cb(msg.result, msg.error)
+      end
       return
     end
 
@@ -355,9 +370,7 @@ local function start_acp(transport, task, context, callbacks, cfg, version, t0)
       local function reply_once(approved)
         if done or responded_approvals[req_info.id] then return end
         responded_approvals[req_info.id] = true
-        local at = approval_timers[req_info.id]
-        approval_timers[req_info.id] = nil
-        if at and not at:is_closing() then at:stop(); at:close() end
+        wd:approval_end(req_info.id)
         local chosen = nil
         for _, opt in ipairs(p.options or {}) do
           local k = tostring(opt.kind or ''):lower()
@@ -370,14 +383,9 @@ local function start_acp(transport, task, context, callbacks, cfg, version, t0)
         })
       end
       if type(callbacks.on_approval) == 'function' then
-        local ap_ms = tonumber(cfg.approval_timeout_ms)
-          or tonumber(context.config and context.config.runtime and context.config.runtime.approval_timeout_ms)
-          or 120000
-        if ap_ms > 0 then
-          approval_timers[req_info.id] = vim.defer_fn(function()
-            reply_once(false)
-          end, ap_ms)
-        end
+        wd:approval_start(req_info.id, to.approval_timeout_ms, function()
+          reply_once(false)
+        end)
         callbacks.on_approval(req_info, reply_once)
       else
         reply_once(false)
@@ -393,20 +401,55 @@ local function start_acp(transport, task, context, callbacks, cfg, version, t0)
         if not loading_session then
           local txt = type(upd.content) == 'table' and upd.content.text or upd.text or ''
           if txt ~= '' then
+            wd:touch('text_delta')
             table.insert(text_chunks, txt)
             if callbacks.on_delta then callbacks.on_delta(txt) end
           end
         end
+      elseif utype == 'agent_thought_chunk' or utype == 'thought_chunk' then
+        if not loading_session then
+          local txt = type(upd.content) == 'table' and upd.content.text or upd.text or ''
+          if txt ~= '' then
+            wd:touch('reasoning_delta')
+          end
+        end
+      elseif utype == 'tool_call' or utype == 'tool_call_update' then
+        if not loading_session then
+          local tid = tostring(upd.toolCallId or upd.id or upd.title or 'tool')
+          local st = tostring(upd.status or ''):lower()
+          if st == 'completed' or st == 'failed' or st == 'cancelled' or st == 'error' or st == 'done' then
+            wd:tool_end(tid)
+          elseif utype == 'tool_call' or st == 'in_progress' or st == 'running' or st == 'pending' then
+            wd:tool_start(tid, upd.title or upd.kind or tid)
+          else
+            wd:touch('tool_progress')
+          end
+        end
+        if callbacks.on_item then
+          callbacks.on_item(tostring(utype), upd)
+        end
       elseif utype == 'usage_update' then
         local parsed_u = extract_acp_usage(upd)
         if parsed_u then
+          local has_pos = (parsed_u.total_tokens and parsed_u.total_tokens > 0)
+            or (parsed_u.input_tokens and parsed_u.input_tokens > 0)
+            or (parsed_u.output_tokens and parsed_u.output_tokens > 0)
+          if has_pos then
+            wd:touch('usage')
+          end
           usage_data = parsed_u
           if callbacks.on_usage then callbacks.on_usage(usage_data) end
         end
       elseif utype == 'current_model_update' or type(upd.modelId) == 'string' then
         local mid = upd.modelId or upd.model
         if type(mid) == 'string' and mid ~= '' then
+          wd:touch('model_update')
           model_used = mid
+        end
+      elseif utype == 'available_commands_update' or utype == 'heartbeat' or utype == 'ping' then
+        -- Non-progress metadata/heartbeat: explicitly do NOT refresh idle timer!
+        if callbacks.on_item then
+          callbacks.on_item(tostring(utype), upd)
         end
       elseif callbacks.on_item then
         callbacks.on_item(tostring(utype or 'session/update'), upd)
@@ -520,6 +563,7 @@ local function start_acp(transport, task, context, callbacks, cfg, version, t0)
     cancel = function()
       if done then return end
       cancelled = true
+      if wd then wd:cancel() end
       if session_id then
         pcall(transport.send, { jsonrpc = '2.0', method = 'session/cancel', params = { sessionId = session_id } })
       end
@@ -531,27 +575,31 @@ local function start_acp(transport, task, context, callbacks, cfg, version, t0)
 end
 
 --- Run via official `agy --print --output-format stream-json --sandbox`.
-local function start_cli_stream(transport, task, callbacks, cfg, version, t0)
-  local timeout_ms = tonumber(task.timeout_ms) or tonumber(cfg.timeout_ms) or 300000
+local function start_cli_stream(transport, task, context, callbacks, cfg, version, t0)
+  local Runtime = require('coagent.runtime')
+  local rcfg = Runtime.resolve_config(context and context.config)
+  local to = Runtime.resolve_timeouts(M.id, context and context.config, task)
   local done, cancelled = false, false
   local text_chunks = {}
   local session_id = task.resume_session_id
   local model_used = task.model or cfg.model
   local usage_data = nil
   local stderr_buf = {}
-  local timer = nil
+  local wd = nil
 
-  local function finish(status, err_msg)
+  local function finish(status, err_msg, timeout_info)
     if done then return end
     done = true
-    if timer and not timer:is_closing() then timer:stop(); timer:close() end
+    local stats = wd and wd:stats() or nil
+    if wd then wd:stop() end
     pcall(transport.kill)
     local stderr_txt = #stderr_buf > 0 and util.clip(util.redact(vim.trim(table.concat(stderr_buf, ''))), 500) or nil
     local combined_err = err_msg
     if status ~= 'completed' and stderr_txt and stderr_txt ~= '' then
       combined_err = combined_err and (combined_err .. ': ' .. stderr_txt) or stderr_txt
     end
-    local res = require('coagent.runtime').normalize_result({
+    local now_ms = type(rcfg._watchdog_clock) == 'function' and rcfg._watchdog_clock() or util.now()
+    local res = Runtime.normalize_result({
       version = version,
       model = model_used,
       session_id = session_id,
@@ -561,28 +609,45 @@ local function start_cli_stream(transport, task, callbacks, cfg, version, t0)
       error = combined_err,
       rate_limited = detect_rate_limit(combined_err),
       cancelled = cancelled,
-      duration_ms = util.now() - t0,
+      timeout_kind = timeout_info and timeout_info.kind or nil,
+      last_activity_ago_ms = (timeout_info and timeout_info.last_activity_ago_ms) or (stats and stats.last_activity_ago_ms) or nil,
+      last_activity_kind = (timeout_info and timeout_info.last_activity_kind) or (stats and stats.last_activity_kind) or nil,
+      duration_ms = (timeout_info and timeout_info.elapsed_ms) or math.max(0, now_ms - t0),
     }, M.id)
     if callbacks.on_done then callbacks.on_done(res) end
   end
 
-  if timeout_ms > 0 then
-    timer = vim.defer_fn(function()
-      if not done then finish('timeout', string.format('Antigravity CLI timed out after %d ms', timeout_ms)) end
-    end, timeout_ms)
-  end
+  wd = Watchdog.new({
+    runtime_id = M.id,
+    runtime_label = 'Antigravity',
+    hard_timeout_ms = to.hard_timeout_ms,
+    idle_timeout_ms = to.idle_timeout_ms,
+    tool_idle_timeout_ms = to.tool_idle_timeout_ms,
+    approval_timeout_ms = to.approval_timeout_ms,
+    clock = rcfg._watchdog_clock,
+    timer_factory = rcfg._watchdog_timer_factory,
+    on_timeout = function(info)
+      if not done then finish('timeout', info.message, info) end
+    end,
+  })
 
   transport.on_stderr(function(c) table.insert(stderr_buf, c) end)
   transport.on_line(function(line)
-    if done then return end
+    if done or cancelled then return end
     local ok_d, ev = pcall(vim.json.decode, line)
     if not ok_d or type(ev) ~= 'table' then
-      -- Plain text fallback line
+      -- Plain text fallback line (skip pure whitespace so empty lines don't reset idle)
+      if vim.trim(tostring(line or '')) ~= '' then
+        wd:touch('stdout')
+      end
       table.insert(text_chunks, line .. '\n')
       if callbacks.on_delta then callbacks.on_delta(line .. '\n') end
       return
     end
     local ev_name = ev.event or ev.type
+    if ev_name == 'heartbeat' or ev_name == 'ping' or ev_name == 'keepalive' then
+      return
+    end
     local su = type(ev.step_update) == 'table' and ev.step_update or nil
     local res_obj = type(ev.result) == 'table' and ev.result or nil
     session_id = ev.conversation_id
@@ -598,16 +663,37 @@ local function start_cli_stream(transport, task, callbacks, cfg, version, t0)
       or (res_obj and type(res_obj.usage) == 'table' and res_obj.usage)
       or nil
     if raw_u then
+      local inp = tonumber(raw_u.input_tokens or raw_u.inputTokens)
+      local out = tonumber(raw_u.output_tokens or raw_u.outputTokens)
+      local tot = tonumber(raw_u.total_tokens or raw_u.totalTokens)
+      if (inp and inp > 0) or (out and out > 0) or (tot and tot > 0) then
+        wd:touch('usage')
+      end
       usage_data = {
-        input_tokens = tonumber(raw_u.input_tokens or raw_u.inputTokens),
-        output_tokens = tonumber(raw_u.output_tokens or raw_u.outputTokens),
+        input_tokens = inp,
+        output_tokens = out,
         cached_tokens = tonumber(raw_u.cache_read_tokens or raw_u.cachedReadTokens or raw_u.cached_tokens or raw_u.cachedInputTokens),
         cache_write_tokens = tonumber(raw_u.cache_write_tokens or raw_u.cachedWriteTokens or raw_u.cached_write_tokens),
         reasoning_tokens = tonumber(raw_u.reasoning_tokens or raw_u.reasoningTokens or raw_u.thought_tokens or raw_u.thoughtTokens),
-        total_tokens = tonumber(raw_u.total_tokens or raw_u.totalTokens),
+        total_tokens = tot,
         cache_accounting = 'exclusive',
       }
       if callbacks.on_usage then callbacks.on_usage(usage_data) end
+    end
+
+    -- Tool execution lifecycle in stream-json
+    if su and (su.step_type == 'tool_call' or su.step_type == 'command' or su.step_type == 'shell') then
+      local tid = tostring(su.step_id or su.id or su.tool_name or su.step_type)
+      local st = tostring(su.status or ''):lower()
+      if st == 'completed' or st == 'failed' or st == 'done' or st == 'cancelled' then
+        wd:tool_end(tid)
+      else
+        wd:tool_start(tid, su.tool_name or su.step_type)
+      end
+    elseif ev_name == 'tool_start' or ev_name == 'tool_call' then
+      wd:tool_start(ev.id or ev.tool_call_id or ev.tool, ev.tool or ev.name)
+    elseif ev_name == 'tool_end' or ev_name == 'tool_result' then
+      wd:tool_end(ev.id or ev.tool_call_id or ev.tool)
     end
 
     -- Real `agy 1.1.27` stream-json events:
@@ -630,6 +716,7 @@ local function start_cli_stream(transport, task, callbacks, cfg, version, t0)
       delta = res_obj.response
     end
     if type(delta) == 'string' and delta ~= '' then
+      wd:touch('text_delta')
       table.insert(text_chunks, delta)
       if callbacks.on_delta then callbacks.on_delta(delta) end
     end
@@ -668,6 +755,7 @@ local function start_cli_stream(transport, task, callbacks, cfg, version, t0)
     cancel = function()
       if done then return end
       cancelled = true
+      if wd then wd:cancel() end
       pcall(transport.kill)
       vim.defer_fn(function()
         if not done then finish('cancelled', 'cancelled by user') end
@@ -686,7 +774,8 @@ function M.start(task, context, callbacks)
   callbacks = callbacks or {}
   local cfg = agy_cfg(context.config)
   local cwd = task.cwd or context.cwd or context.workspace_root or vim.fn.getcwd()
-  local t0 = util.now()
+  local rcfg = require('coagent.runtime').resolve_config(context.config)
+  local t0 = type(rcfg._watchdog_clock) == 'function' and rcfg._watchdog_clock() or util.now()
   local ok_av, info = M.available(context.config)
   if not ok_av then
     local res = require('coagent.runtime').normalize_result({
@@ -754,7 +843,7 @@ function M.start(task, context, callbacks)
   if transport_kind == 'acp' then
     return start_acp(transport, task, context, callbacks, cfg, info.version, t0)
   end
-  return start_cli_stream(transport, task, callbacks, cfg, info.version, t0)
+  return start_cli_stream(transport, task, context, callbacks, cfg, info.version, t0)
 end
 
 function M.cancel(handle)

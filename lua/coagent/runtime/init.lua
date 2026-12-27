@@ -150,11 +150,62 @@ function M.resolve_config(config)
     max_context_bytes = tonumber(rt.max_context_bytes) or 12000,
     confirm_external_context = rt.confirm_external_context == true,
     approval_timeout_ms = tonumber(rt.approval_timeout_ms) or 120000,
-    default_timeout_ms = tonumber(rt.default_timeout_ms) or 300000,
+    default_timeout_ms = tonumber(rt.default_timeout_ms) or 900000,
+    idle_timeout_ms = (rt.idle_timeout_ms ~= nil and tonumber(rt.idle_timeout_ms)) or 300000,
+    tool_idle_timeout_ms = (rt.tool_idle_timeout_ms ~= nil and tonumber(rt.tool_idle_timeout_ms)) or 0,
+    aux_timeout_ms = tonumber(rt.aux_timeout_ms) or 300000,
     routing_policy = type(rt.routing_policy) == 'string' and rt.routing_policy or 'manual',
     codex = type(rt.codex) == 'table' and rt.codex or {},
     antigravity = type(rt.antigravity) == 'table' and rt.antigravity or {},
     claude_code = type(rt.claude_code) == 'table' and rt.claude_code or {},
+    _watchdog_clock = rt._watchdog_clock,
+    _watchdog_timer_factory = rt._watchdog_timer_factory,
+  }
+end
+
+--- Resolve hard, idle, tool-idle, and approval timeouts for an external runtime call.
+--- Precedence (most specific wins; explicit `0` disables idle timeout cleanly):
+---   task override > role override (`config.roles.<role>`) > runtime config (`config.runtime.<rt>`) > global runtime defaults.
+---@param rt_id string
+---@param config table?
+---@param task table?
+---@return {hard_timeout_ms:number, idle_timeout_ms:number, tool_idle_timeout_ms:number, approval_timeout_ms:number}
+function M.resolve_timeouts(rt_id, config, task)
+  task = type(task) == 'table' and task or {}
+  local rcfg = M.resolve_config(config)
+  local rt_tbl = (type(config) == 'table' and type(config.runtime) == 'table' and type(config.runtime[rt_id]) == 'table')
+      and config.runtime[rt_id]
+    or {}
+  local role_tbl = {}
+  if type(task.role) == 'string' and type(config) == 'table' and type(config.roles) == 'table' then
+    local r = config.roles[task.role]
+    if type(r) == 'table' then
+      role_tbl = r
+    elseif task.role == 'supervisor' and type(config.roles.supervisor_opts) == 'table' then
+      role_tbl = config.roles.supervisor_opts
+    end
+  end
+
+  local function pick_num(...)
+    local n = select('#', ...)
+    for i = 1, n do
+      local v = select(i, ...)
+      if v ~= nil then
+        local num = tonumber(v)
+        if num ~= nil then
+          return num
+        end
+      end
+    end
+    return nil
+  end
+
+  local default_hard = task.aux_command and rcfg.aux_timeout_ms or rcfg.default_timeout_ms
+  return {
+    hard_timeout_ms = pick_num(task.timeout_ms, role_tbl.timeout_ms, rt_tbl.timeout_ms, default_hard, 900000),
+    idle_timeout_ms = pick_num(task.idle_timeout_ms, role_tbl.idle_timeout_ms, rt_tbl.idle_timeout_ms, rcfg.idle_timeout_ms, 300000),
+    tool_idle_timeout_ms = pick_num(task.tool_idle_timeout_ms, role_tbl.tool_idle_timeout_ms, rt_tbl.tool_idle_timeout_ms, rcfg.tool_idle_timeout_ms, 0),
+    approval_timeout_ms = pick_num(task.approval_timeout_ms, role_tbl.approval_timeout_ms, rt_tbl.approval_timeout_ms, rcfg.approval_timeout_ms, 120000),
   }
 end
 
@@ -832,6 +883,14 @@ function M.ask_backend(rt_id, config, workspace_root, opts)
       if rt_model == rt_id then
         rt_model = nil
       end
+      local resolved_to = M.resolve_timeouts(rt_id, config, {
+        timeout_ms = req.timeout_ms,
+        idle_timeout_ms = req.idle_timeout_ms,
+        tool_idle_timeout_ms = req.tool_idle_timeout_ms,
+        approval_timeout_ms = req.approval_timeout_ms,
+        role = req.role,
+        aux_command = req.aux_command,
+      })
       local ok_s, handle, serr = pcall(rt.start, {
         prompt = prompt,
         cwd = exec_cwd,
@@ -844,7 +903,10 @@ function M.ask_backend(rt_id, config, workspace_root, opts)
         role = req.role,
         model = rt_model,
         effort = req.effort,
-        timeout_ms = tonumber(req.timeout_ms) or tonumber(cfg.aux_timeout_ms) or 120000,
+        timeout_ms = resolved_to.hard_timeout_ms,
+        idle_timeout_ms = resolved_to.idle_timeout_ms,
+        tool_idle_timeout_ms = resolved_to.tool_idle_timeout_ms,
+        approval_timeout_ms = resolved_to.approval_timeout_ms,
       }, {
         config = config,
         cwd = exec_cwd,
@@ -909,6 +971,9 @@ function M.ask_backend(rt_id, config, workspace_root, opts)
       if res.status == 'timeout' then
         return {
           timeout = true,
+          timeout_kind = res.timeout_kind or 'hard_timeout',
+          last_activity_ago_ms = res.last_activity_ago_ms,
+          duration_ms = res.duration_ms,
           content = res.text or '',
           readonly_guarantee = readonly_guarantee,
           strictly_enforced = strictly_enforced,

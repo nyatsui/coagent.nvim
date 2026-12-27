@@ -207,6 +207,12 @@ function Advisor:review(gen, kind, brief, opts)
   end
   local max_steps = math.max(0, tonumber(aopts.max_tool_steps) or 4)
   local timeout_ms = tonumber(opts.timeout_ms) or tonumber(aopts.timeout_ms) or nil
+  local idle_timeout_ms = (opts.idle_timeout_ms ~= nil and tonumber(opts.idle_timeout_ms))
+    or (aopts.idle_timeout_ms ~= nil and tonumber(aopts.idle_timeout_ms))
+    or nil
+  local tool_idle_timeout_ms = (opts.tool_idle_timeout_ms ~= nil and tonumber(opts.tool_idle_timeout_ms))
+    or (aopts.tool_idle_timeout_ms ~= nil and tonumber(aopts.tool_idle_timeout_ms))
+    or nil
   local calls = 0
   local res, err
   local function fail(why, err_kind)
@@ -294,6 +300,8 @@ function Advisor:review(gen, kind, brief, opts)
       effort = roles.advisor_effort,
       role = role,
       timeout_ms = timeout_ms,
+      idle_timeout_ms = idle_timeout_ms,
+      tool_idle_timeout_ms = tool_idle_timeout_ms,
     }
     if timeout_ms and timeout_ms > 0 and backend == ctrl.backend then
       local r = async.ask_timed(ctrl, req, timeout_ms, {
@@ -319,7 +327,8 @@ function Advisor:review(gen, kind, brief, opts)
       end
     end
     if type(res) == 'table' and res.timeout then
-      return fail(err or 'timed out', 'timeout')
+      local tk = res.timeout_kind or 'timeout'
+      return fail(err or 'timed out', tk)
     end
     if type(res) == 'table' and res.policy_blocked then
       return fail(err or 'blocked by runtime policy', 'policy_blocked')

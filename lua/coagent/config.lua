@@ -111,7 +111,10 @@ local defaults = {
       allow_unsandboxed_verify = false, -- fail-closed: refuse potentially mutating verify commands when OS sandbox is unavailable
       final_full_review = true,
       blocking_severities = { 'P0', 'P1' },
-      timeout_ms = 120000,
+      -- nil = 120000 ms on native Copilot runtime, or runtime.<rt>.timeout_ms on external runtimes.
+      -- Set an explicit number to override for all runtimes.
+      timeout_ms = nil,
+      idle_timeout_ms = nil, -- nil = inherit runtime.<rt>.idle_timeout_ms (0 = disable idle timeout)
     },
     -- Unified trigger gate shared by `critic` and `supervisor` (no answer-length
     -- heuristics). When files were edited, both run immediately (0 extra calls).
@@ -1203,9 +1206,11 @@ local defaults = {
     share_experiments = true, -- include concise recent experiment index in external context packet
     max_context_bytes = 12000, -- strict cap on context packet sent to an external runtime
     confirm_external_context = false, -- when true, ask before sending workspace/ledger context to external runtime
-    approval_timeout_ms = 120000, -- auto-decline external runtime approval requests safely after this timeout
-    default_timeout_ms = 300000, -- 5 min default timeout per external runtime turn
-    aux_timeout_ms = 120000, -- 2 min default timeout for auxiliary headless commands (/review, /learn, /ledger, /research init, /skills extract, /update-config)
+    approval_timeout_ms = 120000, -- auto-decline external runtime approval requests safely after this timeout (2 min)
+    default_timeout_ms = 900000, -- 15 min hard timeout per external runtime turn (never extended by progress)
+    idle_timeout_ms = 300000, -- 5 min idle timeout without valid progress (0 = disable idle timeout only)
+    tool_idle_timeout_ms = 0, -- 0 = pause idle timeout while runtime reports active tool execution (hard timeout still enforced); >0 = extended idle cap during tools
+    aux_timeout_ms = 300000, -- 5 min hard timeout for auxiliary headless commands (/review, /learn, /ledger, /research init, /skills extract, /update-config)
     routing_policy = 'manual', -- 'manual' | 'fixed_graph' | 'node_specified' | 'capability_based' | 'empirical_assisted' | 'independent_verification'
     codex = {
       enabled = true,
@@ -1214,7 +1219,9 @@ local defaults = {
       sandbox = 'workspace-write', -- 'read-only' | 'workspace-write'
       approval_policy = 'on-request', -- NEVER auto-approve by default
       model = nil,
-      timeout_ms = 300000,
+      timeout_ms = 900000, -- 15 min hard timeout
+      idle_timeout_ms = 300000, -- 5 min idle timeout (0 = disable)
+      tool_idle_timeout_ms = nil, -- nil = inherit runtime.tool_idle_timeout_ms
     },
     antigravity = {
       enabled = true,
@@ -1223,7 +1230,9 @@ local defaults = {
       sandbox = true, -- official --sandbox flag
       model = nil,
       effort = nil,
-      timeout_ms = 300000,
+      timeout_ms = 900000, -- 15 min hard timeout
+      idle_timeout_ms = 300000, -- 5 min idle timeout (0 = disable)
+      tool_idle_timeout_ms = nil, -- nil = inherit runtime.tool_idle_timeout_ms
     },
     claude_code = {
       enabled = false, -- held pending Anthropic OSS integration terms verification

@@ -2351,6 +2351,13 @@ function GraphEngine:_run_parallel_worktree_batch(run, nodes_or_plans)
               if rt_model == rt_id then
                 rt_model = nil
               end
+              local node_to = Runtime.resolve_timeouts(rt_id, ctrl.config, {
+                timeout_ms = node.timeout_ms,
+                idle_timeout_ms = node.idle_timeout_ms,
+                tool_idle_timeout_ms = node.tool_idle_timeout_ms,
+                approval_timeout_ms = node.approval_timeout_ms,
+                role = 'builder',
+              })
               local node_t0 = util.now()
               local ok_s, handle, serr = pcall(rt.start, {
                 prompt = packet.prompt,
@@ -2359,7 +2366,10 @@ function GraphEngine:_run_parallel_worktree_batch(run, nodes_or_plans)
                 model = rt_model or (live_rcfg[rt_id] and live_rcfg[rt_id].model) or nil,
                 effort = plan.effort or (live_rcfg[rt_id] and live_rcfg[rt_id].effort) or nil,
                 graph_node_id = node.id,
-                timeout_ms = tonumber(live_rcfg.default_timeout_ms) or 300000,
+                timeout_ms = node_to.hard_timeout_ms,
+                idle_timeout_ms = node_to.idle_timeout_ms,
+                tool_idle_timeout_ms = node_to.tool_idle_timeout_ms,
+                approval_timeout_ms = node_to.approval_timeout_ms,
               }, {
                 config = ctrl.config,
                 cwd = wt_dir,
@@ -2408,6 +2418,10 @@ function GraphEngine:_run_parallel_worktree_batch(run, nodes_or_plans)
                 on_done = function(raw_res)
                   async.run(function()
                     async.main()
+                    -- Single-shot guard: ignore duplicate/late on_done callbacks for this node
+                    if branches_by_id[node.id] ~= nil then
+                      return
+                    end
                     -- P0-2: Only touch THIS batch's table; check `is_stale()` FIRST!
                     batch.handles[node.id] = nil
                     if is_stale() then

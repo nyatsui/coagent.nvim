@@ -429,7 +429,8 @@ function M.resolve(config, session, builder_model)
       allow_unsandboxed_verify = false,
       final_full_review = true,
       blocking_severities = { 'P0', 'P1' },
-      timeout_ms = 120000,
+      timeout_ms = nil, -- nil = 120000 on native Copilot, or runtime.<rt>.timeout_ms on external runtimes
+      idle_timeout_ms = nil,
     }, r.critic or {}),
     review_gate = vim.tbl_extend('force', { mode = 'auto', model = nil, timeout_ms = 10000 }, r.review_gate or {}),
     supervisor = sup_enabled,

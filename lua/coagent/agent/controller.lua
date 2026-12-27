@@ -1768,6 +1768,13 @@ function Controller:_run_external_runtime(gen, rt_id, text, opts)
       readonly = effective_readonly,
     }).prompt
 
+    local resolved_to = Runtime.resolve_timeouts(rt_id, self.config, {
+      timeout_ms = opts.timeout_ms,
+      idle_timeout_ms = opts.idle_timeout_ms,
+      tool_idle_timeout_ms = opts.tool_idle_timeout_ms,
+      approval_timeout_ms = opts.approval_timeout_ms,
+      role = opts.role or 'builder',
+    })
     local rt_task = {
       prompt = prompt_for_turn,
       cwd = cwd,
@@ -1776,7 +1783,10 @@ function Controller:_run_external_runtime(gen, rt_id, text, opts)
       resume_session_id = prev_sid,
       model = opts.model or (rcfg[rt_id] and rcfg[rt_id].model) or nil,
       effort = opts.effort or (rcfg[rt_id] and rcfg[rt_id].effort) or nil,
-      timeout_ms = opts.timeout_ms or (rcfg[rt_id] and rcfg[rt_id].timeout_ms) or rcfg.default_timeout_ms or 300000,
+      timeout_ms = resolved_to.hard_timeout_ms,
+      idle_timeout_ms = resolved_to.idle_timeout_ms,
+      tool_idle_timeout_ms = resolved_to.tool_idle_timeout_ms,
+      approval_timeout_ms = resolved_to.approval_timeout_ms,
       graph_node_id = opts.graph_node_id,
       context_packet = turn_idx == 1 and initial_packet or nil,
     }
@@ -2037,8 +2047,11 @@ function Controller:_run_external_runtime(gen, rt_id, text, opts)
         self:notice('warn', info.message)
       elseif res.status == 'timeout' then
         final_state = S.FAILED
-        info.reason = 'timeout'
+        info.reason = res.timeout_kind or 'hard_timeout'
+        info.timeout_kind = res.timeout_kind or 'hard_timeout'
+        info.last_activity_ago_ms = res.last_activity_ago_ms
         info.message = res.error or (rt_id .. ' timed out')
+        self:notice('warn', info.message)
       else
         final_state = S.FAILED
         info.reason = 'runtime_error'
@@ -7043,6 +7056,8 @@ function Controller:_finish_now(state, info)
     type = 'summary',
     state = state,
     reason = info.reason,
+    timeout_kind = info.timeout_kind,
+    last_activity_ago_ms = info.last_activity_ago_ms,
     message = info.message,
     evidence_action = info.evidence_action,
     steps = t.steps + (t.prior_steps or 0),

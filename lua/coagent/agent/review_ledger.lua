@@ -1532,6 +1532,8 @@ function M.evaluate_acceptance_gate(state, opts)
   if
     opts.verdict == 'error'
     or opts.verdict == 'timeout'
+    or opts.verdict == 'idle_timeout'
+    or opts.verdict == 'hard_timeout'
     or opts.verdict == 'malformed'
     or opts.verdict == 'policy_blocked'
     or opts.verdict == 'denied'
