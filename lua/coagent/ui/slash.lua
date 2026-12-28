@@ -244,6 +244,14 @@ M.COMMANDS = {
     end,
   },
   {
+    name = 'settings',
+    desc = 'Open interactive single-screen settings & feature toggle dashboard (Prompt Director, Supervisor, Final Check, Research, Graph, Routing, ...)',
+    run = function()
+      app().settings()
+      return true
+    end,
+  },
+  {
     name = 'route',
     args = '[status|mode <disabled|observe|recommend|evaluate|adaptive>|models|recommend|eval|budget|policy|rollback|reset]',
     desc = 'Budget-aware counterfactual model routing (status, mode, model stats, recommendations, eval, policy)',

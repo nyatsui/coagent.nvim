@@ -3368,6 +3368,8 @@ function M._carry(c)
     harness_features = hfeat and next(hfeat) and vim.deepcopy(hfeat) or nil,
     research = c.session.research and next(c.session.research) and vim.deepcopy(c.session.research) or nil,
     plotscope_enabled = c.session.plotscope_enabled,
+    evidence_loop_enabled = c.session.evidence_loop_enabled,
+    graph_cfg = c.session.graph_cfg and next(c.session.graph_cfg) and vim.deepcopy(c.session.graph_cfg) or nil,
     routing = c.session.routing and next(c.session.routing) and vim.deepcopy(c.session.routing) or nil,
     runtime = c.session.runtime,
     root = c.ws.root,
@@ -3387,9 +3389,14 @@ function M._apply_carry(n, keep)
   local kept = {}
   local cfg = n.config
   if keep.runtime and keep.runtime ~= ((cfg.runtime or {}).default or 'native') then
-    n.session.runtime = keep.runtime
-    n.events:emit('runtime', keep.runtime)
-    table.insert(kept, 'runtime ' .. keep.runtime)
+    local ok_pol = require('coagent.runtime').check_policy(keep.runtime, cfg, {
+      workspace_root = n.ws and n.ws.root or nil,
+    })
+    if ok_pol then
+      n.session.runtime = keep.runtime
+      n.events:emit('runtime', keep.runtime)
+      table.insert(kept, 'runtime ' .. keep.runtime)
+    end
   end
   if keep.model and keep.model ~= cfg.model then
     n.session.model = keep.model
@@ -3474,16 +3481,19 @@ function M._apply_carry(n, keep)
     n.session.plotscope_enabled = keep.plotscope_enabled
     table.insert(kept, 'plotscope ' .. (keep.plotscope_enabled and 'on' or 'off'))
   end
+  if type(keep.evidence_loop_enabled) == 'boolean' then
+    n.session.evidence_loop_enabled = keep.evidence_loop_enabled
+    table.insert(kept, 'evidence_loop ' .. (keep.evidence_loop_enabled and 'on' or 'off'))
+  end
+  if type(keep.graph_cfg) == 'table' and next(keep.graph_cfg) then
+    n.session.graph_cfg = vim.deepcopy(keep.graph_cfg)
+    local gc = require('coagent.agent.task_director').graph_config(n)
+    table.insert(kept, 'graph ' .. (gc.enabled and ('on (' .. tostring(gc.mode) .. ')') or 'off'))
+  end
   if keep.routing and next(keep.routing) then
     n:set_routing(keep.routing)
     local rt = n:routing()
     table.insert(kept, 'routing ' .. tostring(rt.mode))
-  end
-  if keep.runtime and keep.runtime ~= ((cfg.runtime or {}).default or 'native') then
-    local ok_r = n:set_runtime(keep.runtime)
-    if ok_r then
-      table.insert(kept, 'runtime ' .. keep.runtime)
-    end
   end
   if #kept == 0 then
     return nil
@@ -3702,7 +3712,8 @@ function M.sessions(arg)
 end
 
 ---@param mode string?
-function M.set_mode(mode)
+function M.set_mode(mode, opts)
+  opts = opts or {}
   local c = M.controller()
   local perms = c.permissions
   local function apply(m, explicit)
@@ -3717,6 +3728,9 @@ function M.set_mode(mode)
     c:notice('info', 'Permission mode: ' .. perms.mode)
     if state.view then
       state.view:refresh_bar()
+    end
+    if type(opts.on_select) == 'function' then
+      opts.on_select(perms.mode)
     end
   end
   local function choose(m)
@@ -3750,6 +3764,37 @@ function M.set_mode(mode)
       choose(m)
     end
   end)
+end
+
+--- Open the interactive single-screen settings & feature toggle dashboard
+--- (`:CoagentSettings`, `/settings`).
+---@param opts table?
+---@return table handle
+function M.settings(opts)
+  opts = opts or {}
+  local c = M.controller()
+  return require('coagent.ui.settings').open(c, vim.tbl_extend('force', {
+    get_controller = function()
+      return M.controller()
+    end,
+    on_change = function()
+      if state.view then
+        state.view:refresh_bar()
+      end
+    end,
+    open_model = function(role, on_done)
+      M.select_model(role, {
+        on_select = function()
+          if type(on_done) == 'function' then
+            on_done()
+          end
+        end,
+      })
+    end,
+    open_mode = function(on_done)
+      M.set_mode(nil, { on_select = on_done })
+    end,
+  }, opts))
 end
 
 --- `/judge [log [n]|clear|blocked|allow [n]|resume]`: the judge's decisions

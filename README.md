@@ -511,6 +511,7 @@ input history (`<C-p>`/`<C-n>`) like normal prompts.
 | `/delegate <kind> [instruction]\|list\|open\|cancel\|detach` | Bundle a subtask for another chat you operate (see "Delegating subtasks"; local, no request) |
 | `/receive [id] [paste\|clipboard\|files]` | Import its result: pasted text and/or downloaded files, every change reviewed |
 | `/new [default] [task]` / `/sessions` | New session: it keeps the model, roles, final check, supervision, effort and permission mode of the current one (not the conversation); `/new default` starts from the config. A task after them is sent in the new session right away (`/new fix the parser`), so an instruction written elsewhere can start with `/new` / saved sessions |
+| `/settings` | Open the interactive single-screen feature & settings toggle dashboard (Prompt Director, Supervisor, Final Check, Research Mode, Task Graph, Model Routing, PlotScope, Builder, Roles Preset, Supervision, Harness, Permission Mode) |
 | `/model [role\|refresh]` | Unified runtime-aware model picker (`builder` / `lead` / `critic` / `gate` / `supervisor` / `director` / `task_director` / `worker_strong` / `explorer` / `advisor` / `strong`; `refresh` clears the cached model catalog). Selects a `(runtime, model)` pair per role across all permitted runtimes (Copilot, Codex, Antigravity) without activating `Off` roles |
 | `/mode [mode]` / `/roles [preset]` | Switch approval mode (`supervised` / `readonly` / `auto` / `judge`) / model roles |
 | `/judge [log [n]\|clear]` | Judge mode: list the judge's decisions in this session (command, verdict, risk, reason, outcome) / forget cached verdicts (see "Judge mode"; local, no request) |
@@ -1480,6 +1481,7 @@ terminal = {
 | `:CoagentUsage [billing]` | Copilot usage and remaining quota as reported by Copilot (and the reset date), requests and tokens of the task and session. `billing` opens GitHub's billing page in the browser |
 | `:CoagentMode [supervised\|readonly\|auto\|judge]` | Switch the approval mode |
 | `:CoagentJudge [log [n]\|clear]` | Judge mode decision log / forget cached verdicts (same as `/judge`) |
+| `:CoagentSettings` | Open the interactive single-screen settings & feature toggle dashboard (`<CR>`/`<Space>` toggle, `c`/`<Tab>` cycle mode, `m` pick model, `d` reset item, `D` reset all L4 overrides, `q` close) |
 | `:CoagentModel [role\|refresh]` | Unified runtime-aware model picker across permitted runtimes (Copilot, Codex, Antigravity), per role (including pre-configuring `Off` roles). Copilot models with `usage.rates` show their price (`$3/$15 per 1M`); external models show their runtime without Copilot pricing |
 | `:CoagentRoles [preset]` | Model roles: `single` / `advisor` / `explorers` / `full` |
 | `:CoagentSupervision [level]` | Advisor supervision for this session: `light` / `standard` / `strict` / `default` (same as `/supervision`) |

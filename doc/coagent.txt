@@ -117,6 +117,15 @@ Check the setup with |:checkhealth| coagent.
 :CoagentRuntime [status|native|codex|antigravity|default|<id> <task>]
                          Inspect, switch, or run a one-off task on an
                               official Execution Runtime (|coagent-runtime|).
+:CoagentSettings         Open the interactive single-screen settings & feature
+                              toggle dashboard (Prompt Director, Supervisor,
+                              Final Check, Research Mode, Task Graph, Model
+                              Routing, PlotScope, Builder, Roles Preset,
+                              Supervision, Harness, Permission Mode). Keys:
+                              <CR>/<Space> toggle, c/<Tab> cycle sub-mode,
+                              m pick model, d reset item, D reset all L4,
+                              R refresh, q/<Esc> close. Changes are L4 session
+                              overrides only.
 :CoagentModel [role|refresh]
                          Unified runtime-aware model picker across permitted
                               runtimes (Copilot, Codex, Antigravity) per role

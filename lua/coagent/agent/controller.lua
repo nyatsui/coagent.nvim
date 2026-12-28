@@ -2360,9 +2360,31 @@ end
 ---@param t table active task
 ---@param finish_extra table?
 ---@return string? feedback_note, boolean stopped
+--- Effective Evidence Loop enabled state (L4 session override > L0..L3 config/overlay).
+---@return boolean
+function Controller:evidence_loop_enabled()
+  if self.session and type(self.session.evidence_loop_enabled) == 'boolean' then
+    return self.session.evidence_loop_enabled
+  end
+  return type(self.config.evidence_loop) == 'table' and self.config.evidence_loop.enabled == true
+end
+
+--- Toggle or reset Evidence Loop for this session (L4 override only).
+---@param enabled boolean? true | false | nil (reset to config/overlay default)
+---@return boolean ok, string? err
+function Controller:set_evidence_loop(enabled)
+  if enabled ~= nil and type(enabled) ~= 'boolean' then
+    return false, 'expected on, off, or default'
+  end
+  self.session.evidence_loop_enabled = enabled
+  self.events:emit('roles', self:roles())
+  self:save()
+  return true
+end
+
 function Controller:_evaluate_evidence_loop(gen, t, finish_extra)
-  local el_cfg = self.config.evidence_loop
-  if not (type(el_cfg) == 'table' and el_cfg.enabled == true and t and not t.graph_node_id and not t.planning) then
+  local el_cfg = type(self.config.evidence_loop) == 'table' and self.config.evidence_loop or {}
+  if not (self:evidence_loop_enabled() and t and not t.graph_node_id and not t.planning) then
     return nil, false
   end
   local EvidenceLoop = require('coagent.agent.evidence_loop')
@@ -7385,7 +7407,7 @@ function Controller:_finish_now(state, info)
     external_diff_files = (t.external_diff_files and #t.external_diff_files > 0) and t.external_diff_files or nil,
   }
   -- Keep zero overhead and zero extra session state when both evidence_loop and graph are disabled
-  local el_on = type(self.config.evidence_loop) == 'table' and self.config.evidence_loop.enabled == true
+  local el_on = self:evidence_loop_enabled()
   if el_on or t.graph_node_id ~= nil or t.require_verification == true or t.evidence_result ~= nil then
     summary.evidence_result = t.evidence_result
       or require('coagent.agent.evidence_loop').collect_from_controller(self, t, summary, {

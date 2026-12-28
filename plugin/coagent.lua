@@ -315,6 +315,11 @@ end, {
     end, roles)
   end,
 })
+cmd('CoagentSettings', function()
+  agent().settings()
+end, {
+  desc = 'Open interactive single-screen settings & feature toggle dashboard',
+})
 cmd('CoagentChanges', function()
   agent().changes()
 end, {})

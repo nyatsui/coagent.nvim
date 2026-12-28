@@ -486,6 +486,7 @@ vim.keymap.set('x', '<leader>ai', ':CoagentInline<CR>', { desc = 'Coagent inline
 | `/delegate <種類> [指示]\|list\|open\|cancel\|detach` | 手で操作する別のチャット向けにサブタスクのバンドルを作る（「サブタスクを別のチャットに任せる」参照。ローカル、リクエストなし） |
 | `/receive [id] [paste\|clipboard\|files]` | 結果を取り込む: 貼り付けたテキストやダウンロードしたファイル。変更はすべてレビュー付き |
 | `/new [default] [指示]` / `/sessions` | 新規セッション: 今のセッションのモデル・役割分担・final check・supervision・effort・承認モードを引き継ぐ（会話は引き継がない）。`/new default` は設定値から始める。後ろに指示を書くと新しいセッションですぐ実行する（`/new パーサーを直して`）ので、別の場所で書いた指示の先頭に `/new` を付けておける / 保存済みセッション一覧 |
+| `/settings` | 機能 ON/OFF の確認とトグルを一画面で行える設定画面を開く（Prompt Director・Supervisor・Final Check・Research Mode・Task Graph・Model Routing・PlotScope・Builder・Roles・Supervision・Harness・Permission Mode） |
 | `/model [role\|refresh]` | 統合モデル選択（`builder` / `lead` / `critic` / `gate` / `supervisor` / `director` / `task_director` / `worker_strong` / `explorer` / `advisor` / `strong`、`refresh` でモデルカタログキャッシュを再取得）。許可された全 Runtime（Copilot / Codex / Antigravity）から役割ごとに `(runtime, model)` を選択（`Off` の役割を自動有効化せず事前設定可能） |
 | `/mode [mode]` / `/roles [preset]` | 承認モード（`supervised` / `readonly` / `auto` / `judge`）/ 役割分担の切替 |
 | `/judge [log [n]\|clear]` | judge モード: このセッションの判定一覧（コマンド・判定・リスク・理由・結果）/ キャッシュした判定を忘れる（「judge モード」参照。ローカル処理、リクエストなし） |
@@ -1419,6 +1420,7 @@ terminal = {
 | `:CoagentUsage [billing]` | Copilot が返す利用量・残量とリセット日、タスク・セッションのリクエスト数とトークン数。`billing` で GitHub の請求ページをブラウザで開く |
 | `:CoagentMode [supervised\|readonly\|auto\|judge]` | 承認モード切替 |
 | `:CoagentJudge [log [n]\|clear]` | judge モードの判定ログ / キャッシュ消去（`/judge` と同じ） |
+| `:CoagentSettings` | 機能の ON/OFF 確認・トグルを一画面で行うインタラクティブ設定画面を開く（`<CR>`/`<Space>` トグル、`c`/`<Tab>` サブモード切替、`m` モデル選択、`d` 項目リセット、`D` 全 L4 リセット、`q` 閉じる） |
 | `:CoagentModel [role\|refresh]` | 許可された Runtime（Copilot / Codex / Antigravity）横断の統合モデル選択（役割別、`Off` ロールの事前設定可）。Copilot モデルのみ `usage.rates` の単価（`$3/$15 per 1M`）を表示 |
 | `:CoagentRoles [preset]` | モデルの役割分担: `single` / `advisor` / `explorers` / `full` |
 | `:CoagentSupervision [level]` | このセッションの監督レベル: `light` / `standard` / `strict` / `default`（`/supervision` と同じ） |

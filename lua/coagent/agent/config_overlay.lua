@@ -1636,7 +1636,13 @@ function M.format_status(ctrl)
     res_on = sess.research.enabled == true
   end
   local graph_on = opts.graph and opts.graph.enabled == true
+  if type(sess.graph_cfg) == 'table' and type(sess.graph_cfg.enabled) == 'boolean' then
+    graph_on = sess.graph_cfg.enabled == true
+  end
   local el_on = opts.evidence_loop and opts.evidence_loop.enabled == true
+  if type(sess.evidence_loop_enabled) == 'boolean' then
+    el_on = sess.evidence_loop_enabled == true
+  end
   local route_mode = (sess.routing and sess.routing.mode) or (opts.routing and opts.routing.mode) or 'disabled'
 
   table.insert(lines, '')
@@ -1688,6 +1694,12 @@ function M.format_status(ctrl)
     end
     if type(sess.research) == 'table' and sess.research.enabled ~= nil and type(ov.data.research) == 'table' and ov.data.research.enabled ~= nil and sess.research.enabled ~= ov.data.research.enabled then
       table.insert(shadows, string.format('  research.enabled: session=%s overrides overlay=%s', tostring(sess.research.enabled), tostring(ov.data.research.enabled)))
+    end
+    if type(sess.graph_cfg) == 'table' and type(sess.graph_cfg.enabled) == 'boolean' and type(ov.data.graph) == 'table' and ov.data.graph.enabled ~= nil and sess.graph_cfg.enabled ~= ov.data.graph.enabled then
+      table.insert(shadows, string.format('  graph.enabled: session=%s overrides overlay=%s', tostring(sess.graph_cfg.enabled), tostring(ov.data.graph.enabled)))
+    end
+    if type(sess.evidence_loop_enabled) == 'boolean' and type(ov.data.evidence_loop) == 'table' and ov.data.evidence_loop.enabled ~= nil and sess.evidence_loop_enabled ~= ov.data.evidence_loop.enabled then
+      table.insert(shadows, string.format('  evidence_loop.enabled: session=%s overrides overlay=%s', tostring(sess.evidence_loop_enabled), tostring(ov.data.evidence_loop.enabled)))
     end
     if type(sess.budget) == 'table' then
       local bmap = { tokens = 'max_task_tokens', credits = 'max_task_credits', session_tokens = 'max_session_tokens' }

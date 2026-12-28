@@ -292,6 +292,7 @@ function Session:serialize(opts)
     harness_features = self.harness_features and next(self.harness_features) and vim.deepcopy(self.harness_features) or nil,
     research = self.research and next(self.research) and vim.deepcopy(self.research) or nil,
     plotscope_enabled = self.plotscope_enabled,
+    evidence_loop_enabled = self.evidence_loop_enabled,
     routing = self.routing and next(self.routing) and vim.deepcopy(self.routing) or nil,
     runtime = self.runtime,
     runtime_sessions = self.runtime_sessions and next(self.runtime_sessions) and vim.deepcopy(self.runtime_sessions) or nil,
@@ -410,6 +411,7 @@ function M.deserialize(data)
   end
   s.research = type(data.research) == 'table' and data.research or nil
   s.plotscope_enabled = type(data.plotscope_enabled) == 'boolean' and data.plotscope_enabled or nil
+  s.evidence_loop_enabled = type(data.evidence_loop_enabled) == 'boolean' and data.evidence_loop_enabled or nil
   s.routing = type(data.routing) == 'table' and data.routing or nil
   s.runtime_sessions = type(data.runtime_sessions) == 'table' and data.runtime_sessions or nil
   s.role_stats = data.role_stats
