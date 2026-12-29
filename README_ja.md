@@ -4,9 +4,10 @@
 
 [English](README.md) | 日本語
 
-**Co**pilot + **agent**: ターミナル Neovim で動く **GitHub Copilot ベースの自律コーディングエージェント**。
+**Co**pilot + **agent**: ターミナル Neovim で動く **自律コーディング＆研究開発オーケストレーションエージェント**。**GitHub Copilot**（CopilotChat.nvim 経由）をベースに、公式の **Codex** / **Antigravity** 実行 Runtime も差し替え可能に統合しています。
 タスクを渡すと、コードを調査し、編集し、テスト/ビルド/Lint を実行し、失敗を解析して再修正し、
-検証結果まで報告します。VS Code の Copilot Chat Agent モードや Claude Code に近い体験を Neovim 内で実現します。
+決定論的な検証結果まで報告します。VS Code の Copilot Chat Agent モードや Claude Code に近い体験に加え、
+長期研究台帳・独立反復レビュー・Task Graph を Neovim 内で実現します。
 
 ```
 ◉ APPROVAL NEEDED · supervised · step 4 · gpt-4.1
@@ -29,6 +30,58 @@ I'll find the `add` implementation and its tests.
     +    return a + b
   ▶ a approve · A always · d deny · D stop · r hunks · gd diff
 ```
+
+## 全体構成（ひと目でわかる coagent）
+
+`coagent.nvim` は **2 層アーキテクチャ** を採用しています。計画・検証・独立レビュー・台帳・実験管理・安全制御を担う **外側オーケストレーション層** と、実際のコード編集・推論を担う **内側 Execution Runtime** を分離しているため、**GitHub Copilot 単体**でもそのまま動き、必要に応じて **Copilot / Codex / Antigravity** を役割ごとに使い分けられます（`:CoagentModel`）。
+
+```mermaid
+flowchart TB
+    subgraph UI["Neovim ターミナル UI"]
+        Panel["パネル & タイムライン (:Coagent)"]
+        Settings["一画面設定トグル (:CoagentSettings / /settings)"]
+        Picker["統合モデル選択 (:CoagentModel / /model)"]
+        ReviewUI["Diff / Hunk レビュー & 変更一覧 (gd / r / gc)"]
+    end
+
+    subgraph Outer["外側オーケストレーション層 (coagent.nvim — Runtime 非依存)"]
+        direction LR
+        Pre["実行前計画<br/>Prompt Director · Task Director<br/>Task Graph + Git Worktree 並列"]
+        Verify["検証 & レビュー<br/>Evidence Loop<br/>Final Check (Gate / Critic / Critic Loop)<br/>Supervisor"]
+        Memory["知識 & 実験管理<br/>Project / Research Ledger (/ledger)<br/>実験ログ (/exp)<br/>Agent Skills · 継続的整理"]
+        Safety["安全 & ガバナンス<br/>承認モード & OS サンドボックス<br/>予算管理 · プロジェクトポリシー<br/>L3 一時 Overlay (/config load)"]
+    end
+
+    subgraph Inner["内側 Execution 層 (公式 Runtime 差し替え可能)"]
+        direction LR
+        Native["Native Runtime (GitHub Copilot)<br/>独自ハーネス全体:<br/>Lead/Worker · Advisor · Explorers<br/>Model Routing · Harness Profile"]
+        Codex["Codex Runtime<br/>公式 codex app-server<br/>(JSON-RPC 2.0)"]
+        Agy["Antigravity Runtime<br/>公式 agy acp / stream-json<br/>(--sandbox)"]
+    end
+
+    UI --> Pre
+    Pre --> Inner
+    Inner --> Verify
+    Pre <--> Memory
+    Verify <--> Memory
+    Safety -. "制約を適用" .-> Pre
+    Safety -. "制約を適用" .-> Inner
+    Safety -. "制約を適用" .-> Verify
+```
+
+### やりたいこと別クイックガイド
+
+| やりたいこと | 最初に使うコマンド | 概要 |
+|---|---|---|
+| まずタスクを依頼する | `:Coagent` / `<leader>aa` | パネルを開き `@file`・`#selection`・`#gitdiff` 付きで依頼 |
+| 各機能の ON/OFF を一画面で確認・切替 | `:CoagentSettings` / `/settings` | Prompt Director・Final Check・Supervisor・Research・Task Graph・Evidence Loop 等を一括トグル |
+| 役割ごとに Runtime とモデルを選ぶ | `:CoagentModel [role]` / `/model` | Copilot / Codex / Antigravity をまたいで `(runtime, model)` を選択 |
+| 編集前に計画だけ確認する | `/plan <タスク>` | 読み取り専用で調査し、計画を承認してから実行 |
+| 独立レビュー＆修正を自動で回す | `/finalcheck critic_loop` | Review Ledger と隔離検証で承認されるまで反復修正 |
+| 実験条件をプロジェクト JSON で切替 | `/config load <path.json>` | `settings_file` を汚さずに一時設定 Overlay（L3）を適用 |
+| 機械学習・研究を長期管理する | `/research init`, `/research on`, `/exp` | 研究台帳（Evidence Ledger）・実験ログ・学習見守り・反復ループ |
+| 複雑な作業を依存関係・並列で進める | `/graph on`, `:CoagentGraph` | Task Director による DAG 分解＋Git worktree 並列実行 |
+| コードベースの知識・重複を整理する | `/ledger init`, `/ledger audit` | セッション横断の台帳・機能カタログ・検証付きリファクタリング |
 
 ## 特長
 
@@ -119,7 +172,7 @@ I'll find the `add` implementation and its tests.
   'nyatsui/coagent.nvim',
   main = 'coagent',
   dependencies = { 'CopilotC-Nvim/CopilotChat.nvim' },
-  cmd = { 'Coagent', 'CoagentToggle', 'CoagentStop', 'CoagentSessions', 'CoagentMode', 'CoagentModel', 'CoagentChanges', 'CoagentRewind', 'CoagentFormat', 'CoagentInline', 'CoagentResume', 'CoagentUsage', 'CoagentProcesses', 'CoagentPlan' },
+  cmd = { 'Coagent', 'CoagentToggle', 'CoagentStop', 'CoagentSessions', 'CoagentMode', 'CoagentModel', 'CoagentSettings', 'CoagentRuntime', 'CoagentConfig', 'CoagentChanges', 'CoagentRewind', 'CoagentFormat', 'CoagentInline', 'CoagentResume', 'CoagentUsage', 'CoagentProcesses', 'CoagentPlan' },
   keys = {
     { '<leader>aa', '<cmd>CoagentToggle<cr>', desc = 'Coagent' },
     { '<leader>aa', ':Coagent<cr>', mode = 'v', desc = 'Coagent (selection)' },
@@ -176,6 +229,24 @@ nvim --clean -u scripts/demo.lua
 入力欄で `<CR>` を押すと開始。承認 `a`、拒否 `d`、hunk レビュー `r`、詳細 `<Tab>`、変更一覧 `gc` などを試せます。
 
 ## 使い方
+
+### 1 タスクの実行フロー
+
+```mermaid
+flowchart LR
+    Prompt["ユーザー指示<br/>+ @file / #ref"] --> PD{"Prompt Director<br/>(任意)"}
+    PD -- "仕様補強 / レビュー" --> Route{"Task Graph<br/>有効?"}
+    PD -- "そのまま / OFF" --> Route
+    Route -- "はい (DAG / Worktree)" --> Graph["Task Director &<br/>Graph Engine"]
+    Route -- "いいえ (単一タスク)" --> Exec["Builder / Lead<br/>調査 -> 編集 -> 検証"]
+    Graph --> EL["Evidence Loop<br/>(決定論的チェック)"]
+    Exec --> EL
+    EL --> FC{"Final Check<br/>Gate / Critic / Critic Loop"}
+    FC -- "REPAIR / ESCALATE" --> Exec
+    FC -- "ACCEPT / OFF" --> Sup{"Supervisor<br/>(任意)"}
+    Sup -- "CONTINUE" --> Exec
+    Sup -- "DONE / OFF" --> Done["検証済み結果 &<br/>Diff / Hunk レビュー"]
+```
 
 1. `:Coagent`（または `<leader>aa`）で右側にパネルを開く
 2. 下の入力欄にタスクを書き、ノーマルモード `<CR>`（インサートモード `<C-s>`）で送信
@@ -1459,6 +1530,22 @@ terminal = {
 
 ## 承認モードと安全性
 
+すべてのファイル編集とコマンド実行は、まず **固定の安全ルール**（ワークスペース境界・シンボリックリンク脱出・`.git` / 保護ファイル・危険コマンド検出）を通過したうえで、現在の承認モードに従って自動実行またはユーザー確認へ振り分けられます。
+
+```mermaid
+flowchart LR
+    Req["ツール要求<br/>(ファイル編集 / シェル実行)"] --> Hard{"固定の安全ルール<br/>ワークスペース外 · シンボリックリンク<br/>.git · 保護ファイル · 危険操作?"}
+    Hard -- "制限に該当" --> Ask["ユーザー承認待ち<br/>(a / A / d / D / r)"]
+    Hard -- "安全" --> Mode{"承認モード"}
+    Mode -- "readonly" --> Deny["拒否<br/>(書込・実行ツール非公開)"]
+    Mode -- "supervised (既定)" --> Ask
+    Mode -- "auto" --> Auto["ワークスペース内書込 &<br/>許可コマンドをサンドボックス実行"]
+    Mode -- "judge" --> Judge{"Judge モデル判定<br/>(OS サンドボックスなし)"}
+    Judge -- "allow" --> Run["実行"]
+    Judge -- "ask / block" --> Ask
+    Ask -- "承認" --> Run
+```
+
 | モード | 読込・検索 | ファイル変更 | コマンド |
 |---|---|---|---|
 | `readonly` | 自動 | 不可（ツール自体をモデルに渡さない） | 不可 |
@@ -1783,6 +1870,17 @@ require('coagent').setup({
 
 #### Project Configuration Overlay（`/config load`）
 
+```mermaid
+flowchart LR
+    L0["L0 既定値<br/>config.lua"] --> L1["L1 初期設定<br/>setup(opts)"]
+    L1 --> L2["L2 永続設定<br/>settings_file<br/>(/config set)"]
+    L2 --> L3["L3 一時 Overlay<br/>/config load json<br/>(プロジェクト単位)"]
+    L3 --> L4["L4 セッション上書き<br/>:CoagentSettings<br/>:CoagentModel"]
+    L4 --> L5["L5 タスク / ノード<br/>/runtime id task<br/>Graph ノード指定"]
+```
+
+> 右にある層ほど優先されます（**L5 が最優先**）。L3 Overlay と L4 セッション上書きは L2 の永続 `settings_file` を一切書き換えず、`/new default` は L3 Overlay を保ったまま L4 上書きだけをリセットします。
+
 論文再現や比較実験（`off` / `critic` / `critic_loop`、Builder/Critic の Runtime 切替など）向けに、プロジェクト固有の JSON 設定を
 Neovim 再起動や `settings_file` の変更なしに一時適用できます。
 
@@ -1924,6 +2022,33 @@ Copilot のモデル一覧 API は旧方式（リクエスト回数による課�
   - 役割別の Runtime 設定キー: `roles.critic_runtime` / `roles.gate_runtime` / `roles.supervisor_runtime` / `roles.prompt_director_runtime` / `roles.task_director_runtime`（L3 Overlay でも指定可）。
 
 ## モデルの役割分担（任意）
+
+coagent では、**Runtime 非依存の外側ロール**（`:CoagentModel` で Copilot / Codex / Antigravity を個別に割当可能）と、**Native ハーネス専用の役割プリセット**（Copilot の内部ツールループ専用）を明確に分けています。
+
+```mermaid
+flowchart TB
+    subgraph OuterRoles["Runtime 非依存の外側ロール (Copilot / Codex / Antigravity を :CoagentModel で割当)"]
+        direction LR
+        PDir["Prompt Director<br/>(実行前の仕様整理)"]
+        TDir["Task Director<br/>(Task Graph 計画)"]
+        Bld["Builder<br/>(主実装担当)"]
+        FC["Final Check<br/>(Gate / Critic / Critic Loop)"]
+        Sup["Supervisor<br/>(最終目標の達成確認)"]
+        PDir --> Bld --> FC --> Sup
+        TDir --> Bld
+    end
+
+    subgraph NativePresets["Native ハーネス専用プリセット (Copilot 専用 — :CoagentRoles)"]
+        direction LR
+        Single["single<br/>(既定)"]
+        Adv["advisor<br/>+ Supervision (light/standard/strict)"]
+        Exp["explorers<br/>(並列の読取専用調査)"]
+        Full["full<br/>(explorers + advisor)"]
+        Lead["lead<br/>(Lead -> Worker 委譲)"]
+    end
+
+    Bld -. "runtime = native 時" .-> NativePresets
+```
 
 既定（`single`）は `:CoagentModel` で選んだモデル 1 つですべてを行います。`:CoagentRoles` で役割分担を選べます。
 

@@ -4,6 +4,35 @@
 
 `coagent.nvim` evolves from a GitHub Copilot–coupled coding assistant into a **Runtime-Agnostic Research & Development Orchestration Platform** using a **two-layer agent loop**:
 
+```mermaid
+flowchart TB
+    subgraph Outer["Outer Orchestration Layer (coagent.nvim)"]
+        direction LR
+        Dir["Prompt Director &<br/>Task Director"]
+        Graph["Task Graph Engine<br/>(Sequential / Parallel Worktrees)"]
+        Loop["Evidence Loop &<br/>Final Check (Critic Loop) &<br/>Supervisor"]
+        State["Research Ledger · Experiment Log<br/>Ledger Audit · Consolidation"]
+    end
+
+    subgraph Policy["Unified Role Target & Policy Gateway"]
+        RT["Roles.resolve_role_target()<br/>Runtime.check_role_policy()<br/>(allowed_runtimes · project_policies · readonly)"]
+    end
+
+    subgraph Runtimes["Inner Pluggable Official Runtimes"]
+        direction LR
+        Native["native<br/>CopilotChat.nvim<br/>(Lead/Worker · Advisor · Explorers)"]
+        Codex["codex<br/>codex app-server<br/>(JSON-RPC 2.0)"]
+        Agy["antigravity<br/>agy acp / stream-json<br/>(--sandbox)"]
+        CC["claude_code<br/>(held stub)"]
+    end
+
+    Dir --> RT
+    Graph --> RT
+    RT --> Runtimes
+    Runtimes -- "Normalized Result +<br/>Objective Workspace Diff +<br/>by_runtime Usage" --> Loop
+    Loop <--> State
+```
+
 - **Outer Orchestration Layer (`coagent.nvim`)**: Owns long-horizon research and engineering value — `Task Director` / `Task Graph`, `Evidence Loop`, `Research Loop`, `Research Ledger`, `Experiment Lifecycle Management`, `Ledger Audit`, `Verified Consolidation`, `Counterfactual Routing`, and `Permissions / Budget / Quality Gates`.
 - **Inner Execution Layer (Pluggable Agent Runtimes)**: Executes individual tasks via official harnesses without duplicating their internal tool loops:
   - **Native Runtime (`native`)**: Existing `coagent.nvim` harness + GitHub Copilot (`CopilotChat.nvim`) / `Mock` backend — preserved 100% intact.

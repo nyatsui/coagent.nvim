@@ -4,10 +4,10 @@
 
 English | [日本語](README_ja.md)
 
-**Co**pilot + **agent**: an **autonomous coding agent for terminal Neovim, powered by GitHub Copilot**.
+**Co**pilot + **agent**: an **autonomous coding & R&D orchestration agent for terminal Neovim**, powered by **GitHub Copilot** (via CopilotChat.nvim) with pluggable official **Codex** and **Antigravity** execution runtimes.
 Give it a task and it investigates the code, edits files, runs tests / builds / linters, analyzes failures,
-fixes them again and reports the verification result. It brings an experience close to VS Code's Copilot Chat
-agent mode or Claude Code into Neovim.
+fixes them again and reports the deterministic verification result. It brings an experience close to VS Code's Copilot Chat
+agent mode or Claude Code into Neovim — plus long-horizon research ledgers, iterative independent review loops, and Task Graphs.
 
 ```
 ◉ APPROVAL NEEDED · supervised · step 4 · gpt-4.1
@@ -30,6 +30,58 @@ I'll find the `add` implementation and its tests.
     +    return a + b
   ▶ a approve · A always · d deny · D stop · r hunks · gd diff
 ```
+
+## Architecture at a Glance
+
+`coagent.nvim` uses a **two-layer architecture**: an **Outer Orchestration Layer** (planning, verification, independent review, ledgers, experiments, safety & budgets) decoupled from pluggable **Inner Execution Runtimes**. You can run everything on **GitHub Copilot alone**, or mix official **Copilot**, **Codex**, and **Antigravity** per role via `:CoagentModel`.
+
+```mermaid
+flowchart TB
+    subgraph UI["Neovim Terminal UI"]
+        Panel["Panel & Timeline (:Coagent)"]
+        Settings["Settings Dashboard (:CoagentSettings / /settings)"]
+        Picker["Unified Model Picker (:CoagentModel / /model)"]
+        ReviewUI["Diff / Hunk Review & Changes (gd / r / gc)"]
+    end
+
+    subgraph Outer["Outer Orchestration Layer (coagent.nvim — Runtime-Agnostic)"]
+        direction LR
+        Pre["Pre-Execution<br/>Prompt Director · Task Director<br/>Task Graph + Git Worktrees"]
+        Verify["Verification & Review<br/>Evidence Loop<br/>Final Check (Gate / Critic / Critic Loop)<br/>Supervisor"]
+        Memory["Knowledge & Experiments<br/>Project & Research Ledger (/ledger)<br/>Experiment Log (/exp)<br/>Agent Skills · Consolidation"]
+        Safety["Safety & Governance<br/>Permissions & OS Sandbox<br/>Budgets · Project Policies<br/>L3 Config Overlay (/config load)"]
+    end
+
+    subgraph Inner["Inner Execution Layer (Pluggable Official Runtimes)"]
+        direction LR
+        Native["Native Runtime (GitHub Copilot)<br/>Full Inner Harness: Lead/Worker,<br/>Advisor, Explorers, Model Routing,<br/>Harness Profiles"]
+        Codex["Codex Runtime<br/>Official codex app-server<br/>(JSON-RPC 2.0)"]
+        Agy["Antigravity Runtime<br/>Official agy acp / stream-json<br/>(--sandbox)"]
+    end
+
+    UI --> Pre
+    Pre --> Inner
+    Inner --> Verify
+    Pre <--> Memory
+    Verify <--> Memory
+    Safety -. "enforces" .-> Pre
+    Safety -. "enforces" .-> Inner
+    Safety -. "enforces" .-> Verify
+```
+
+### Quick Feature Map — Where to Start
+
+| Goal | Command / Entry Point | What It Does |
+|---|---|---|
+| Start a coding task | `:Coagent` / `<leader>aa` | Open panel, send prompt with `@file` / `#selection` / `#gitdiff` |
+| Inspect & toggle features in one screen | `:CoagentSettings` / `/settings` | Toggle Prompt Director, Final Check, Supervisor, Research, Task Graph, Evidence Loop, etc. |
+| Pick Runtime & Model per role | `:CoagentModel [role]` / `/model` | Assign `(runtime, model)` across Copilot, Codex, and Antigravity |
+| Plan safely before editing | `/plan <task>` | Read-only investigation → approve / revise / discard plan |
+| Independent iterative code review | `/finalcheck critic_loop` | Multi-round Review Ledger + isolated verification until accepted |
+| Reproducible experiment configs | `/config load <path.json>` | Load temporary workspace JSON overlay (L3) without touching `settings_file` |
+| Long-horizon ML / research workflow | `/research init`, `/research on`, `/exp` | Evidence Ledger, experiment tracking, checkpoint monitoring, bounded loop |
+| Multi-step dependent / parallel tasks | `/graph on`, `:CoagentGraph` | Task Director DAG + isolated parallel Git worktrees |
+| Check project knowledge & tech debt | `/ledger init`, `/ledger audit` | Cross-session Markdown ledger, Capability Catalog, Verified Consolidation |
 
 ## Features
 
@@ -129,7 +181,7 @@ I'll find the `add` implementation and its tests.
   'nyatsui/coagent.nvim',
   main = 'coagent',
   dependencies = { 'CopilotC-Nvim/CopilotChat.nvim' },
-  cmd = { 'Coagent', 'CoagentToggle', 'CoagentStop', 'CoagentSessions', 'CoagentMode', 'CoagentModel', 'CoagentChanges', 'CoagentRewind', 'CoagentFormat', 'CoagentInline', 'CoagentResume', 'CoagentUsage', 'CoagentProcesses', 'CoagentPlan' },
+  cmd = { 'Coagent', 'CoagentToggle', 'CoagentStop', 'CoagentSessions', 'CoagentMode', 'CoagentModel', 'CoagentSettings', 'CoagentRuntime', 'CoagentConfig', 'CoagentChanges', 'CoagentRewind', 'CoagentFormat', 'CoagentInline', 'CoagentResume', 'CoagentUsage', 'CoagentProcesses', 'CoagentPlan' },
   keys = {
     { '<leader>aa', '<cmd>CoagentToggle<cr>', desc = 'Coagent' },
     { '<leader>aa', ':Coagent<cr>', mode = 'v', desc = 'Coagent (selection)' },
@@ -186,6 +238,24 @@ nvim --clean -u scripts/demo.lua
 Press `<CR>` in the input box to start. Try approve `a`, deny `d`, hunk review `r`, details `<Tab>`, list of changes `gc`, and so on.
 
 ## Usage
+
+### How a Task Runs
+
+```mermaid
+flowchart LR
+    Prompt["User Prompt<br/>+ @file / #ref"] --> PD{"Prompt Director<br/>(optional)"}
+    PD -- "enhance / review" --> Route{"Task Graph<br/>enabled?"}
+    PD -- "passthrough / off" --> Route
+    Route -- "Yes (DAG / Worktrees)" --> Graph["Task Director &<br/>Graph Engine"]
+    Route -- "No (Single Task)" --> Exec["Builder / Lead<br/>Investigate -> Edit -> Verify"]
+    Graph --> EL["Evidence Loop<br/>(deterministic checks)"]
+    Exec --> EL
+    EL --> FC{"Final Check<br/>Gate / Critic / Critic Loop"}
+    FC -- "REPAIR / ESCALATE" --> Exec
+    FC -- "ACCEPT / off" --> Sup{"Supervisor<br/>(optional)"}
+    Sup -- "CONTINUE" --> Exec
+    Sup -- "DONE / off" --> Done["Verified Result &<br/>Diff / Hunk Review"]
+```
 
 1. Open the panel on the right with `:Coagent` (or `<leader>aa`)
 2. Type a task in the input box at the bottom and send it with `<CR>` in Normal mode (`<C-s>` in Insert mode)
@@ -1522,6 +1592,22 @@ Alt are not used as defaults.
 
 ## Approval modes and safety
 
+Every edit and command first passes **hard safety rules** (workspace boundary, symlink escape check, `.git` & protected files, dangerous command patterns) before the active permission mode decides whether to run automatically or ask you:
+
+```mermaid
+flowchart LR
+    Req["Tool Call<br/>(Edit or Shell Command)"] --> Hard{"Hard Safety Rules<br/>Workspace · Symlink · .git<br/>Protected · Dangerous?"}
+    Hard -- "Blocked / Restricted" --> Ask["Ask User Approval<br/>(a / A / d / D / r)"]
+    Hard -- "Safe" --> Mode{"Permission Mode"}
+    Mode -- "readonly" --> Deny["Refused<br/>(write/exec tools hidden)"]
+    Mode -- "supervised (default)" --> Ask
+    Mode -- "auto" --> Auto["Auto-run in Workspace<br/>& Allowlisted Sandbox"]
+    Mode -- "judge" --> Judge{"Judge Model<br/>(no OS sandbox)"}
+    Judge -- "allow" --> Run["Execute"]
+    Judge -- "ask / block" --> Ask
+    Ask -- "approve" --> Run
+```
+
 | Mode | Read / search | File changes | Commands |
 |---|---|---|---|
 | `readonly` | Automatic | Not possible (the tools are not even offered to the model) | Not possible |
@@ -1853,6 +1939,17 @@ and `settings_file` cannot be set here. Changes to what runs without asking (`mo
 
 #### Project Configuration Overlay (`/config load`)
 
+```mermaid
+flowchart LR
+    L0["L0 Defaults<br/>config.lua"] --> L1["L1 User Setup<br/>setup(opts)"]
+    L1 --> L2["L2 Persistent<br/>settings_file<br/>(/config set)"]
+    L2 --> L3["L3 Temp Overlay<br/>/config load json<br/>(workspace-scoped)"]
+    L3 --> L4["L4 Session<br/>:CoagentSettings<br/>:CoagentModel"]
+    L4 --> L5["L5 Task / Node<br/>/runtime id task<br/>Graph Node"]
+```
+
+> Precedence runs left to right (**L5 wins**). L3 Overlays and L4 Session Overrides never modify L2 `settings_file`, and `/new default` clears L4 while keeping an active L3 Overlay.
+
 For reproducible experiments (paper reproductions, `off` / `critic` / `critic_loop` comparisons, runtime/model switching),
 you can keep project-specific JSON files in your repo and apply one temporarily without editing `settings_file` or restarting Neovim:
 
@@ -2001,6 +2098,33 @@ describe token billing. It is hidden by default; on a plan still billed per requ
   - Config keys for per-role runtimes: `roles.critic_runtime`, `roles.gate_runtime`, `roles.supervisor_runtime`, `roles.prompt_director_runtime`, `roles.task_director_runtime` (all supported in L3 Overlays).
 
 ## Model roles (optional)
+
+Coagent cleanly separates **Runtime-Agnostic Outer Roles** (which can each use Copilot, Codex, or Antigravity via `:CoagentModel`) from **Native Harness Role Presets** (which run inside Copilot's inner tool loop):
+
+```mermaid
+flowchart TB
+    subgraph OuterRoles["Runtime-Agnostic Outer Roles (Copilot / Codex / Antigravity via :CoagentModel)"]
+        direction LR
+        PDir["Prompt Director<br/>(pre-execution spec)"]
+        TDir["Task Director<br/>(Task Graph planning)"]
+        Bld["Builder<br/>(main implementation)"]
+        FC["Final Check<br/>(Gate / Critic / Critic Loop)"]
+        Sup["Supervisor<br/>(goal completion check)"]
+        PDir --> Bld --> FC --> Sup
+        TDir --> Bld
+    end
+
+    subgraph NativePresets["Native Harness Presets (Copilot Only via :CoagentRoles)"]
+        direction LR
+        Single["single<br/>(default)"]
+        Adv["advisor<br/>+ Supervision (light/standard/strict)"]
+        Exp["explorers<br/>(parallel read-only)"]
+        Full["full<br/>(explorers + advisor)"]
+        Lead["lead<br/>(Lead -> Worker delegation)"]
+    end
+
+    Bld -. "when runtime = native" .-> NativePresets
+```
 
 By default (`single`) the one model you picked with `:CoagentModel` does everything. `:CoagentRoles` selects a split:
 
